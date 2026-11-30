@@ -28,6 +28,7 @@ object MarkdownCodeFences {
     /** Ephemeral proof from one real block scan, never reconstructed from raw width. */
     internal data class ListItemContext(
         val parents: List<Int>, val markerKind: Char, val markerIndent: Int, val emptyContentIndent: Int,
+        val scopeId: Int,
     )
     private data class Container(val indent: Int? = null, val awaitingContent: Boolean = false, val scopeId: Int = 0)
     private data class Fence(val start: Int, val marker: String, val topLevel: Boolean, val info: String) {
@@ -65,12 +66,22 @@ object MarkdownCodeFences {
     internal fun hasNextCommentOnlyListSibling(
         text: String, start: Int, commentStart: Int, commentEndExclusive: Int,
         contexts: Map<Int, ListItemContext>,
+        blankLineContainers: Map<Int, List<Int>>,
     ): Boolean {
         val current = contexts[start] ?: return false
         if (!text.startsWith("<!--", commentStart) || text.indexOf("<!--", start) != commentStart) return false
         val end = text.indexOf('\n', commentEndExclusive)
         if (end < 0 || !text.subSequence(commentEndExclusive, end).isBlank()) return false
-        val nextStart = end + 1
+        var nextStart = end + 1
+        val currentContainers = current.parents + current.scopeId
+        while (nextStart !in contexts) {
+            // Only actual blank continuations of this same item may separate siblings.
+            // New empty markers or a changed quote/list container are still barriers.
+            if (blankLineContainers[nextStart] != currentContainers) return false
+            val blankEnd = text.indexOf('\n', nextStart)
+            if (blankEnd < 0) return false
+            nextStart = blankEnd + 1
+        }
         val next = contexts[nextStart] ?: return false
         if (current.parents != next.parents || current.markerKind != next.markerKind ||
             next.markerIndent >= current.emptyContentIndent
@@ -112,6 +123,7 @@ object MarkdownCodeFences {
         onIndentedParagraphLine: ((Int) -> Unit)? = null,
         onLazyListItemLine: ((Int) -> Unit)? = null,
         onExplicitListItem: ((Int, ListItemContext) -> Unit)?,
+        onBlankContainerLine: ((Int, List<Int>) -> Unit)? = null,
     ): List<Block> = buildList {
         val containers = mutableListOf<Container>()
         var offset = 0
@@ -140,6 +152,7 @@ object MarkdownCodeFences {
             }
 
             var explicitItem: ListItemContext? = null
+            var openedListItem = false
             if (open == null) {
                 while (true) {
                     val quote = quotePrefix.matchAt(line, cursor)
@@ -158,13 +171,16 @@ object MarkdownCodeFences {
                         }
                         // An empty marker line sets the indent from the marker width, ignoring trailing spaces.
                         val contentColumn = if (emptyItem) marker.range.last + 2 else end
+                        val scopeId = ++nextScopeId
+                        openedListItem = true
                         explicitItem = if (onExplicitListItem == null) null else ListItemContext(
                             parents = containers.map { it.scopeId }, markerKind = marker.value.last(),
                             markerIndent = marker.range.first - cursor,
                             emptyContentIndent = marker.range.last + 2 - cursor,
+                            scopeId = scopeId,
                         )
                         containers.add(Container(indent = contentColumn - cursor, awaitingContent = emptyItem,
-                            scopeId = ++nextScopeId))
+                            scopeId = scopeId))
                         cursor = end
                     }
                     paragraph = false
@@ -177,6 +193,8 @@ object MarkdownCodeFences {
             if (onListItemLine != null && containers.any { it.indent != null }) onListItemLine(start)
             val remainder = line.substring(cursor).removeSuffix("\r")
             if (remainder.startsWith("<!--")) explicitItem?.let { onExplicitListItem?.invoke(start, it) }
+            if (remainder.isBlank() && !openedListItem && open == null)
+                onBlankContainerLine?.invoke(start, containers.map { it.scopeId })
             val existing = open
             // The built-in legacy status template puts its closing backticks after the label.
             if (existing?.legacyStatus == true && legacyStatusClose.matches(remainder)) {

@@ -39,7 +39,7 @@ Use chatbar-long-term-memory when Archive, HEAD, timeline constraints, source-tu
 
 Do not move behavior between these owners without tracing every caller and test.
 
-- `CommentOnlySiblingScanRegressionTest` covers comment-only sibling lists: reuse classification only for siblings proven by the actual block scan (same parent identities and marker kind), a complete next single-line note without backticks, and an indent that cannot turn the next item into a child after masking. Tab columns, marker widths, item indentation, and equivalent quote spacing come from that same classifier. Final items and boundary-changing notes still reclassify Markdown.
+- `CommentOnlySiblingScanRegressionTest` covers comment-only sibling lists: reuse classification only for siblings proven by the actual block scan (same parent identities and marker kind), a complete next single-line note without backticks, and an indent that cannot turn the next item into a child after masking. `CommentSiblingBlankSeparatorRegressionTest` includes blank/quote-only separator lines only when the same parser proves they continue the current item; new empty markers and changed containers remain barriers. Tab columns, marker widths, item indentation, and equivalent quote spacing come from that same classifier. Final items and boundary-changing notes still reclassify Markdown.
 
 ## Layer Invariants
 
