@@ -3289,6 +3289,9 @@ object NarrativeHistoryEcho {
         if (markup.isComment && start in listItems &&
             MarkdownCodeFences.hasListProseBefore(text, start, range.first)
         ) return true
+        if (markup.isComment && start in listItems &&
+            MarkdownCodeFences.hasNextCommentOnlyListSibling(text, start, range.first, range.last + 1, listItems)
+        ) return true
         if (!prefix.isBlank() || start in containers || start in lazyQuotes) return false
         val after = text.indexOf('\n', range.last + 1).let { if (it < 0) text.length else it }
         if (!text.subSequence(range.last + 1, after).isBlank()) return false

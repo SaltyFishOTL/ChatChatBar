@@ -39,6 +39,8 @@ Use chatbar-long-term-memory when Archive, HEAD, timeline constraints, source-tu
 
 Do not move behavior between these owners without tracing every caller and test.
 
+- `CommentOnlySiblingScanRegressionTest` covers comment-only sibling lists: reuse classification only for matching explicit container/marker widths and a complete next single-line note without backticks. Final items and boundary-changing notes still reclassify Markdown.
+
 ## Layer Invariants
 
 - Core contains the resolved character-card system prompt plus CCB creator identity. `systemPromptTemplate(overrideContent)` always retains `SYSTEM_PROMPT_PREFIX` and `SYSTEM_PROMPT_SUFFIX`; cards replace only `SYSTEM_PROMPT_REPLACEABLE_CONTENT`, and `{{original}}` inserts only that default middle content. Blank overrides use the default middle. Character, supplementary and player settings are separate logical system messages; reply constraints belong only to positioned requirements.
