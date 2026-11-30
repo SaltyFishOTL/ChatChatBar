@@ -19,6 +19,15 @@ class CommentSiblingLayoutRegressionTest {
         "ordered tab" to { _ -> "1.\t" },
         "quoted tab" to { _ -> "> -\t" },
     )
+    private val leadingIndent: List<Pair<String, (Int) -> String>> = listOf(
+        "sibling leading indent" to { i -> if (i % 2 == 0) "- " else " - " },
+    )
+    private val quoteLeading: List<Pair<String, (Int) -> String>> = listOf(
+        "quote leading space" to { i -> if (i % 2 == 0) "> - " else " > - " },
+    )
+    private val quoteSpacing: List<Pair<String, (Int) -> String>> = listOf(
+        "equivalent nested quotes" to { i -> if (i % 2 == 0) ">> - " else "> > - " },
+    )
     private fun verifyCounts(layouts: List<Pair<String, (Int) -> String>>) {
         for (newline in listOf("\n", "\r\n")) {
             for (count in listOf(2, 96)) for ((label, prefix) in layouts) {
@@ -34,12 +43,15 @@ class CommentSiblingLayoutRegressionTest {
     @Test fun alternatingOrderedWidthsDoNotRestorePerItemFullScans() = verifyCounts(widths)
     @Test fun alternatingLegalPaddingDoesNotRestorePerItemFullScans() = verifyCounts(padding)
     @Test fun actualTabPaddingDoesNotRestorePerItemFullScans() = verifyCounts(tabs)
+    @Test fun legalLeadingItemIndentDoesNotRestorePerItemFullScans() = verifyCounts(leadingIndent)
+    @Test fun quoteLeadingSpacesDoNotRestorePerItemFullScans() = verifyCounts(quoteLeading)
+    @Test fun equivalentNestedQuoteSpacingDoesNotRestorePerItemFullScans() = verifyCounts(quoteSpacing)
 
     @Test
     fun varyingLayoutsKeepRealCleanupAndPreviewBodyIncludingFollowingCode() {
         val opening = "<历史回复 模式=\"聚焦\">"
         val closing = "</历史回复>"
-        for (newline in listOf("\n", "\r\n")) for ((_, prefix) in widths + padding + tabs) {
+        for (newline in listOf("\n", "\r\n")) for ((_, prefix) in widths + padding + tabs + leadingIndent + quoteLeading + quoteSpacing) {
             val comments = List(6) { i -> prefix(i) + "<!-- synthetic body $i -->" }.joinToString("\n")
             for (tail in listOf("\n\n正文。", "\n\n    <!-- $closing -->\n    code\n\n正文。",
                 "\n\n~~~xml\n$closing\n~~~\n\n正文。")) {
