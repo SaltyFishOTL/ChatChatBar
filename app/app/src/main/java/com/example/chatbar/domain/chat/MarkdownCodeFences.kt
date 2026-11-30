@@ -56,32 +56,35 @@ object MarkdownCodeFences {
         return proseStart < before && text[proseStart].isLetter()
     }
 
-    /** Explicit sibling markers keep their container after one comment-only item becomes empty. */
+    /** An explicit sibling keeps its container when an earlier comment-only item
+     * becomes empty. Use the classifier's tab columns, not raw marker/padding width. */
     internal fun hasNextCommentOnlyListSibling(
         text: String, start: Int, commentStart: Int, commentEndExclusive: Int, listItems: Set<Int>,
     ): Boolean {
         if (!text.startsWith("<!--", commentStart)) return false
-        val marker = listPrefix.matchAt(text, afterQuotePrefixes(text, start)) ?: return false
-        if (marker.range.last + 1 != commentStart) return false
+        val prefix = expandTabs(text.substring(start, commentStart))
+        val marker = listPrefix.matchAt(prefix + "<", afterQuotePrefixes(prefix, 0)) ?: return false
+        if (marker.range.last + 1 != prefix.length) return false
         val end = text.indexOf('\n', commentEndExclusive)
         if (end < 0 || !text.subSequence(commentEndExclusive, end).isBlank()) return false
         val nextStart = end + 1
         if (nextStart !in listItems) return false
-        val next = listPrefix.matchAt(text, afterQuotePrefixes(text, nextStart)) ?: return false
-        val nextComment = next.range.last + 1
-        if (!text.startsWith("<!--", nextComment) || commentStart - start != nextComment - nextStart) return false
+        val nextEnd = text.indexOf('\n', nextStart).let { if (it < 0) text.length else it }
+        var nextComment = nextStart
+        while (nextComment < nextEnd && text[nextComment] != '<') nextComment++
+        if (nextComment == nextEnd || !text.startsWith("<!--", nextComment)) return false
+        val nextPrefix = expandTabs(text.substring(nextStart, nextComment))
+        val next = listPrefix.matchAt(nextPrefix + "<", afterQuotePrefixes(nextPrefix, 0)) ?: return false
+        if (next.range.last + 1 != nextPrefix.length) return false
         val token = requireNotNull(marker.groups[1]).range
         val nextToken = requireNotNull(next.groups[1]).range
-        val markerOffset = token.first - start
-        if (nextToken.first - nextStart != markerOffset || token.count() != nextToken.count() ||
-            !text.regionMatches(start, text, nextStart, markerOffset)
-        ) return false
+        val markerOffset = token.first
+        if (nextToken.first != markerOffset || !prefix.regionMatches(0, nextPrefix, 0, markerOffset)) return false
         val tokenText = requireNotNull(marker.groups[1]).value
         val nextTokenText = requireNotNull(next.groups[1]).value
         if (tokenText.first().isDigit()) {
             if (!nextTokenText.first().isDigit() || tokenText.last() != nextTokenText.last()) return false
         } else if (tokenText != nextTokenText) return false
-        val nextEnd = text.indexOf('\n', nextComment).let { if (it < 0) text.length else it }
         val close = text.indexOf("-->", nextComment + 4)
         return close >= 0 && close + 3 <= nextEnd &&
             text.subSequence(close + 3, nextEnd).isBlank() &&
