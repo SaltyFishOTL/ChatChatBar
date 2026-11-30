@@ -25,7 +25,11 @@ object MarkdownCodeFences {
     )
 
     // A null indent identifies a block quote. A list item continues at its content indent.
-    private data class Container(val indent: Int? = null, val awaitingContent: Boolean = false)
+    /** Ephemeral proof from one real block scan, never reconstructed from raw width. */
+    internal data class ListItemContext(
+        val parents: List<Int>, val markerKind: Char, val markerIndent: Int, val emptyContentIndent: Int,
+    )
+    private data class Container(val indent: Int? = null, val awaitingContent: Boolean = false, val scopeId: Int = 0)
     private data class Fence(val start: Int, val marker: String, val topLevel: Boolean, val info: String) {
         val legacyStatus = marker == "```" && info == legacyStatusInfo
 
@@ -56,35 +60,25 @@ object MarkdownCodeFences {
         return proseStart < before && text[proseStart].isLetter()
     }
 
-    /** An explicit sibling keeps its container when an earlier comment-only item
-     * becomes empty. Use the classifier's tab columns, not raw marker/padding width. */
+    /** Reuse classification only for a parser-proven sibling that cannot become a
+     * child when the earlier item becomes empty. Boundary-changing items still rescan. */
     internal fun hasNextCommentOnlyListSibling(
-        text: String, start: Int, commentStart: Int, commentEndExclusive: Int, listItems: Set<Int>,
+        text: String, start: Int, commentStart: Int, commentEndExclusive: Int,
+        contexts: Map<Int, ListItemContext>,
     ): Boolean {
-        if (!text.startsWith("<!--", commentStart)) return false
-        val prefix = expandTabs(text.substring(start, commentStart))
-        val marker = listPrefix.matchAt(prefix + "<", afterQuotePrefixes(prefix, 0)) ?: return false
-        if (marker.range.last + 1 != prefix.length) return false
+        val current = contexts[start] ?: return false
+        if (!text.startsWith("<!--", commentStart) || text.indexOf("<!--", start) != commentStart) return false
         val end = text.indexOf('\n', commentEndExclusive)
         if (end < 0 || !text.subSequence(commentEndExclusive, end).isBlank()) return false
         val nextStart = end + 1
-        if (nextStart !in listItems) return false
+        val next = contexts[nextStart] ?: return false
+        if (current.parents != next.parents || current.markerKind != next.markerKind ||
+            next.markerIndent >= current.emptyContentIndent
+        ) return false
         val nextEnd = text.indexOf('\n', nextStart).let { if (it < 0) text.length else it }
         var nextComment = nextStart
         while (nextComment < nextEnd && text[nextComment] != '<') nextComment++
         if (nextComment == nextEnd || !text.startsWith("<!--", nextComment)) return false
-        val nextPrefix = expandTabs(text.substring(nextStart, nextComment))
-        val next = listPrefix.matchAt(nextPrefix + "<", afterQuotePrefixes(nextPrefix, 0)) ?: return false
-        if (next.range.last + 1 != nextPrefix.length) return false
-        val token = requireNotNull(marker.groups[1]).range
-        val nextToken = requireNotNull(next.groups[1]).range
-        val markerOffset = token.first
-        if (nextToken.first != markerOffset || !prefix.regionMatches(0, nextPrefix, 0, markerOffset)) return false
-        val tokenText = requireNotNull(marker.groups[1]).value
-        val nextTokenText = requireNotNull(next.groups[1]).value
-        if (tokenText.first().isDigit()) {
-            if (!nextTokenText.first().isDigit() || tokenText.last() != nextTokenText.last()) return false
-        } else if (tokenText != nextTokenText) return false
         val close = text.indexOf("-->", nextComment + 4)
         return close >= 0 && close + 3 <= nextEnd &&
             text.subSequence(close + 3, nextEnd).isBlank() &&
@@ -106,11 +100,24 @@ object MarkdownCodeFences {
         onListItemLine: ((Int) -> Unit)? = null,
         onIndentedParagraphLine: ((Int) -> Unit)? = null,
         onLazyListItemLine: ((Int) -> Unit)? = null,
+    ): List<Block> = blocksWithListItemContexts(content, onLazyQuoteLine, onIndentedCodeLine,
+        onContainerLine, onListItemLine, onIndentedParagraphLine, onLazyListItemLine, null)
+
+    internal fun blocksWithListItemContexts(
+        content: String,
+        onLazyQuoteLine: ((Int) -> Unit)?,
+        onIndentedCodeLine: ((IntRange) -> Unit)? = null,
+        onContainerLine: ((Int) -> Unit)? = null,
+        onListItemLine: ((Int) -> Unit)? = null,
+        onIndentedParagraphLine: ((Int) -> Unit)? = null,
+        onLazyListItemLine: ((Int) -> Unit)? = null,
+        onExplicitListItem: ((Int, ListItemContext) -> Unit)?,
     ): List<Block> = buildList {
         val containers = mutableListOf<Container>()
         var offset = 0
         var open: Fence? = null
         var paragraph = false
+        var nextScopeId = 0
         for (rawLine in content.splitToSequence('\n')) {
             val start = offset
             offset += rawLine.length + 1
@@ -132,11 +139,13 @@ object MarkdownCodeFences {
                 paragraph = false
             }
 
+            var explicitItem: ListItemContext? = null
             if (open == null) {
                 while (true) {
                     val quote = quotePrefix.matchAt(line, cursor)
                     if (quote != null) {
-                        containers.add(Container())
+                        containers.add(Container(scopeId = ++nextScopeId))
+                        explicitItem = null
                         cursor = quote.range.last + 1
                     } else {
                         val list = listPrefix.matchAt(line, cursor) ?: break
@@ -149,7 +158,13 @@ object MarkdownCodeFences {
                         }
                         // An empty marker line sets the indent from the marker width, ignoring trailing spaces.
                         val contentColumn = if (emptyItem) marker.range.last + 2 else end
-                        containers.add(Container(indent = contentColumn - cursor, awaitingContent = emptyItem))
+                        explicitItem = if (onExplicitListItem == null) null else ListItemContext(
+                            parents = containers.map { it.scopeId }, markerKind = marker.value.last(),
+                            markerIndent = marker.range.first - cursor,
+                            emptyContentIndent = marker.range.last + 2 - cursor,
+                        )
+                        containers.add(Container(indent = contentColumn - cursor, awaitingContent = emptyItem,
+                            scopeId = ++nextScopeId))
                         cursor = end
                     }
                     paragraph = false
@@ -161,6 +176,7 @@ object MarkdownCodeFences {
             // Record explicit membership before a dedented line can lazily resume a paragraph.
             if (onListItemLine != null && containers.any { it.indent != null }) onListItemLine(start)
             val remainder = line.substring(cursor).removeSuffix("\r")
+            if (remainder.startsWith("<!--")) explicitItem?.let { onExplicitListItem?.invoke(start, it) }
             val existing = open
             // The built-in legacy status template puts its closing backticks after the label.
             if (existing?.legacyStatus == true && legacyStatusClose.matches(remainder)) {
