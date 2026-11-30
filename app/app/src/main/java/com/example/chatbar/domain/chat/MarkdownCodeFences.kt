@@ -74,17 +74,19 @@ object MarkdownCodeFences {
         if (end < 0 || !text.subSequence(commentEndExclusive, end).isBlank()) return false
         var nextStart = end + 1
         val currentContainers = current.parents + current.scopeId
+        var blankEndsEmptyItem = false
         while (nextStart !in contexts) {
             // Only actual blank continuations of this same item may separate siblings.
             // New empty markers or a changed quote/list container are still barriers.
             if (blankLineContainers[nextStart] != currentContainers) return false
             val blankEnd = text.indexOf('\n', nextStart)
             if (blankEnd < 0) return false
+            blankEndsEmptyItem = true
             nextStart = blankEnd + 1
         }
         val next = contexts[nextStart] ?: return false
         if (current.parents != next.parents || current.markerKind != next.markerKind ||
-            next.markerIndent >= current.emptyContentIndent
+            !blankEndsEmptyItem && next.markerIndent >= current.emptyContentIndent
         ) return false
         val nextEnd = text.indexOf('\n', nextStart).let { if (it < 0) text.length else it }
         var nextComment = nextStart
