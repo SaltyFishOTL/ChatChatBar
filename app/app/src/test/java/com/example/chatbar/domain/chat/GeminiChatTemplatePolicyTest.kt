@@ -60,8 +60,23 @@ class GeminiChatTemplatePolicyTest {
     }
 
     @Test
+    fun `Gemini proxy uses adapted roles and preserves its endpoint and model ID`() {
+        val baseUrl = "https://proxy.example/v1beta"
+        for (modelName in listOf(model.modelName, "google/Gemini-3.8-flash")) {
+            val proxy = model.copy(baseUrl = baseUrl, modelName = modelName)
+            val body = request(proxy, stream = true)
+            assertEquals("$baseUrl/chat/completions", proxy.chatCompletionsUrl())
+            assertEquals(modelName, body.getValue("model").jsonPrimitive.content)
+            assertEquals(
+                request(model, stream = true)["messages"],
+                body["messages"]
+            )
+        }
+    }
+
+    @Test
     fun `other providers keep their endpoint model ID and roles`() {
-        val proxy = model.copy(baseUrl = "https://proxy.example/v1beta")
+        val proxy = model.copy(baseUrl = "https://proxy.example/v1beta", modelName = "models/custom")
         val body = request(proxy, stream = true)
         assertEquals("https://proxy.example/v1beta/chat/completions", proxy.chatCompletionsUrl())
         assertEquals(proxy.modelName, body.getValue("model").jsonPrimitive.content)

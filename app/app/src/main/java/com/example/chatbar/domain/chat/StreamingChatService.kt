@@ -885,7 +885,9 @@ class StreamingChatService(
             disableThinking, enableThinkingOverride, thinkingBudget, maxThinkingTokens,
             reasoningEffortOverride
         )
-        val useGeminiCompatibility = GeminiOpenAiEndpoint.resolve(modelConfig.baseUrl) != null
+        val isOfficialGeminiEndpoint = GeminiOpenAiEndpoint.resolve(modelConfig.baseUrl) != null
+        val useGeminiCompatibility = isOfficialGeminiEndpoint ||
+            modelConfig.modelName.contains("gemini", ignoreCase = true)
         val requestMessages = when {
             experimentalApiMode -> messages
             useGeminiCompatibility -> GeminiChatTemplatePolicy.adaptMessages(messages)
@@ -905,7 +907,7 @@ class StreamingChatService(
         }
 
         val bodyObj = buildJsonObject {
-            val modelId = if (useGeminiCompatibility) {
+            val modelId = if (isOfficialGeminiEndpoint) {
                 GeminiOpenAiEndpoint.modelId(modelConfig.modelName)
             } else {
                 modelConfig.modelName
