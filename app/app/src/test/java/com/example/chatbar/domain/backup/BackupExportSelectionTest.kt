@@ -39,6 +39,24 @@ class BackupExportSelectionTest {
         return File(work, "files") to restored
     }
 
+    @Test fun storyOutlineSurvivesSelectedSettingsAndSessionRoundTrip() {
+        val root = fixture()
+        val draft = StoryOutlineState("剧情大纲", 9, "reply", 2, stale = true, isUserEdited = true)
+        val sessionFile = File(root, "entities/chat_sessions/a.json")
+        val session = backupJson.decodeFromString<ChatSession>(sessionFile.readText()).copy(
+            storyOutlineEnabled = false, storyOutline = draft
+        )
+        sessionFile.writeText(backupJson.encodeToString(session))
+        write(root, "entities/app_settings/singleton.json", backupJson.encodeToString(AppSettings(storyOutlineEnabled = false)))
+        val selection = BackupExportCatalog.read(root) {}.allSelection().copy(globalOptions = setOf("storyOutlineEnabled"))
+        val (staged, _) = roundTrip(root, selection)
+        val settingsFile = File(staged, "entities/app_settings").listFiles()!!.single()
+        assertFalse(backupJson.decodeFromString<AppSettings>(settingsFile.readText()).storyOutlineEnabled)
+        val restored = backupJson.decodeFromString<ChatSession>(File(staged, "entities/chat_sessions/a.json").readText())
+        assertFalse(restored.storyOutlineEnabled)
+        assertEquals(draft, restored.storyOutline)
+    }
+
     @Test fun sessionsRequireTheirCardAndCardRemovalClearsDependentChoices() {
         val catalog = BackupExportCatalog.read(fixture()) {}
         val choice = catalog.allSelection().withCharacter("a", false, catalog)

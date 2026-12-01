@@ -27,7 +27,7 @@
 - Inject Archive node bodies without per-node tier names or T-range labels. Keep T metadata for ordering/UI only; retain only the semantic time-unknown warning for Legacy References.
 - Never drop a nonblank active Archive body only because its T proof is missing or invalid. Order verified nodes first, use a stable fallback for unverifiable nodes, and expose an integrity warning instead of hiding text.
 - Never include raw chat, compression sources, pending source text, RAG results, world book, or direct context in the long-term-memory block or complete preview.
-- Keep request order after CCB handshake/optional START: character → world book/setting RAG → supplementary/player → context approval → Archive → history → memory RAG → HEAD/constraint → previous turn → CCB continuation → current input → character post-history/optional END → format-card suffix → CCB tail.
+- Keep request order after CCB handshake/optional START: character → world book/setting RAG → supplementary/player → context approval → Archive → history → memory RAG → HEAD/constraint → optional story outline → previous turn → CCB continuation → current input → character post-history/optional END → format-card suffix → CCB tail.
 - Serialize nonblank Archive as its own system message after context approval and before history. Before network I/O, assert that expected Archive exists in the final message list; never swallow prompt-view failures or silently send HEAD alone.
 - Diagnose memory delivery from serialized Request JSON, not assembled preview alone. Show separate Archive/HEAD presence indicators in debug logs.
 - Keep HEAD after RAG and treat larger T as later narrative state.

@@ -46,7 +46,10 @@ class SessionCopyPolicy(targetSessionId: String, messageIds: Set<String>) {
         memoryArchiveError = null,
         memoryHeadStatus = MemoryUpdateStatus.IDLE,
         memoryHeadError = null,
-        longTermMemoryUpdatedThroughMessageId = source.longTermMemoryUpdatedThroughMessageId?.let(::messageId)
+        longTermMemoryUpdatedThroughMessageId = source.longTermMemoryUpdatedThroughMessageId?.let(::messageId),
+        storyOutline = source.storyOutline?.withoutRunningTask()?.let {
+            it.copy(basedOnMessageId = it.basedOnMessageId?.let(::messageId))
+        }
     )
 
     companion object {

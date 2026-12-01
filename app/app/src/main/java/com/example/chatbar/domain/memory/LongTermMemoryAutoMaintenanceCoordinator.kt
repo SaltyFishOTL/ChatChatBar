@@ -533,6 +533,7 @@ internal class SessionScopedJobRegistry(
 
     fun launch(
         sessionId: String,
+        replaceRunning: Boolean = false,
         block: suspend CoroutineScope.() -> Unit
     ): Job? {
         val (job, admission) = synchronized(lock) {
@@ -540,8 +541,14 @@ internal class SessionScopedJobRegistry(
             val admission = try { com.example.chatbar.domain.backup.LocalDataMaintenance.enter() }
                 catch (_: IllegalStateException) { return null }
             try {
-                val job = scope.launch(start = CoroutineStart.LAZY, block = block)
-                jobsBySessionId.getOrPut(sessionId) { mutableSetOf() }.add(job)
+                val jobs = jobsBySessionId.getOrPut(sessionId) { mutableSetOf() }
+                val previous = if (replaceRunning) jobs.toList() else emptyList()
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    previous.forEach { it.join() }
+                    block()
+                }
+                jobs.add(job)
+                previous.forEach(Job::cancel)
                 job to admission
             } catch (error: Throwable) {
                 admission.close()
@@ -566,6 +573,17 @@ internal class SessionScopedJobRegistry(
             deletingSessionIds.add(sessionId)
             jobsBySessionId[sessionId]?.toList().orEmpty()
         }
+        jobs.forEach(Job::cancel)
+        jobs.forEach { it.join() }
+    }
+
+    fun cancelRunning(sessionId: String) {
+        val jobs = synchronized(lock) { jobsBySessionId[sessionId]?.toList().orEmpty() }
+        jobs.forEach(Job::cancel)
+    }
+
+    suspend fun cancelAndJoinRunning(sessionId: String) {
+        val jobs = synchronized(lock) { jobsBySessionId[sessionId]?.toList().orEmpty() }
         jobs.forEach(Job::cancel)
         jobs.forEach { it.join() }
     }

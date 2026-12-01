@@ -8,6 +8,17 @@ import org.junit.Test
 
 class SettingsDraftMergeTest {
     @Test
+    fun storyOutlineToggleMergesWithNewerRuntimeSettings() {
+        val baseline = AppSettings()
+        val latest = baseline.copy(lastSeenChatAt = 42L)
+        val disabled = baseline.copy(storyOutlineEnabled = false)
+        assertEquals(latest.copy(storyOutlineEnabled = false), mergeSettingsDraft(
+            AppSettings.serializer(), baseline, disabled, latest
+        ))
+        assertEquals(disabled, mergeSettingsDraft(AppSettings.serializer(), baseline, baseline, disabled))
+    }
+
+    @Test
     fun narrativeModeToggleMergesWithoutOverwritingNewRuntimeSettings() {
         val baseline = AppSettings()
         val latest = baseline.copy(lastSeenChatAt = 42L, chatBubbleFontScale = 1.2f)

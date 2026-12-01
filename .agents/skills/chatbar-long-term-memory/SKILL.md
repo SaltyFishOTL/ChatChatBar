@@ -16,6 +16,8 @@ Preserve timeline coverage and user data across every layer. Treat memory change
 
 ## Entry Points
 
+- The optional 剧情大纲 page follows 当前状态 in `ChatSettingsDialog`. The outline is a session-owned forward draft; `StoryOutlineCoordinator` handles its own cadence and cancellation. The injection preview displays it beneath Archive + HEAD, gated by both outline switches. It is independent of memory source repair, history, compression and the Archive budget.
+
 - Persisted models: data/local/entity/LongTermMemory.kt, ChatMessage.kt, ChatSession.kt, AppSettings.kt, SaveSlot.kt.
 - Storage: data/repository/MemoryRepository.kt, ChatRepository.kt. `JsonFileStorage.saveAll` is per-file, not a batch transaction; partial success updates only completed cache entries. `commitStateLast` persists a journal before nodes/revisions and advances the state pointer last; `getState` replays interrupted journals. `MemoryRepositoryDeletionJournalTest` covers partial-node-batch restart, replay idempotence, and cleanup before/after state publication.
 - Whole-app .cbbackup preserves all memory nodes, revisions, journals and durable checkpoints. Incremental copy/rebinding uses domain/backup/BackupMergeMemory.kt to remap global node/history identities and recompute parent proofs, preserving source-turn/version identities and leaf fingerprints without AI calls. SessionScopedJobRegistry task lifetime, memory state/archive/HEAD locks and commitStateLast/journal replay hold LocalDataMaintenance across the whole transaction. Use chatbar-app-backup; current-only SaveSlot semantics remain independent.

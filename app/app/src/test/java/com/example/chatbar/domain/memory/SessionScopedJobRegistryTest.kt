@@ -2,6 +2,8 @@ package com.example.chatbar.domain.memory
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertNull
@@ -9,6 +11,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionScopedJobRegistryTest {
+    @Test
+    fun latestReplacementWaitsForCleanupAndSkipsSupersededTask() = runTest {
+        val registry = SessionScopedJobRegistry(this)
+        val allowCleanup = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val first = checkNotNull(registry.launch("story", replaceRunning = true) {
+            events.add("first")
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { allowCleanup.await() }
+                events.add("cleanup")
+            }
+        })
+        runCurrent()
+        val superseded = checkNotNull(registry.launch("story", replaceRunning = true) { events.add("superseded") })
+        runCurrent()
+        val latest = checkNotNull(registry.launch("story", replaceRunning = true) { events.add("latest") })
+        runCurrent()
+        org.junit.Assert.assertEquals(listOf("first"), events)
+        allowCleanup.complete(Unit)
+        latest.join()
+        assertTrue(first.isCancelled)
+        assertTrue(superseded.isCancelled)
+        org.junit.Assert.assertEquals(listOf("first", "cleanup", "latest"), events)
+    }
+
     @Test
     fun `session deletion cancels and joins active work then rejects new work`() = runTest {
         val registry = SessionScopedJobRegistry(this)

@@ -5,6 +5,8 @@ import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.ChatMessage
 import com.example.chatbar.data.local.entity.ChatSession
 import com.example.chatbar.data.local.entity.ChatNarrativeMode
+import com.example.chatbar.data.local.entity.StoryOutlineState
+import com.example.chatbar.data.local.entity.StoryOutlineStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import com.example.chatbar.data.local.entity.MESSAGE_ORDER_STEP
@@ -23,6 +25,37 @@ import org.junit.rules.TemporaryFolder
 class ChatRepositoryTest {
     @get:Rule
     val temp = TemporaryFolder()
+
+    @Test fun storyOutlineWritesPreserveConcurrentSettingsAndKeepHistoryBoundaries() = runTest {
+        val chats = repository("story-outline")
+        val session = chats.createSession(ChatSession.create("card", "outline fixture"))
+        val user = chats.addMessage(ChatMessage("user", session.id, MessageRole.USER, "user", createdAt = 1, updatedAt = 1))
+        val reply = chats.addMessage(ChatMessage("reply", session.id, MessageRole.ASSISTANT, "reply", createdAt = 2, updatedAt = 2))
+        val newer = chats.addMessage(ChatMessage("newer", session.id, MessageRole.USER, "newer", createdAt = 3, updatedAt = 3))
+        val outline = StoryOutlineState("outline", 4, reply.id, status = StoryOutlineStatus.UPDATING)
+        chats.mutateStoryOutline(session.id) { outline }
+        chats.setStoryOutlineEnabled(session.id, false)
+        chats.updateSession(session.copy(title = "renamed"))
+        assertFalse(checkNotNull(chats.getSession(session.id)).storyOutlineEnabled)
+        assertEquals(outline, chats.getSession(session.id)?.storyOutline)
+
+        chats.updateMessage(newer.copy(content = "newer edited"))
+        assertFalse(checkNotNull(chats.getSession(session.id)?.storyOutline).stale)
+        val beforeMutation = chats.storyOutlineHistoryRevision(session.id)
+        chats.updateMessage(user.copy(content = "source edited"))
+        assertTrue(checkNotNull(chats.getSession(session.id)?.storyOutline).stale)
+        assertNull(chats.mutateStoryOutline(session.id, beforeMutation) { StoryOutlineState("late result") })
+
+        chats.mutateStoryOutline(session.id) { outline.withoutRunningTask() }
+        chats.updateMessage(MessageAlternativeVersionPolicy.append(reply, "alt", "new-version"))
+        assertTrue(checkNotNull(chats.getSession(session.id)?.storyOutline).stale)
+        chats.mutateStoryOutline(session.id) { outline.withoutRunningTask() }
+        chats.deleteMessage(reply.id, session.id)
+        assertTrue(checkNotNull(chats.getSession(session.id)?.storyOutline).stale)
+        chats.deleteMessagesForSession(session.id)
+        assertNull(chats.getSession(session.id)?.storyOutline)
+        assertFalse(checkNotNull(chats.getSession(session.id)).storyOutlineEnabled)
+    }
 
     @Test fun `last candidate deletion preserves final user message and persists no assistant`() = runTest {
         val chats = repository("last-candidate")

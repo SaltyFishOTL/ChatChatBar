@@ -162,6 +162,7 @@ internal fun GlobalSettingsScreen(
     var episodeMaxSourceTurns by rememberSettingDraft(settings.episodeMaxSourceTurns.coerceIn(1, 6).toFloat())
     var excludeAssistantStatusFromHistory by rememberSettingDraft(settings.excludeAssistantStatusFromHistory)
     var disableNarrativeModes by rememberSettingDraft(settings.disableNarrativeModes)
+    var storyOutlineEnabled by rememberSettingDraft(settings.storyOutlineEnabled)
     var bubbleFontScale by rememberSettingDraft(settings.chatBubbleFontScale)
     var chatBackgroundImageOpacity by rememberSettingDraft(settings.chatBackgroundImageOpacity)
     var assistantSegmentedBubblesEnabled by rememberSettingDraft(settings.assistantSegmentedBubblesEnabled)
@@ -207,6 +208,7 @@ internal fun GlobalSettingsScreen(
         formatRepairModelId = formatRepairModelId,
         automaticFormatCheckEnabled = automaticFormatCheckEnabled,
         disableNarrativeModes = disableNarrativeModes,
+        storyOutlineEnabled = storyOutlineEnabled,
         siliconFlowApiKey = siliconFlowApiKey.trim(),
         allowCleartextModelApi = allowCleartextModelApi,
         experimentalApiModeEnabled = experimentalApiModeEnabled,
@@ -482,6 +484,19 @@ internal fun GlobalSettingsScreen(
                     onCheckedChange = { disableNarrativeModes = it },
                     label = "去除聚焦与推进选项"
                 )
+            }
+        },
+        SettingsEntry("story-outline", "reply", "启用剧情大纲推演", "启用剧情大纲推演") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) {
+                    CbText("启用剧情大纲推演", style = ChatBarTheme.typography.label)
+                    CbText(
+                        "开启后，对话完成时将在后台利用缓存滚动推演未来 3–5 轮剧情方向与幕后角色动向，并在会话「长期记忆」中显示剧情大纲分页。关闭后停止推演与注入，保留已有大纲。",
+                        color = ChatBarTheme.colors.mutedForeground,
+                        style = ChatBarTheme.typography.caption
+                    )
+                }
+                SettingsSwitch(storyOutlineEnabled, { storyOutlineEnabled = it }, label = "启用剧情大纲推演")
             }
         },
         SettingsEntry("history-status", "reply", "上下文剔除状态栏", "上下文剔除状态栏") {

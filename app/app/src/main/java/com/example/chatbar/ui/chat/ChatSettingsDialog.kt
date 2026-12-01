@@ -64,6 +64,7 @@ import com.example.chatbar.data.local.entity.PlayerSetting
 import com.example.chatbar.data.local.entity.SaveSlotSummary
 import com.example.chatbar.data.local.entity.SaveSlotImagePolicy
 import com.example.chatbar.data.local.entity.ChatSession
+import com.example.chatbar.data.local.entity.StoryOutlineStatus
 import com.example.chatbar.data.local.entity.DEFAULT_REPLY_LENGTH_CHARS
 import com.example.chatbar.data.local.entity.DEFAULT_MEMORY_LIMIT_CHARS
 import com.example.chatbar.data.local.entity.MAX_REPLY_LENGTH_CHARS
@@ -71,6 +72,8 @@ import com.example.chatbar.data.local.entity.MIN_REPLY_LENGTH_CHARS
 import com.example.chatbar.data.local.entity.VectorChunk
 import com.example.chatbar.data.local.entity.WorldBook
 import com.example.chatbar.domain.chat.PlaceholderRenderer
+import com.example.chatbar.domain.chat.STORY_OUTLINE_ROLL_INTERVAL
+import com.example.chatbar.domain.chat.StoryOutlineSnapshot
 import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.memory.MemoryTimelinePolicy
 import com.example.chatbar.domain.memory.MemoryBackfillPhase
@@ -105,6 +108,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
 
 @Composable
 fun ChatSettingsDialog(
@@ -131,6 +135,7 @@ fun ChatSettingsDialog(
     val ragStatus by viewModel.ragMemoryStatus.collectAsState()
     val ragBusy by viewModel.ragMemoryBusy.collectAsState()
     val memoryUi by viewModel.longTermMemoryUiState.collectAsState()
+    val storyOutlineError by viewModel.storyOutlineUiError.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var tab by remember { mutableIntStateOf(0) }
@@ -407,6 +412,14 @@ fun ChatSettingsDialog(
                         "长期记忆" -> LongTermMemoryContent(
                             session = session,
                             state = memoryUi,
+                            storyOutlineAvailable = globalAppSettings.storyOutlineEnabled,
+                            storyOutlineError = storyOutlineError,
+                            renderSessionText = ::renderSessionText,
+                            onEnableOutline = viewModel::setStoryOutlineEnabled,
+                            onRerunOutline = viewModel::rerunStoryOutline,
+                            onCancelOutline = viewModel::cancelStoryOutline,
+                            onEditOutline = viewModel::editStoryOutline,
+                            onClearOutline = viewModel::clearStoryOutline,
                             onRefresh = viewModel::refreshLongTermMemory,
                             onEditNode = viewModel::editMemoryNode,
                             onRegenerateNode = viewModel::regenerateMemoryNodeCandidate,
@@ -800,10 +813,27 @@ internal fun MemoryLimitAction(
     }
 }
 
+private enum class MemorySettingsPage(val label: String, val tier: MemoryTier? = null) {
+    HEAD("当前状态"),
+    OUTLINE("剧情大纲"),
+    EPISODE("近期流程", MemoryTier.EPISODE),
+    ARC("事件总结", MemoryTier.ARC),
+    ERA("故事进程", MemoryTier.ERA),
+    PREVIEW("注入预览")
+}
+
 @Composable
 private fun LongTermMemoryContent(
     session: ChatSession?,
     state: LongTermMemoryUiState,
+    storyOutlineAvailable: Boolean,
+    storyOutlineError: String?,
+    renderSessionText: (String) -> String,
+    onEnableOutline: (Boolean) -> Unit,
+    onRerunOutline: () -> Unit,
+    onCancelOutline: () -> Unit,
+    onEditOutline: (String) -> Unit,
+    onClearOutline: () -> Unit,
     onRefresh: () -> Unit,
     onEditNode: (String, String) -> Unit,
     onRegenerateNode: suspend (String, (String) -> Unit) -> Result<String>,
@@ -824,7 +854,10 @@ private fun LongTermMemoryContent(
     onLoadMoreHistory: (MemoryTier) -> Unit,
     onResolveDecision: (Boolean) -> Unit
 ) {
-    var page by remember { mutableIntStateOf(0) }
+    var page by remember { mutableStateOf(MemorySettingsPage.HEAD) }
+    val pages = MemorySettingsPage.entries.filter { storyOutlineAvailable || it != MemorySettingsPage.OUTLINE }
+    val activePage = page.takeIf { it in pages } ?: MemorySettingsPage.HEAD
+    LaunchedEffect(activePage) { if (page != activePage) page = activePage }
     var tierSection by remember { mutableIntStateOf(0) }
     var showBackfillConfirm by remember { mutableStateOf(false) }
     var showSourceRepairConfirm by remember { mutableStateOf(false) }
@@ -974,29 +1007,31 @@ private fun LongTermMemoryContent(
                 onOpenMaintenance = { showMaintenance = true },
                 onFullRegeneration = {
                     showMaintenance = true
-                    page = 0
+                    page = MemorySettingsPage.HEAD
                     onFullRegeneration()
                 },
                 onHeadRegeneration = {
                     showMaintenance = true
-                    page = 0
+                    page = MemorySettingsPage.HEAD
                     onHeadRegeneration()
                 }
             )
         }
-        CbTabs(listOf("当前状态", "近期流程", "事件总结", "故事进程", "注入预览"), page, { page = it })
+        CbTabs(pages.map { it.label }, pages.indexOf(activePage), { page = pages[it] })
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            when (page) {
-                0 -> MemoryHeadPage(
+            when (activePage) {
+                MemorySettingsPage.HEAD -> MemoryHeadPage(
                     state,
                     onEditHead
                 )
-                1, 2, 3 -> {
-                    val tier = when (page) {
-                        1 -> MemoryTier.EPISODE
-                        2 -> MemoryTier.ARC
-                        else -> MemoryTier.ERA
-                    }
+                MemorySettingsPage.OUTLINE -> if (session != null) {
+                    StoryOutlinePage(
+                        session, storyOutlineError, onEnableOutline, onRerunOutline,
+                        onCancelOutline, onEditOutline, onClearOutline
+                    )
+                }
+                MemorySettingsPage.EPISODE, MemorySettingsPage.ARC, MemorySettingsPage.ERA -> {
+                    val tier = checkNotNull(activePage.tier)
                     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         CbTabs(listOf("当前", "编辑", "历史"), tierSection, { tierSection = it })
                         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -1023,10 +1058,97 @@ private fun LongTermMemoryContent(
                         }
                     }
                 }
-                else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                MemorySettingsPage.PREVIEW -> Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     MemoryReadOnlyCard("Archive + HEAD", state.preview.ifBlank { "（空）" })
+                    val outline = StoryOutlineSnapshot.capture(
+                        storyOutlineAvailable, session?.storyOutlineEnabled == true, session?.storyOutline
+                    ).injection(renderSessionText)
+                    (outline?.content as? JsonPrimitive)?.let {
+                        MemoryReadOnlyCard("剧情大纲", it.content)
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun StoryOutlinePage(
+    session: ChatSession,
+    actionError: String?,
+    onEnabled: (Boolean) -> Unit,
+    onRerun: () -> Unit,
+    onCancel: () -> Unit,
+    onEdit: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    val outline = session.storyOutline
+    val content = outline?.content.orEmpty()
+    val running = outline?.status == StoryOutlineStatus.UPDATING
+    var draft by remember { mutableStateOf<String?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            CbText("本会话启用剧情大纲", modifier = Modifier.weight(1f), style = ChatBarTheme.typography.label)
+            SettingsSwitch(session.storyOutlineEnabled, onEnabled, label = "本会话启用剧情大纲")
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (running) CbSpinner(Modifier.size(16.dp))
+            val status = when (outline?.status) {
+                StoryOutlineStatus.UPDATING -> "推演中"
+                StoryOutlineStatus.ERROR -> "推演失败"
+                else -> "空闲"
+            }
+            val turns = outline?.turnsSinceUpdate ?: 0
+            val progress = if (outline?.stale == true || turns >= STORY_OUTLINE_ROLL_INTERVAL) "待重演"
+                else "已进行 $turns/$STORY_OUTLINE_ROLL_INTERVAL 轮"
+            CbText("$status · $progress", style = ChatBarTheme.typography.caption)
+        }
+        (actionError ?: outline?.lastError)?.let { CbText(it, style = ChatBarTheme.typography.caption) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CbButton(
+                if (running) "取消推演" else "立即重演",
+                if (running) onCancel else onRerun,
+                enabled = running || session.storyOutlineEnabled
+            )
+            CbButton("编辑", { draft = content }, variant = ButtonVariant.Outline)
+            CbButton("清空", { confirmClear = true }, enabled = content.isNotBlank(), variant = ButtonVariant.Outline)
+        }
+        MemoryReadOnlyCard(
+            if (outline?.isUserEdited == true) "剧情大纲 · 手动编辑" else "剧情大纲",
+            content.ifBlank { "完整回复后自动推演。也可立即重演或手动编辑。" }
+        )
+    }
+    draft?.let {
+        FullscreenTextEditor(
+            title = "编辑剧情大纲",
+            text = it,
+            onTextChange = { draft = it },
+            visible = true,
+            onDismiss = { draft = null },
+            onConfirm = { text -> onEdit(text); draft = null },
+            confirmIcon = AppIcons.Save
+        )
+    }
+    if (confirmClear) {
+        CbDialog(
+            onDismissRequest = { confirmClear = false },
+            title = "清空剧情大纲",
+            dismiss = { CbButton("取消", { confirmClear = false }, variant = ButtonVariant.Outline) },
+            confirm = {
+                CbButton("清空", {
+                    onClear()
+                    confirmClear = false
+                })
+            }
+        ) {
+            CbText("将删除已保存的大纲。启用时，下一次完整回复后会重新推演。")
         }
     }
 }

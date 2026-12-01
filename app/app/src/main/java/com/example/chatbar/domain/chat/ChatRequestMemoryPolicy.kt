@@ -16,11 +16,13 @@ object ChatRequestMemoryPolicy {
         archive: String?,
         headAndTimeline: String?,
         playerName: String?,
-        botName: String
+        botName: String,
+        storyOutline: ChatApiMessage? = null
     ): List<ChatApiMessage> = listOfNotNull(
         systemMessage(worldBookAndRag),
         archiveMessage(renderMemoryText(archive, playerName, botName)),
-        systemMessage(renderMemoryText(headAndTimeline, playerName, botName))
+        systemMessage(renderMemoryText(headAndTimeline, playerName, botName)),
+        storyOutline
     )
 
     fun containsArchive(messages: List<ChatApiMessage>): Boolean = messages.any { message ->

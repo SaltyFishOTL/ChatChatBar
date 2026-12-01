@@ -39,6 +39,9 @@ import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
 import com.example.chatbar.domain.chat.SaveSlotPackageStorage
 import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.domain.chat.StreamEvent
+import com.example.chatbar.domain.chat.StoryOutlineFork
+import com.example.chatbar.domain.chat.StoryOutlineSnapshot
+import com.example.chatbar.domain.chat.canSeedStoryOutline
 import com.example.chatbar.domain.chat.TimelineArchiveBoundaryPolicy
 import com.example.chatbar.domain.chat.editRoleplayMessageSegment
 import com.example.chatbar.domain.deletion.ReplyRemovalConflict
@@ -95,6 +98,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import com.example.chatbar.domain.chat.AutomaticChatImagePolicy
 import com.example.chatbar.domain.chat.ChatReplyCompletion
@@ -206,9 +210,10 @@ internal fun appendCurrentUserAndCcbTailMessages(
     strongPromptSystemSuffix: String,
     postUserSystemPrompt: String = "",
     narrativeModeSystemPrompt: String = ""
-) {
+): Int {
     require(userMessage.role == "user")
     messages.add(userMessage)
+    val throughCurrentUser = messages.size
     if (postUserSystemPrompt.isNotBlank()) {
         messages.add(ChatApiMessage.text(role = "system", content = postUserSystemPrompt))
     }
@@ -229,6 +234,7 @@ internal fun appendCurrentUserAndCcbTailMessages(
             content = PromptTemplates.CCB_POST_USER_ACK_ASSISTANT_PROMPT.trimIndent().trim()
         )
     )
+    return throughCurrentUser
 }
 
 private fun joinPromptParts(vararg parts: String): String = parts
@@ -2335,6 +2341,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         sendMessageInternal(
             content = effectiveContent,
             requestNarrativeMode = snapshotNarrativeMode(),
+            outlineSnapshot = snapshotStoryOutline(),
             imagePaths = imagePaths,
             persistUserMessage = !isBlank,
             resumeLatestUser = isBlank
@@ -2717,11 +2724,135 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
     private fun snapshotNarrativeMode(): ChatNarrativeMode? =
         _narrativeMode.value.takeUnless { settingsRepository.currentAppSettings.disableNarrativeModes }
 
+    private fun snapshotStoryOutline(): StoryOutlineSnapshot {
+        val session = _session.value
+        return StoryOutlineSnapshot.capture(
+            settingsRepository.currentAppSettings.storyOutlineEnabled,
+            session?.storyOutlineEnabled == true,
+            session?.storyOutline
+        )
+    }
+
+    private data class RecentStoryOutlineFork(
+        val fork: StoryOutlineFork,
+        val outlineContent: String?,
+        val publishedAt: Long
+    )
+
+    private val recentStoryOutlineFork = AtomicReference<RecentStoryOutlineFork?>()
+    private val storyOutlineCoordinator get() = ChatBarApp.instance.storyOutlineCoordinator
+
+    private fun rememberStoryOutlineFork(fork: StoryOutlineFork, outlineContent: String?) {
+        val publishedAt = android.os.SystemClock.elapsedRealtime()
+        recentStoryOutlineFork.set(RecentStoryOutlineFork(fork, outlineContent, publishedAt))
+        viewModelScope.launch {
+            delay(60_000)
+            recentStoryOutlineFork.updateAndGet { it?.takeUnless { entry -> entry.publishedAt <= publishedAt } }
+        }
+    }
+
+    fun rerunStoryOutline() {
+        if (!snapshotStoryOutline().enabled || _saveSlotOperation.value.busy) return
+        storyOutlineCoordinator.rerun(sessionId) { revision ->
+            val session = chatRepository.getSession(sessionId) ?: error("会话已不存在")
+            val environment = chatRequestEnvironment(session)
+            val buildFork: suspend () -> StoryOutlineFork = {
+                val (latest, latestAssistant) = chatRepository.latestStoryOutlineMessages(sessionId)
+                val cached = recentStoryOutlineFork.get()?.let { recent ->
+                    recent.fork.takeIf {
+                        latest != null && android.os.SystemClock.elapsedRealtime() - recent.publishedAt < 60_000 &&
+                            it.historyRevision == revision && it.model == environment.modelConfig &&
+                            it.basedOnMessageId == latest.id && latest.role == MessageRole.ASSISTANT &&
+                            it.finalAssistantReply == latest.displayContent &&
+                            recent.outlineContent == session.storyOutline?.content
+                    }
+                }
+                cached ?: buildManualStoryOutlineFork(environment, latest, latestAssistant, revision)
+            }
+            environment.modelConfig to buildFork
+        }
+    }
+
+    private suspend fun buildManualStoryOutlineFork(
+        environment: ChatRequestEnvironment,
+        latest: ChatMessage?,
+        latestAssistant: ChatMessage?,
+        revision: Long
+    ): StoryOutlineFork {
+        val session = environment.currentSession
+        val settings = environment.appSettings
+        val resumed = latest?.takeIf { it.role == MessageRole.USER }
+        val userMsg = resumed ?: ChatMessage.create(sessionId, MessageRole.USER, "")
+        val prepared = prepareChatRequest(
+            environment = environment,
+            requestNarrativeMode = session.narrativeMode.takeUnless { settings.disableNarrativeModes },
+            outlineSnapshot = StoryOutlineSnapshot(enabled = true, content = session.storyOutline?.content),
+            embeddingConfig = modelResolver.embeddingModel(settings),
+            effectiveContextWindowSize = effectiveContextWindowSize(session, settings),
+            userMsg = userMsg,
+            finalUserContent = userMsg.displayContent,
+            userMsgImages = userMsg.images,
+            content = "",
+            persistUserMessage = false,
+            resumedUserMessage = resumed,
+            alternativeTargetMessageId = null,
+            resumeLatestUser = resumed != null,
+            outlineOnly = true
+        )
+        return StoryOutlineFork(
+            environment.modelConfig, prepared.directorForkPrefix, prepared.promptCacheKey,
+            prepared.hasExistingOutline, prepared.ragDebugLogs, latestAssistant?.id, revision
+        )
+    }
+
+    fun cancelStoryOutline() = storyOutlineCoordinator.cancel(sessionId)
+
+    fun setStoryOutlineEnabled(enabled: Boolean) = storyOutlineUiAction {
+        chatRepository.setStoryOutlineEnabled(sessionId, enabled)
+    }
+
+    fun editStoryOutline(content: String) = storyOutlineUiAction {
+        storyOutlineCoordinator.cancel(sessionId)
+        val (_, assistant) = chatRepository.latestStoryOutlineMessages(sessionId)
+        chatRepository.mutateStoryOutline(sessionId) {
+            StoryOutlineState(
+                content = content,
+                updatedAt = System.currentTimeMillis(),
+                basedOnMessageId = assistant?.id,
+                isUserEdited = true
+            )
+        }
+    }
+
+    fun clearStoryOutline() = storyOutlineUiAction {
+        recentStoryOutlineFork.set(null)
+        storyOutlineCoordinator.cancel(sessionId)
+        chatRepository.mutateStoryOutline(sessionId) { null }
+    }
+
+    private fun storyOutlineUiAction(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            _storyOutlineUiError.value = null
+            try {
+                block()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(CHAT_VIEW_MODEL_TAG, "Story outline settings update failed", error)
+                _storyOutlineUiError.value = error.message ?: "剧情大纲保存失败"
+            }
+        }
+    }
+
+    private val _storyOutlineUiError = MutableStateFlow<String?>(null)
+    val storyOutlineUiError = _storyOutlineUiError.asStateFlow()
+
     private data class RegenerationTarget(val message: ChatMessage, val timelineRevision: Long)
 
     private fun sendMessageInternal(
         content: String,
         requestNarrativeMode: ChatNarrativeMode?,
+        outlineSnapshot: StoryOutlineSnapshot,
         imagePaths: List<String> = emptyList(),
         persistUserMessage: Boolean,
         resumeLatestUser: Boolean = false,
@@ -2744,56 +2875,23 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 val cachedSession = _session.value ?: return@launch
                 val currentSession = chatRepository.getSession(sessionId) ?: cachedSession
                 _session.value = currentSession
-                val storedCard = characterRepository.getById(currentSession.characterCardId)
-                if (storedCard == null) {
-                    _characterCard.value = null
-                    _isArchived.value = true
+                val environment = try {
+                    chatRequestEnvironment(currentSession)
+                } catch (error: ChatRequestConfigurationException) {
+                    if (error.archived) {
+                        _characterCard.value = null
+                        _isArchived.value = true
+                    } else {
+                        addSystemMessage(error.message.orEmpty())
+                    }
                     _isResponding.value = false
                     return@launch
                 }
-                _characterCard.value = storedCard
-                val charCard = com.example.chatbar.domain.chat.SessionCharacterParticipationPolicy.effectiveCard(currentSession, storedCard)
-                val appSettings = settingsRepository.getAppSettings()
-                val activeFormatCard = resolveFormatCardForRequest(
-                    sessionFormatCardId = currentSession.formatCardId,
-                    defaultFormatCardId = appSettings.defaultFormatCardId,
-                    availableCards = formatCardRepository.getAll()
-                )
-                FormatCardUserToolPolicy.firstValidationError(activeFormatCard?.userTools.orEmpty())
-                    ?.let { error ->
-                        addSystemMessage("用户工具配置无效：$error")
-                        _isResponding.value = false
-                        return@launch
-                    }
-                val playerSettingObj = settingsRepository.getPlayerSetting()
-                val activePlayerSetting = currentSession.playerSetting?.takeIf { it.isNotBlank() }
-                    ?: playerSettingObj.globalPersona
-                val activePlayerName = currentSession.playerName?.takeIf { it.isNotBlank() }
-                    ?: playerSettingObj.playerName
-                val activePlayerNameOrNull = activePlayerName.takeIf { it.isNotBlank() }
-                val renderSessionText: (String) -> String = { text ->
-                    PlaceholderRenderer.render(text, activePlayerNameOrNull, charCard.effectiveBotName)
-                }
-
-                // 确定要使用的 LLM 模型
-                val configurationStatus = modelResolver.status(currentSession.modelId, appSettings)
-                val modelConfig = modelResolver.resolveChatModel(currentSession.modelId, appSettings)
-                    ?: run {
-                        addSystemMessage("错误：${configurationStatus.errors.firstOrNull() ?: "未找到可用模型配置"}")
-                        _isResponding.value = false
-                        return@launch
-                    }
-                if (
-                    !isModelAuthenticationConfigured(
-                        baseUrl = modelConfig.baseUrl,
-                        apiKey = modelConfig.apiKey,
-                        allowCleartextModelApi = appSettings.allowCleartextModelApi
-                    )
-                ) {
-                    addSystemMessage("错误：${configurationStatus.errors.firstOrNull() ?: "API Key 未配置"}")
-                    _isResponding.value = false
-                    return@launch
-                }
+                _characterCard.value = environment.storedCard
+                val modelConfig = environment.modelConfig
+                val appSettings = environment.appSettings
+                val activeFormatCard = environment.activeFormatCard
+                val renderSessionText = environment.renderSessionText
 
                 // 确定是否要用 Embedding 做 RAG 检索
                 startStreamingForegroundWork()
@@ -2861,576 +2959,16 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 }
 
                 val effectiveContextWindowSize = effectiveContextWindowSize(currentSession, appSettings)
-                val boundaryView = if (currentSession.longTermMemoryEnabled) {
-                    runCatching { longTermMemoryService.promptView(sessionId) }.getOrNull()
-                } else {
-                    null
-                }
-                val candidateSnapshot = chatRepository.getContextCandidateSnapshot(
-                    sessionId = sessionId,
-                    recentTurnCount = effectiveContextWindowSize + 6,
-                    includeSourceTurnIds = boundaryView?.pendingSourceTurnIds.orEmpty()
-                )
-                val allMsgs = candidateSnapshot.messages.filterNot { it.id == alternativeTargetMessageId }
-                // Assess references against the query universe, before context/RAG budget projection.
-                // Bind a persisted request to its own USER, not a concurrent later append.
-                val actionCandidates = if (persistUserMessage || resumedUserMessage != null) {
-                    val currentIndex = allMsgs.indexOfLast { it.id == userMsg.id && it.role == MessageRole.USER }
-                    if (currentIndex >= 0) allMsgs.take(currentIndex + 1) else emptyList()
-                } else allMsgs
-                val actionRequestSource = ChatHistoryActionRequestSource.forSend(
-                    persistsNewUser = persistUserMessage,
-                    resumedUser = resumedUserMessage,
-                    regeneratesAlternative = alternativeTargetMessageId != null,
-                    continuesFromUi = resumeLatestUser,
-                )
-                val actionProjection = ChatHistoryActionProjection.prepare(
-                    candidates = actionCandidates,
-                    completeRecentMessageIds = candidateSnapshot.completeRecentMessageIds,
-                    requestSource = actionRequestSource
-                )
-                val pruneRevision = chatRepository.ragSourceRevision(sessionId)
-                replyRemovalCoordinator.withCurrentRagSources(sessionId, pruneRevision) {
-                    ChatBarApp.instance.ragRepository.pruneChatMemory(
-                        sessionId = sessionId,
-                        liveMessageIds = chatRepository.getMessageIds(sessionId)
-                    )
-                }
-                var contextMsgs = TimelineArchiveBoundaryPolicy.expandDirectContextToWholeTurns(
-                    allMsgs,
-                    contextWindowManager.getRecentMessages(allMsgs, effectiveContextWindowSize)
-                )
-                if (currentSession.longTermMemoryEnabled) {
-                    contextMsgs = TimelineArchiveBoundaryPolicy.expandDirectContextAfterArchive(
-                        allMessages = allMsgs,
-                        directContext = contextMsgs,
-                        pendingSourceTurnIds = boundaryView?.pendingSourceTurnIds.orEmpty()
-                    )
-                }
-                val renderedContextMsgs = contextMsgs.map {
-                    PlaceholderRenderer.renderMessage(actionProjection.forRetrieval(it), activePlayerNameOrNull, charCard.effectiveBotName)
-                }
-                val currentRetrievalUserContent = when {
-                    persistUserMessage || resumedUserMessage != null -> finalUserContent
-                    alternativeTargetMessageId != null -> contextMsgs.lastOrNull {
-                        it.role == MessageRole.USER
-                    }?.displayContent ?: content
-                    else -> content
-                }.let(renderSessionText)
-                val retrievalCredentialMsgs = buildRagRetrievalCredentialMessages(
-                    contextMsgs = renderedContextMsgs,
-                    currentUserMessageId = userMsg.id,
-                    currentUserContent = currentRetrievalUserContent
-                )
-                val activeContextMessageIds = contextMsgs.map { it.id }.toSet()
-                val indexedDocumentCount = maxOf(
-                    charCard.ragIndexDone,
-                    charCard.customDocuments.count { it.ragChunkCount > 0 }
-                )
-                val ragSourcePlan = RagSourcePlan.create(
-                    documentCount = charCard.customDocuments.size,
-                    indexedDocumentCount = indexedDocumentCount,
-                    messageGroupCount = chatRepository.getMessageTurnCount(sessionId),
-                    contextWindowSize = effectiveContextWindowSize,
-                    documentRecallCount = appSettings.docRagTopK,
-                    memoryRecallCount = appSettings.memoryRagTopK
-                )
                 try {
-                    // 4. RAG 检索
-                    val ragDebugLogs = mutableListOf<String>()
-                    val ragResults = if (appSettings.ragInjectionMode.equals("OFF", ignoreCase = true)) {
-                        ragDebugLogs.add("RAG 检索跳过：RAG 注入强度为关闭。")
-                        emptyList()
-                    } else if (!ragSourcePlan.shouldRetrieve) {
-                        val reason = if (appSettings.docRagTopK <= 0 && appSettings.memoryRagTopK <= 0) {
-                            "文档与记忆召回数量均为 0"
-                        } else {
-                            "没有启用且可召回的已索引文档或上下文外消息"
-                        }
-                        ragDebugLogs.add("RAG 检索跳过：$reason。")
-                        emptyList()
-                    } else if (embeddingConfig != null) {
-                        if (appSettings.docRagTopK <= 0) {
-                            ragDebugLogs.add("知识库文档召回跳过：文档召回数量为 0。")
-                        }
-                        if (appSettings.memoryRagTopK <= 0) {
-                            ragDebugLogs.add("对话记忆召回跳过：记忆召回数量为 0。")
-                        }
-                        if (ragSourcePlan.includeDocuments && charCard.ragIndexStatus != "COMPLETE") {
-                            ragDebugLogs.add("角色卡 RAG 索引未完成：${charCard.ragIndexStatus} ${charCard.ragIndexDone}/${charCard.ragIndexTotal}。${charCard.ragIndexMessage.orEmpty()}")
-                        }
-                        ragDebugLogs.add("开始 RAG 检索。来源: documents=${ragSourcePlan.includeDocuments}, memory=${ragSourcePlan.includeMemory}; Embedding配置: [${embeddingConfig.displayName}], 目标模型: ${embeddingConfig.modelName}")
-                        try {
-                            val retrievalChunks = replyRemovalCoordinator.getChunksForRetrieval(
-                                characterId = charCard.id.takeIf { ragSourcePlan.includeDocuments },
-                                sessionId = sessionId.takeIf { ragSourcePlan.includeMemory }
-                            )
-                            val currentEmbeddingKey = ragManager.embeddingKey(embeddingConfig)
-                            val allDocChunks = retrievalChunks.filter { it.sourceType == ChunkSourceType.DOCUMENT }
-                            val legacyDocChunks = allDocChunks.filter { it.metadata["embeddingKey"].isNullOrBlank() }
-                            val mismatchedDocChunks = allDocChunks.filter {
-                                val key = it.metadata["embeddingKey"]
-                                !key.isNullOrBlank() && key != currentEmbeddingKey
-                            }
-                            val docChunks = allDocChunks.filter { it.metadata["embeddingKey"] == currentEmbeddingKey }
-                            val allMemChunks = retrievalChunks.filter { it.sourceType == ChunkSourceType.CHAT_MEMORY }
-                            val staleAutomaticChunks = allMemChunks.filter(ChatMemoryIndexPolicy::needsAutomaticRebuild)
-                            val memChunks = allMemChunks.filter { chunk ->
-                                ChatMemoryIndexPolicy.isManualChunk(chunk) ||
-                                    !ChatMemoryIndexPolicy.needsAutomaticRebuild(chunk) &&
-                                    chunk.messageIds().none { it in activeContextMessageIds }
-                            }
-                            val searchableMemChunks = memChunks
-                            val filteredMemCount = allMemChunks.size - staleAutomaticChunks.size - memChunks.size
-                            ragDebugLogs.add("RAG split retrieval: document candidates=${docChunks.size}; ignored legacy document chunks=${legacyDocChunks.size}; ignored embedding-mismatch document chunks=${mismatchedDocChunks.size}; chat_memory candidates=${allMemChunks.size}; active context messages=${activeContextMessageIds.size}; eligible chat_memory after context filter=${memChunks.size}.")
-                            if (legacyDocChunks.isNotEmpty() || mismatchedDocChunks.isNotEmpty()) {
-                                ragDebugLogs.add("Document RAG index uses a different or unknown embedding model. Rebuild the character card RAG index before judging recall quality.")
-                            }
-                            if (filteredMemCount > 0) {
-                                ragDebugLogs.add("Filtered $filteredMemCount chat_memory chunks because they overlap messages already sent in the normal context window.")
-                            }
-                            if (staleAutomaticChunks.isNotEmpty()) {
-                                ragDebugLogs.add("Ignored ${staleAutomaticChunks.size} stale automatic memory chunks. Rebuild them from the RAG library page.")
-                            }
-
-                            ragDebugLogs.add("数据库向量块查询完成。知识库文档块数: ${docChunks.size}, 对话记忆块数: ${memChunks.size} (已排除角色设定块)")
-
-                            if (docChunks.isEmpty() && memChunks.isEmpty()) {
-                                ragDebugLogs.add("警告：数据库中未检索到任何知识库文档或对话记忆块。")
-                                emptyList()
-                            } else {
-                                ragDebugLogs.add("Retrieval planner uses current chat model: ${modelConfig.displayName}")
-                                val retrievalPlanResult = retrievalPlanner.plan(
-                                    currentUserContent = currentRetrievalUserContent,
-                                    contextMessages = retrievalCredentialMsgs,
-                                    characterName = charCard.name,
-                                    modelConfig = modelConfig
-                                )
-                                val retrievalPlan = retrievalPlanResult.plan
-                                if (retrievalPlan != null) {
-                                    ragDebugLogs.add(retrievalPlan.toDebugLog())
-                                } else {
-                                    ragDebugLogs.add(
-                                        buildString {
-                                            append("Retrieval planner failed. Fallback to local mixed retrieval query.")
-                                            retrievalPlanResult.failureReason?.let { append(" reason=$it") }
-                                        }
-                                    )
-                                }
-                                ragDebugLogs.add(
-                                    buildString {
-                                        append("Raw planner response preview (${retrievalPlanResult.rawResponsePreview.length} chars):\n")
-                                        append(retrievalPlanResult.rawResponsePreview.ifBlank { "<empty>" })
-                                    }
-                                )
-
-                                if (retrievalPlan != null &&
-                                    !retrievalPlan.shouldRecall
-                                ) {
-                                    ragDebugLogs.add("Retrieval planner skipped RAG: no topic/query/entity returned.")
-                                    emptyList()
-                                } else {
-                                val ragQuery = retrievalPlan?.toRagQuery(
-                                    currentRetrievalUserContent,
-                                    retrievalCredentialMsgs
-                                ) ?: buildRagQuery(currentRetrievalUserContent, retrievalCredentialMsgs)
-                                val queryEmbedding = ChatBarApp.instance.embeddingService.getEmbedding(ragQuery, embeddingConfig)
-                                ragDebugLogs.add("RAG query text (${ragQuery.length} chars):\n${ragQuery.take(1200)}")
-                                ragDebugLogs.add("RAG retrieval credentials: last_assistant=${retrievalCredentialMsgs.size}, current_user=1.")
-                                ragDebugLogs.add("查询文本 Embedding 计算完成。维度: ${queryEmbedding.size}")
-
-                                val rankedDocChunks = if (ragSourcePlan.includeDocuments) {
-                                    rankChunksByMultiRoute(
-                                        chunks = docChunks,
-                                        queryEmbedding = queryEmbedding,
-                                        ragQuery = ragQuery,
-                                        embeddingKey = currentEmbeddingKey,
-                                        routeLimit = routeCandidateLimit(appSettings.docRagTopK, docChunks.size)
-                                    )
-                                } else {
-                                    emptyList()
-                                }
-
-                                val rankedMemChunks = if (ragSourcePlan.includeMemory) {
-                                    rankChunksByMultiRoute(
-                                        chunks = searchableMemChunks,
-                                        queryEmbedding = queryEmbedding,
-                                        ragQuery = ragQuery,
-                                        embeddingKey = currentEmbeddingKey,
-                                        routeLimit = routeCandidateLimit(appSettings.memoryRagTopK, searchableMemChunks.size)
-                                    )
-                                } else {
-                                    emptyList()
-                                }
-
-                                val mismatchedSourceLabelCount = docChunks.count { it.hasMismatchedSourceLabel() }
-                                if (mismatchedSourceLabelCount > 0) {
-                                    ragDebugLogs.add("Document chunk source integrity warning: mismatched content source vs metadata source=$mismatchedSourceLabelCount/${docChunks.size}. Rebuild index if this stays non-zero.")
-                                }
-
-                                val topDocCandidates = rankedDocChunks.take(routeCandidateLimit(appSettings.docRagTopK, rankedDocChunks.size))
-                                val eligibleDocCandidates = topDocCandidates.filter {
-                                    it.vectorScore?.let { score -> score >= appSettings.docRagSimilarityThreshold } == true ||
-                                        it.lexicalScore >= DOCUMENT_LEXICAL_ACCEPT_THRESHOLD
-                                }
-                                val topDocChunks = eligibleDocCandidates.withSourceDiversity(appSettings.docRagTopK)
-                                if (topDocCandidates.isNotEmpty() && topDocChunks.isEmpty()) {
-                                    ragDebugLogs.add(
-                                        "Document RAG topK candidates all below threshold ${appSettings.docRagSimilarityThreshold}. Best scores: " +
-                                            topDocCandidates.take(5).joinToString(", ") { "%.4f".format(it.combinedScore) }
-                                    )
-                                }
-                                val eligibleMemChunks = rankedMemChunks.filter {
-                                    it.vectorScore?.let { score -> score >= appSettings.memoryRagSimilarityThreshold } == true ||
-                                        it.lexicalScore >= MEMORY_LEXICAL_ACCEPT_THRESHOLD
-                                }
-                                val currentRecallIds = replyRemovalCoordinator.selectCurrentRecallIds(
-                                    sessionId, eligibleMemChunks.map { it.chunk }, appSettings.memoryRagTopK
-                                ) { PlaceholderRenderer.renderMessage(it, activePlayerNameOrNull, charCard.effectiveBotName) }
-                                val topMemChunks = eligibleMemChunks.filter { it.chunk.id in currentRecallIds }
-                                if (rankedDocChunks.isNotEmpty()) {
-                                    ragDebugLogs.add(
-                                        "Document multi-route top scores: " +
-                                            rankedDocChunks.take(10).joinToString("\n") { rank ->
-                                                val chunk = rank.chunk
-                                                val metaSource = chunk.metadata["sourceLabel"]
-                                                    ?: chunk.metadata["fileName"]
-                                                    ?: chunk.id
-                                                val contentSource = chunk.contentSourceLabel() ?: "no-content-source"
-                                                "rrf=${"%.4f".format(rank.rrfScore)} combined=${"%.4f".format(rank.combinedScore)} vector=${rank.vectorScore?.let { "%.4f".format(it) } ?: "-"}@${rank.vectorRank ?: "-"} lexical=${"%.4f".format(rank.lexicalScore)}@${rank.lexicalRank ?: "-"} | meta=$metaSource | content=$contentSource"
-                                            }
-                                    )
-                                    val topSources = rankedDocChunks.take(20)
-                                        .map { it.chunk.metadata["sourceLabel"] ?: it.chunk.metadata["fileName"] ?: "unknown" }
-                                        .groupingBy { it.substringBefore(" > ") }
-                                        .eachCount()
-                                    ragDebugLogs.add("Document top20 source distribution: $topSources")
-                                    val finalSources = topDocChunks
-                                        .map { it.chunk.sourceDiversityKey() }
-                                        .groupingBy { it }
-                                        .eachCount()
-                                    ragDebugLogs.add("Document final source distribution after local rerank: $finalSources")
-                                }
-                                if (rankedMemChunks.isNotEmpty()) {
-                                    ragDebugLogs.add(
-                                        "Chat memory multi-route top scores: " +
-                                            rankedMemChunks.take(10).joinToString("\n") { rank ->
-                                                "rrf=${"%.4f".format(rank.rrfScore)} combined=${"%.4f".format(rank.combinedScore)} vector=${rank.vectorScore?.let { "%.4f".format(it) } ?: "-"}@${rank.vectorRank ?: "-"} lexical=${"%.4f".format(rank.lexicalScore)}@${rank.lexicalRank ?: "-"} | messageIds=${rank.chunk.messageIds()}"
-                                            }
-                                    )
-                                }
-
-                                if (ragSourcePlan.includeDocuments) {
-                                    ragDebugLogs.add("知识库文档召回完成。阈值: ${appSettings.docRagSimilarityThreshold}, Top-K: ${appSettings.docRagTopK}。召回块数: ${topDocChunks.size}")
-                                }
-                                if (ragSourcePlan.includeMemory) {
-                                    ragDebugLogs.add("对话记忆召回完成。阈值: ${appSettings.memoryRagSimilarityThreshold}, Top-K: ${appSettings.memoryRagTopK}。召回块数: ${topMemChunks.size}")
-                                }
-
-                                val finalCards = (topDocChunks.map { it.chunk } +
-                                    topMemChunks.map { it.chunk })
-                                    .distinctBy { it.id }
-                                    .map { RetrievedKnowledgeCard.fromChunk(it) }
-                                if (finalCards.isNotEmpty()) {
-                                    ragDebugLogs.add("--- 最终召回的文本块详情 ---")
-                                    finalCards.forEachIndexed { i, card ->
-                                        ragDebugLogs.add("[召回 ${i + 1} | 类型: ${card.type} | 来源: ${card.sourceLabel} | ID: ${card.sourceId}]\n${card.content}")
-                                    }
-                                }
-                                finalCards
-                                }
-                            }
-                        } catch (e: Exception) {
-                            ragDebugLogs.add("错误：RAG 检索过程中抛出异常: ${e.message}")
-                            emptyList()
-                        }
-                    } else {
-                        ragDebugLogs.add("RAG 检索未启用：未配置全局 Embedding 模型。")
-                        emptyList()
-                    }
-
-                    // 5. 组装 System Prompt
-                    val (wbPrompt, wbOutlets, wbTimed) = buildWorldBookPrompt(
-                        card = charCard,
-                        session = currentSession,
-                        previousTimed = currentSession.timedWorldInfo,
-                        excludedMessageId = alternativeTargetMessageId,
-                        transientUserMessage = userMsg.takeIf {
-                            !persistUserMessage && resumedUserMessage == null &&
-                                alternativeTargetMessageId == null && finalUserContent.isNotBlank()
-                        },
-                        scanContext = com.example.chatbar.domain.worldbook.WorldBookScanContext.fromCard(
-                            charCard, activePlayerSetting, activePlayerNameOrNull
-                        ),
-                        debugLogs = ragDebugLogs
+                    val outlineHistoryRevision = if (outlineSnapshot.enabled) {
+                        chatRepository.storyOutlineHistoryRevision(sessionId)
+                    } else 0L
+                    val prepared = prepareChatRequest(
+                        environment, requestNarrativeMode, outlineSnapshot, embeddingConfig,
+                        effectiveContextWindowSize, userMsg, finalUserContent, userMsgImages,
+                        content, persistUserMessage, resumedUserMessage, alternativeTargetMessageId, resumeLatestUser
                     )
-                    if (wbTimed != currentSession.timedWorldInfo) {
-                        _session.value = chatRepository.updateSessionWorldBookClock(
-                            sessionId, currentSession.characterCardId, wbTimed
-                        )
-                    }
-                    val replyLength = currentSession.replyLength
-                    val renderedFormatCardContent = activeFormatCard
-                        ?.content
-                        ?.takeIf(String::isNotBlank)
-                        ?.let { formatCardContent ->
-                            promptAssembler.renderFormatCardForUserMessage(
-                                content = formatCardContent,
-                                playerName = activePlayerNameOrNull,
-                                botName = charCard.effectiveBotName,
-                                worldBookOutlets = wbOutlets
-                            )
-                        }
-                    // 当前输入不属于历史；完整上一轮作为末尾热区，其余消息留在稳定缓存之后。
-                    val regenTargetUserMsg = resumedUserMessage ?: if (alternativeTargetMessageId != null) {
-                        contextMsgs.lastOrNull { it.role == MessageRole.USER }
-                    } else null
-                    val currentUserContent = when {
-                        persistUserMessage -> renderSessionText(finalUserContent)
-                        regenTargetUserMsg != null -> renderSessionText(regenTargetUserMsg.displayContent)
-                        content.isNotBlank() -> renderSessionText(content)
-                        else -> null
-                    }
-                    val currentUserImages = when {
-                        persistUserMessage -> userMsgImages
-                        regenTargetUserMsg != null -> regenTargetUserMsg.images
-                        else -> emptyList()
-                    }
-                    val requestUserContent = currentUserContent?.let { text ->
-                        FormatCardUserToolPolicy.appendRequestSuffix(
-                            userContent = text,
-                            tools = activeFormatCard?.userTools.orEmpty(),
-                        )
-                    }
-                    val currentUserApiMessage = requestUserContent?.let { text ->
-                        if (currentUserImages.isNotEmpty() && modelConfig.isMultimodal) {
-                            try {
-                                val base64 = encodeImageToBase64(currentUserImages.first())
-                                ChatApiMessage.withImage(role = "user", text = text, imageBase64 = base64)
-                            } catch (e: Exception) {
-                                text.takeIf(String::isNotBlank)?.let { ChatApiMessage.text("user", it) }
-                            }
-                        } else {
-                            text.takeIf(String::isNotBlank)?.let { ChatApiMessage.text("user", it) }
-                        }
-                    }
-                    narrativeEcho = NarrativeHistoryEcho.forDispatchedRequest(
-                        requestNarrativeMode,
-                        renderedFormatCardContent,
-                        modelConfig.formatPromptPosition,
-                        hasCurrentUser = currentUserApiMessage != null,
-                    )
-                    val latestMessageId = when {
-                        persistUserMessage -> userMsg.id
-                        regenTargetUserMsg != null -> regenTargetUserMsg.id
-                        else -> null
-                    }
-                    val promptMessageGroups = contextWindowManager.getPromptMessageGroups(
-                        contextMessages = contextMsgs,
-                        latestMessageId = latestMessageId
-                    )
-                    val requirementsSystemPrompt =
-                        PromptTemplates.currentTurnOutputRequirementsSystemPrompt(
-                            formatCardContent = renderedFormatCardContent,
-                            replyLength = replyLength,
-                            includeFormatHistoryContinuityNotice =
-                                ChatHistoryPromptPolicy.shouldIncludeFormatContinuityNotice(
-                                    excludeAssistantStatusFromHistory =
-                                        appSettings.excludeAssistantStatusFromHistory,
-                                    formatCardContent = renderedFormatCardContent,
-                                    earlierHistoryMessages = promptMessageGroups.historyMessages
-                                )
-                        )
-                    fun assemblePromptLayers() =
-                        promptAssembler.assembleCachePromptLayers(
-                            characterCard = charCard,
-                            playerSetting = activePlayerSetting,
-                            playerName = activePlayerName.takeIf { it.isNotBlank() },
-                            supplementarySetting = currentSession.supplementarySetting?.takeIf { it.isNotBlank() },
-                            ragResults = ragResults,
-                            ragInjectionMode = appSettings.ragInjectionMode,
-                            replyLength = replyLength,
-                            replyLanguage = currentSession.replyLanguage?.takeIf { it.isNotBlank() },
-                            memoryArchive = null,
-                            memoryHeadAndTimeline = null,
-                            worldBookPrompt = wbPrompt,
-                            worldBookOutlets = wbOutlets,
-                            narrativeMode = requestNarrativeMode
-                        )
-                    val memoryView = if (currentSession.longTermMemoryEnabled) {
-                        longTermMemoryService.promptView(sessionId).also { view ->
-                            check(view.usedArchiveChars == 0 || view.archive.isNotBlank()) {
-                                "长期记忆Archive有正文，但请求快照为空"
-                            }
-                        }
-                    } else {
-                        null
-                    }
-                    val renderedMemoryArchive = memoryView?.archive?.let(renderSessionText)
-                    val renderedMemoryHeadAndTimeline = memoryView?.headAndTimeline?.let(renderSessionText)
-                    val promptLayers = assemblePromptLayers()
-                    val positionedRequirementsSystemPrompt = joinPromptParts(
-                        requirementsSystemPrompt,
-                        promptLayers.replyConstraintsSystemPrompt,
-                        PromptTemplates.replyTailSystemPrompt(
-                            replyLength = replyLength,
-                            roleplaySpeakerFormatEnabled = _assistantSegmentedBubblesEnabled.value,
-                            characterNames = charCard.characters.map { it.name }
-                        )
-                    )
-                    val stablePrefixMessages = buildCcbStablePrefixMessages(
-                        coreSystemPrompt = promptLayers.coreSystemPrompt,
-                        stableContextSystemPrompt = promptLayers.stableContextSystemPrompt,
-                        positionedRequirementsSystemPrompt = positionedRequirementsSystemPrompt,
-                        formatPromptPosition = modelConfig.formatPromptPosition,
-                        settingReferenceSystemPrompt = promptLayers.settingReferenceSystemPrompt,
-                        playerSystemPrompt = promptLayers.playerSystemPrompt,
-                        supplementarySystemPrompt = promptLayers.supplementarySystemPrompt,
-                        narrativeModeSystemPrompt = promptLayers.narrativeModeSystemPrompt
-                    )
-                    val promptCacheKey = stablePrefixMessages
-                        .takeIf { promptLayers.stablePrefixCacheable && it.isNotEmpty() }
-                        ?.let(PromptCacheKeyFactory::cacheKey)
-
-                    val apiMessages = stablePrefixMessages.toMutableList()
-                    narrativeEcho.recordDispatchedCharacterCore(
-                        promptLayers.coreSystemPrompt,
-                        hasCustomInstructions = charCard.systemPrompt.isNotBlank(),
-                    )
-                    narrativeEcho.recordDispatchedCharacterSettingsHeadings(promptLayers.stableContextSystemPrompt)
-                    promptLayers.recordDispatchedWorldBookHeadings(narrativeEcho)
-                    narrativeEcho.recordDispatchedSupplementarySettings(promptLayers.supplementarySystemPrompt)
-                    narrativeEcho.recordDispatchedPlayerSettings(promptLayers.playerSystemPrompt)
-
-                    suspend fun addContextMessage(
-                        msg: ChatMessage,
-                        zone: ChatHistoryPromptZone
-                    ) {
-                        val role = msg.role.name.lowercase()
-                        val sourceText = actionProjection.sourceForHistory(
-                            msg, stripStatus = appSettings.excludeAssistantStatusFromHistory &&
-                                zone == ChatHistoryPromptZone.EARLIER_HISTORY,
-                        )
-                        val renderedBody = renderSessionText(sourceText)
-                        val hasSupportedImage = msg.images.isNotEmpty() &&
-                            modelConfig.isMultimodal &&
-                            msg.role == MessageRole.USER
-                        val payloadText = ChatHistoryPromptPolicy.payloadText(
-                            renderedBody = renderedBody,
-                            hasSupportedImage = hasSupportedImage
-                        ) ?: return
-                        val history = ChatHistoryPromptPolicy.renderedHistory(
-                            msg, payloadText,
-                            narrativeModesEnabled = requestNarrativeMode != null,
-                            legacyHistoryWrapperDeclaredAsOutput = narrativeEcho.declaresLegacyHistoryWrapper,
-                        )
-                        val text = history.text
-                        if (hasSupportedImage) {
-                            try {
-                                val base64 = encodeImageToBase64(msg.images.first())
-                                apiMessages.add(
-                                    ChatApiMessage.withImage(
-                                        role = role,
-                                        text = text,
-                                        imageBase64 = base64
-                                    )
-                                )
-                            } catch (e: Exception) {
-                                if (renderedBody.isBlank()) return
-                                apiMessages.add(ChatApiMessage.text(role, text))
-                            }
-                        } else {
-                            apiMessages.add(ChatApiMessage.text(role, text))
-                        }
-                        when (msg.role) {
-                            MessageRole.ASSISTANT -> narrativeEcho.recordHistoryProjection(
-                                payloadText, text, history.retainsLegacyFraming,
-                            )
-                            MessageRole.USER -> narrativeEcho.recordNarrativePrompt("", text)
-                            else -> Unit
-                        }
-                    }
-
-                    fun addHistorySectionHeading(section: String) {
-                        val heading = PromptTemplates.sectionHeading(section)
-                        apiMessages.add(ChatApiMessage.text("system", heading))
-                        narrativeEcho.recordDispatchedHistoryHeading(heading)
-                    }
-
-                    // Archive 位于设定确认之后、原始聊天历史之前。
-                    ChatRequestMemoryPolicy.archiveMessage(renderedMemoryArchive)?.let(apiMessages::add)
-                    if (promptMessageGroups.historyMessages.isNotEmpty()) {
-                        addHistorySectionHeading(PromptTemplates.SECTION_CHAT_HISTORY)
-                    }
-                    for (msg in promptMessageGroups.historyMessages) {
-                        addContextMessage(
-                            msg = msg,
-                            zone = ChatHistoryPromptZone.EARLIER_HISTORY
-                        )
-                    }
-
-                    // 记忆召回紧接历史，HEAD 保持在上一轮之前。
-                    ChatRequestMemoryPolicy.orderedDynamicMessages(
-                        worldBookAndRag = promptLayers.memoryRagSystemPrompt,
-                        archive = null,
-                        headAndTimeline = memoryView?.headAndTimeline,
-                        playerName = activePlayerNameOrNull,
-                        botName = charCard.effectiveBotName
-                    ).forEach(apiMessages::add)
-                    if (promptMessageGroups.previousTurnMessages.isNotEmpty()) {
-                        addHistorySectionHeading(PromptTemplates.SECTION_PREVIOUS_TURN)
-                    }
-                    for (msg in promptMessageGroups.previousTurnMessages) {
-                        addContextMessage(
-                            msg = msg,
-                            zone = ChatHistoryPromptZone.PREVIOUS_TURN
-                        )
-                    }
-
-                    apiMessages.add(ChatApiMessage.text(
-                        "system", PromptTemplates.CCB_CONTINUATION_SYSTEM_PROMPT.trimIndent().trim()
-                    ))
-                    val postUserSystemPrompt = buildCcbFinalTailSystemPrompt(
-                        postHistorySystemPrompt = promptLayers.tailSystemPrompt,
-                        positionedRequirementsSystemPrompt = positionedRequirementsSystemPrompt,
-                        formatPromptPosition = modelConfig.formatPromptPosition
-                    )
-
-                    // 3. 本次用户输入；随后加入可选强提示 System 和 CCB assistant 开写尾缀。
-                    narrativeEcho.recordNarrativePrompt(promptLayers.narrativeModeSystemPrompt, null)
-                    if (currentUserApiMessage != null) {
-                        val strongPromptSystemSuffix = FormatCardUserToolPolicy.strongPromptSystemSuffix(
-                            activeFormatCard?.userTools.orEmpty()
-                        )
-                        val narrativeModeTail = ChatHistoryPromptPolicy.narrativeTailDispatch(
-                            requestNarrativeMode,
-                            contextMsgs,
-                            alternativeTargetMessageId?.let { chatRepository.getMessage(it, sessionId) },
-                        )
-                        appendCurrentUserAndCcbTailMessages(
-                            messages = apiMessages,
-                            userMessage = currentUserApiMessage,
-                            strongPromptSystemSuffix = strongPromptSystemSuffix,
-                            postUserSystemPrompt = postUserSystemPrompt,
-                            narrativeModeSystemPrompt = narrativeModeTail.text
-                        )
-                        narrativeModeTail.record(narrativeEcho, requestUserContent)
-                        narrativeEcho.recordCurrentLiteralTags(currentUserContent)
-                        narrativeEcho.recordDispatchedPostHistory(
-                            promptLayers.tailSystemPrompt,
-                            hasCustomInstructions = charCard.postHistoryInstructions.isNotBlank(),
-                        )
-                        narrativeEcho.recordAuthoredOutput(strongPromptSystemSuffix)
-                    }
-
-                    ChatRequestMemoryPolicy.requireArchiveIncluded(apiMessages, renderedMemoryArchive)
-                    val promptSystemDebug = apiMessages
-                        .asSequence()
-                        .filter { it.role == "system" }
-                        .mapNotNull { (it.content as? JsonPrimitive)?.contentOrNull }
-                        .filter(String::isNotBlank)
-                        .joinToString("\n\n")
-
+                    narrativeEcho = prepared.narrativeEcho
                     // 8. 开启流式响应
                     var accumulatedText = ""
                     var accumulatedReasoning = ""
@@ -3491,11 +3029,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     var automaticImageHandled = false
                     streamingChatService.streamChat(
                         sessionId = sessionId,
-                        messages = apiMessages,
+                        messages = prepared.messages,
                         modelConfig = modelConfig,
-                        systemPrompt = promptSystemDebug,
-                        ragChunks = ragDebugLogs,
-                        promptCacheKey = promptCacheKey,
+                        systemPrompt = prepared.promptSystemDebug,
+                        ragChunks = prepared.ragDebugLogs,
+                        promptCacheKey = prepared.promptCacheKey,
                         onToolReplyPrefixReader = interruptedToolReplyReader::set,
                         onReplyCompletion = { replyCompletion.set(it) }
                     ).collect { event ->
@@ -3568,6 +3106,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                 messageWindowAnchorId.set(persistedAssistantMessage.id)
                                 replaceMessagesFromRepository(persistedAssistantMessage.id)
                                 _streamingMessage.value = null
+                                val originallyPersisted = persistedAssistantMessage
                                 if (appSettings.automaticFormatCheckEnabled) {
                                     persistedAssistantMessage = performMessageFormatRepair(
                                         message = persistedAssistantMessage,
@@ -3577,6 +3116,22 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                         _isResponding.value = false
                                         return@collect
                                     }
+                                }
+                                if (outlineSnapshot.enabled && completion?.canSeedStoryOutline() == true) {
+                                    // These two writes can change history between request assembly and the fork.
+                                    // Any other historical mutation invalidates the captured prefix.
+                                    var revision = outlineHistoryRevision
+                                    if (regenerationTarget != null) revision++
+                                    if (originallyPersisted.displayContent != persistedAssistantMessage.displayContent ||
+                                        originallyPersisted.displayActionOptionsFormat != persistedAssistantMessage.displayActionOptionsFormat
+                                    ) revision++
+                                    val fork = StoryOutlineFork(
+                                        modelConfig, prepared.directorForkPrefix, prepared.promptCacheKey,
+                                        prepared.hasExistingOutline, prepared.ragDebugLogs, persistedAssistantMessage.id,
+                                        revision, persistedAssistantMessage.displayContent
+                                    )
+                                    rememberStoryOutlineFork(fork, outlineSnapshot.content)
+                                    storyOutlineCoordinator.onReply(sessionId, fork)
                                 }
                                 if (!automaticImageHandled &&
                                     chatRepository.getSession(sessionId)?.automaticImageGenerationEnabled == true
@@ -3752,6 +3307,682 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             }
         }
         job.start()
+    }
+
+    private class ChatRequestConfigurationException(message: String, val archived: Boolean = false) :
+        IllegalStateException(message)
+
+    private class ChatRequestEnvironment(
+        val currentSession: ChatSession,
+        val storedCard: CharacterCard,
+        val charCard: CharacterCard,
+        val appSettings: AppSettings,
+        val modelConfig: ModelConfig,
+        val activeFormatCard: FormatCard?,
+        val activePlayerSetting: String,
+        val activePlayerName: String
+    ) {
+        val activePlayerNameOrNull = activePlayerName.takeIf(String::isNotBlank)
+        val renderSessionText: (String) -> String = {
+            PlaceholderRenderer.render(it, activePlayerNameOrNull, charCard.effectiveBotName)
+        }
+    }
+
+    private suspend fun chatRequestEnvironment(currentSession: ChatSession): ChatRequestEnvironment {
+        val storedCard = characterRepository.getById(currentSession.characterCardId)
+            ?: throw ChatRequestConfigurationException("会话角色卡已不存在", archived = true)
+        val charCard = com.example.chatbar.domain.chat.SessionCharacterParticipationPolicy.effectiveCard(currentSession, storedCard)
+        val appSettings = settingsRepository.getAppSettings()
+        val activeFormatCard = resolveFormatCardForRequest(
+            sessionFormatCardId = currentSession.formatCardId,
+            defaultFormatCardId = appSettings.defaultFormatCardId,
+            availableCards = formatCardRepository.getAll()
+        )
+        FormatCardUserToolPolicy.firstValidationError(activeFormatCard?.userTools.orEmpty())?.let {
+            throw ChatRequestConfigurationException("用户工具配置无效：$it")
+        }
+        val playerSetting = settingsRepository.getPlayerSetting()
+        val activePlayerSetting = currentSession.playerSetting?.takeIf(String::isNotBlank) ?: playerSetting.globalPersona
+        val activePlayerName = currentSession.playerName?.takeIf(String::isNotBlank) ?: playerSetting.playerName
+        val configurationStatus = modelResolver.status(currentSession.modelId, appSettings)
+        val modelConfig = modelResolver.resolveChatModel(currentSession.modelId, appSettings)
+            ?: throw ChatRequestConfigurationException(
+                "错误：${configurationStatus.errors.firstOrNull() ?: "未找到可用模型配置"}"
+            )
+        if (!isModelAuthenticationConfigured(modelConfig.baseUrl, modelConfig.apiKey, appSettings.allowCleartextModelApi)) {
+            throw ChatRequestConfigurationException("错误：${configurationStatus.errors.firstOrNull() ?: "API Key 未配置"}")
+        }
+        return ChatRequestEnvironment(
+            currentSession, storedCard, charCard, appSettings, modelConfig, activeFormatCard,
+            activePlayerSetting, activePlayerName
+        )
+    }
+
+    private class PreparedChatRequest(
+        val messages: List<ChatApiMessage>,
+        val narrativeEcho: NarrativeHistoryEcho.RequestCleanup,
+        val promptCacheKey: String?,
+        val ragDebugLogs: List<String>,
+        val promptSystemDebug: String,
+        val directorForkPrefix: List<ChatApiMessage>,
+        val hasExistingOutline: Boolean
+    )
+
+    private suspend fun prepareChatRequest(
+        environment: ChatRequestEnvironment,
+        requestNarrativeMode: ChatNarrativeMode?,
+        outlineSnapshot: StoryOutlineSnapshot,
+        embeddingConfig: EmbeddingConfig?,
+        effectiveContextWindowSize: Int,
+        userMsg: ChatMessage,
+        finalUserContent: String,
+        userMsgImages: List<String>,
+        content: String,
+        persistUserMessage: Boolean,
+        resumedUserMessage: ChatMessage?,
+        alternativeTargetMessageId: String?,
+        resumeLatestUser: Boolean,
+        outlineOnly: Boolean = false
+    ): PreparedChatRequest {
+        val currentSession = environment.currentSession
+        val charCard = environment.charCard
+        val appSettings = environment.appSettings
+        val modelConfig = environment.modelConfig
+        val activeFormatCard = environment.activeFormatCard
+        val activePlayerSetting = environment.activePlayerSetting
+        val activePlayerName = environment.activePlayerName
+        val activePlayerNameOrNull = environment.activePlayerNameOrNull
+        val renderSessionText = environment.renderSessionText
+        val effectiveContextWindowSize = effectiveContextWindowSize(currentSession, appSettings)
+        val boundaryView = if (currentSession.longTermMemoryEnabled) {
+            runCatching { longTermMemoryService.promptView(sessionId) }.getOrNull()
+        } else {
+            null
+        }
+        val candidateSnapshot = chatRepository.getContextCandidateSnapshot(
+            sessionId = sessionId,
+            recentTurnCount = effectiveContextWindowSize + 6,
+            includeSourceTurnIds = boundaryView?.pendingSourceTurnIds.orEmpty()
+        )
+        val allMsgs = candidateSnapshot.messages.filterNot { it.id == alternativeTargetMessageId }
+        // Assess references against the query universe, before context/RAG budget projection.
+        // Bind a persisted request to its own USER, not a concurrent later append.
+        val actionCandidates = if (persistUserMessage || resumedUserMessage != null) {
+            val currentIndex = allMsgs.indexOfLast { it.id == userMsg.id && it.role == MessageRole.USER }
+            if (currentIndex >= 0) allMsgs.take(currentIndex + 1) else emptyList()
+        } else allMsgs
+        val actionRequestSource = ChatHistoryActionRequestSource.forSend(
+            persistsNewUser = persistUserMessage,
+            resumedUser = resumedUserMessage,
+            regeneratesAlternative = alternativeTargetMessageId != null,
+            continuesFromUi = resumeLatestUser,
+        )
+        val actionProjection = ChatHistoryActionProjection.prepare(
+            candidates = actionCandidates,
+            completeRecentMessageIds = candidateSnapshot.completeRecentMessageIds,
+            requestSource = actionRequestSource
+        )
+        if (!outlineOnly) {
+            val pruneRevision = chatRepository.ragSourceRevision(sessionId)
+            replyRemovalCoordinator.withCurrentRagSources(sessionId, pruneRevision) {
+                ChatBarApp.instance.ragRepository.pruneChatMemory(
+                    sessionId = sessionId,
+                    liveMessageIds = chatRepository.getMessageIds(sessionId)
+                )
+            }
+        }
+        var contextMsgs = TimelineArchiveBoundaryPolicy.expandDirectContextToWholeTurns(
+            allMsgs,
+            contextWindowManager.getRecentMessages(allMsgs, effectiveContextWindowSize)
+        )
+        if (currentSession.longTermMemoryEnabled) {
+            contextMsgs = TimelineArchiveBoundaryPolicy.expandDirectContextAfterArchive(
+                allMessages = allMsgs,
+                directContext = contextMsgs,
+                pendingSourceTurnIds = boundaryView?.pendingSourceTurnIds.orEmpty()
+            )
+        }
+        val renderedContextMsgs = contextMsgs.map {
+            PlaceholderRenderer.renderMessage(actionProjection.forRetrieval(it), activePlayerNameOrNull, charCard.effectiveBotName)
+        }
+        val currentRetrievalUserContent = when {
+            persistUserMessage || resumedUserMessage != null -> finalUserContent
+            outlineOnly -> contextMsgs.lastOrNull { it.role == MessageRole.USER }?.displayContent.orEmpty()
+            alternativeTargetMessageId != null -> contextMsgs.lastOrNull {
+                it.role == MessageRole.USER
+            }?.displayContent ?: content
+            else -> content
+        }.let(renderSessionText)
+        val retrievalCredentialMsgs = buildRagRetrievalCredentialMessages(
+            contextMsgs = renderedContextMsgs,
+            currentUserMessageId = userMsg.id,
+            currentUserContent = currentRetrievalUserContent
+        )
+        val activeContextMessageIds = contextMsgs.map { it.id }.toSet()
+        val indexedDocumentCount = maxOf(
+            charCard.ragIndexDone,
+            charCard.customDocuments.count { it.ragChunkCount > 0 }
+        )
+        val ragSourcePlan = RagSourcePlan.create(
+            documentCount = charCard.customDocuments.size,
+            indexedDocumentCount = indexedDocumentCount,
+            messageGroupCount = chatRepository.getMessageTurnCount(sessionId),
+            contextWindowSize = effectiveContextWindowSize,
+            documentRecallCount = appSettings.docRagTopK,
+            memoryRecallCount = appSettings.memoryRagTopK
+        )
+
+        // 4. RAG 检索
+        val ragDebugLogs = mutableListOf<String>()
+        val ragResults = if (appSettings.ragInjectionMode.equals("OFF", ignoreCase = true)) {
+            ragDebugLogs.add("RAG 检索跳过：RAG 注入强度为关闭。")
+            emptyList()
+        } else if (!ragSourcePlan.shouldRetrieve) {
+            val reason = if (appSettings.docRagTopK <= 0 && appSettings.memoryRagTopK <= 0) {
+                "文档与记忆召回数量均为 0"
+            } else {
+                "没有启用且可召回的已索引文档或上下文外消息"
+            }
+            ragDebugLogs.add("RAG 检索跳过：$reason。")
+            emptyList()
+        } else if (embeddingConfig != null) {
+            if (appSettings.docRagTopK <= 0) {
+                ragDebugLogs.add("知识库文档召回跳过：文档召回数量为 0。")
+            }
+            if (appSettings.memoryRagTopK <= 0) {
+                ragDebugLogs.add("对话记忆召回跳过：记忆召回数量为 0。")
+            }
+            if (ragSourcePlan.includeDocuments && charCard.ragIndexStatus != "COMPLETE") {
+                ragDebugLogs.add("角色卡 RAG 索引未完成：${charCard.ragIndexStatus} ${charCard.ragIndexDone}/${charCard.ragIndexTotal}。${charCard.ragIndexMessage.orEmpty()}")
+            }
+            ragDebugLogs.add("开始 RAG 检索。来源: documents=${ragSourcePlan.includeDocuments}, memory=${ragSourcePlan.includeMemory}; Embedding配置: [${embeddingConfig.displayName}], 目标模型: ${embeddingConfig.modelName}")
+            try {
+                val retrievalChunks = replyRemovalCoordinator.getChunksForRetrieval(
+                    characterId = charCard.id.takeIf { ragSourcePlan.includeDocuments },
+                    sessionId = sessionId.takeIf { ragSourcePlan.includeMemory }
+                )
+                val currentEmbeddingKey = ragManager.embeddingKey(embeddingConfig)
+                val allDocChunks = retrievalChunks.filter { it.sourceType == ChunkSourceType.DOCUMENT }
+                val legacyDocChunks = allDocChunks.filter { it.metadata["embeddingKey"].isNullOrBlank() }
+                val mismatchedDocChunks = allDocChunks.filter {
+                    val key = it.metadata["embeddingKey"]
+                    !key.isNullOrBlank() && key != currentEmbeddingKey
+                }
+                val docChunks = allDocChunks.filter { it.metadata["embeddingKey"] == currentEmbeddingKey }
+                val allMemChunks = retrievalChunks.filter { it.sourceType == ChunkSourceType.CHAT_MEMORY }
+                val staleAutomaticChunks = allMemChunks.filter(ChatMemoryIndexPolicy::needsAutomaticRebuild)
+                val memChunks = allMemChunks.filter { chunk ->
+                    ChatMemoryIndexPolicy.isManualChunk(chunk) ||
+                        !ChatMemoryIndexPolicy.needsAutomaticRebuild(chunk) &&
+                        chunk.messageIds().none { it in activeContextMessageIds }
+                }
+                val searchableMemChunks = memChunks
+                val filteredMemCount = allMemChunks.size - staleAutomaticChunks.size - memChunks.size
+                ragDebugLogs.add("RAG split retrieval: document candidates=${docChunks.size}; ignored legacy document chunks=${legacyDocChunks.size}; ignored embedding-mismatch document chunks=${mismatchedDocChunks.size}; chat_memory candidates=${allMemChunks.size}; active context messages=${activeContextMessageIds.size}; eligible chat_memory after context filter=${memChunks.size}.")
+                if (legacyDocChunks.isNotEmpty() || mismatchedDocChunks.isNotEmpty()) {
+                    ragDebugLogs.add("Document RAG index uses a different or unknown embedding model. Rebuild the character card RAG index before judging recall quality.")
+                }
+                if (filteredMemCount > 0) {
+                    ragDebugLogs.add("Filtered $filteredMemCount chat_memory chunks because they overlap messages already sent in the normal context window.")
+                }
+                if (staleAutomaticChunks.isNotEmpty()) {
+                    ragDebugLogs.add("Ignored ${staleAutomaticChunks.size} stale automatic memory chunks. Rebuild them from the RAG library page.")
+                }
+
+                ragDebugLogs.add("数据库向量块查询完成。知识库文档块数: ${docChunks.size}, 对话记忆块数: ${memChunks.size} (已排除角色设定块)")
+
+                if (docChunks.isEmpty() && memChunks.isEmpty()) {
+                    ragDebugLogs.add("警告：数据库中未检索到任何知识库文档或对话记忆块。")
+                    emptyList()
+                } else {
+                    ragDebugLogs.add("Retrieval planner uses current chat model: ${modelConfig.displayName}")
+                    val retrievalPlanResult = retrievalPlanner.plan(
+                        currentUserContent = currentRetrievalUserContent,
+                        contextMessages = retrievalCredentialMsgs,
+                        characterName = charCard.name,
+                        modelConfig = modelConfig
+                    )
+                    val retrievalPlan = retrievalPlanResult.plan
+                    if (retrievalPlan != null) {
+                        ragDebugLogs.add(retrievalPlan.toDebugLog())
+                    } else {
+                        ragDebugLogs.add(
+                            buildString {
+                                append("Retrieval planner failed. Fallback to local mixed retrieval query.")
+                                retrievalPlanResult.failureReason?.let { append(" reason=$it") }
+                            }
+                        )
+                    }
+                    ragDebugLogs.add(
+                        buildString {
+                            append("Raw planner response preview (${retrievalPlanResult.rawResponsePreview.length} chars):\n")
+                            append(retrievalPlanResult.rawResponsePreview.ifBlank { "<empty>" })
+                        }
+                    )
+
+                    if (retrievalPlan != null &&
+                        !retrievalPlan.shouldRecall
+                    ) {
+                        ragDebugLogs.add("Retrieval planner skipped RAG: no topic/query/entity returned.")
+                        emptyList()
+                    } else {
+                    val ragQuery = retrievalPlan?.toRagQuery(
+                        currentRetrievalUserContent,
+                        retrievalCredentialMsgs
+                    ) ?: buildRagQuery(currentRetrievalUserContent, retrievalCredentialMsgs)
+                    val queryEmbedding = ChatBarApp.instance.embeddingService.getEmbedding(ragQuery, embeddingConfig)
+                    ragDebugLogs.add("RAG query text (${ragQuery.length} chars):\n${ragQuery.take(1200)}")
+                    ragDebugLogs.add("RAG retrieval credentials: last_assistant=${retrievalCredentialMsgs.size}, current_user=1.")
+                    ragDebugLogs.add("查询文本 Embedding 计算完成。维度: ${queryEmbedding.size}")
+
+                    val rankedDocChunks = if (ragSourcePlan.includeDocuments) {
+                        rankChunksByMultiRoute(
+                            chunks = docChunks,
+                            queryEmbedding = queryEmbedding,
+                            ragQuery = ragQuery,
+                            embeddingKey = currentEmbeddingKey,
+                            routeLimit = routeCandidateLimit(appSettings.docRagTopK, docChunks.size)
+                        )
+                    } else {
+                        emptyList()
+                    }
+
+                    val rankedMemChunks = if (ragSourcePlan.includeMemory) {
+                        rankChunksByMultiRoute(
+                            chunks = searchableMemChunks,
+                            queryEmbedding = queryEmbedding,
+                            ragQuery = ragQuery,
+                            embeddingKey = currentEmbeddingKey,
+                            routeLimit = routeCandidateLimit(appSettings.memoryRagTopK, searchableMemChunks.size)
+                        )
+                    } else {
+                        emptyList()
+                    }
+
+                    val mismatchedSourceLabelCount = docChunks.count { it.hasMismatchedSourceLabel() }
+                    if (mismatchedSourceLabelCount > 0) {
+                        ragDebugLogs.add("Document chunk source integrity warning: mismatched content source vs metadata source=$mismatchedSourceLabelCount/${docChunks.size}. Rebuild index if this stays non-zero.")
+                    }
+
+                    val topDocCandidates = rankedDocChunks.take(routeCandidateLimit(appSettings.docRagTopK, rankedDocChunks.size))
+                    val eligibleDocCandidates = topDocCandidates.filter {
+                        it.vectorScore?.let { score -> score >= appSettings.docRagSimilarityThreshold } == true ||
+                            it.lexicalScore >= DOCUMENT_LEXICAL_ACCEPT_THRESHOLD
+                    }
+                    val topDocChunks = eligibleDocCandidates.withSourceDiversity(appSettings.docRagTopK)
+                    if (topDocCandidates.isNotEmpty() && topDocChunks.isEmpty()) {
+                        ragDebugLogs.add(
+                            "Document RAG topK candidates all below threshold ${appSettings.docRagSimilarityThreshold}. Best scores: " +
+                                topDocCandidates.take(5).joinToString(", ") { "%.4f".format(it.combinedScore) }
+                        )
+                    }
+                    val eligibleMemChunks = rankedMemChunks.filter {
+                        it.vectorScore?.let { score -> score >= appSettings.memoryRagSimilarityThreshold } == true ||
+                            it.lexicalScore >= MEMORY_LEXICAL_ACCEPT_THRESHOLD
+                    }
+                    val currentRecallIds = replyRemovalCoordinator.selectCurrentRecallIds(
+                        sessionId, eligibleMemChunks.map { it.chunk }, appSettings.memoryRagTopK
+                    ) { PlaceholderRenderer.renderMessage(it, activePlayerNameOrNull, charCard.effectiveBotName) }
+                    val topMemChunks = eligibleMemChunks.filter { it.chunk.id in currentRecallIds }
+                    if (rankedDocChunks.isNotEmpty()) {
+                        ragDebugLogs.add(
+                            "Document multi-route top scores: " +
+                                rankedDocChunks.take(10).joinToString("\n") { rank ->
+                                    val chunk = rank.chunk
+                                    val metaSource = chunk.metadata["sourceLabel"]
+                                        ?: chunk.metadata["fileName"]
+                                        ?: chunk.id
+                                    val contentSource = chunk.contentSourceLabel() ?: "no-content-source"
+                                    "rrf=${"%.4f".format(rank.rrfScore)} combined=${"%.4f".format(rank.combinedScore)} vector=${rank.vectorScore?.let { "%.4f".format(it) } ?: "-"}@${rank.vectorRank ?: "-"} lexical=${"%.4f".format(rank.lexicalScore)}@${rank.lexicalRank ?: "-"} | meta=$metaSource | content=$contentSource"
+                                }
+                        )
+                        val topSources = rankedDocChunks.take(20)
+                            .map { it.chunk.metadata["sourceLabel"] ?: it.chunk.metadata["fileName"] ?: "unknown" }
+                            .groupingBy { it.substringBefore(" > ") }
+                            .eachCount()
+                        ragDebugLogs.add("Document top20 source distribution: $topSources")
+                        val finalSources = topDocChunks
+                            .map { it.chunk.sourceDiversityKey() }
+                            .groupingBy { it }
+                            .eachCount()
+                        ragDebugLogs.add("Document final source distribution after local rerank: $finalSources")
+                    }
+                    if (rankedMemChunks.isNotEmpty()) {
+                        ragDebugLogs.add(
+                            "Chat memory multi-route top scores: " +
+                                rankedMemChunks.take(10).joinToString("\n") { rank ->
+                                    "rrf=${"%.4f".format(rank.rrfScore)} combined=${"%.4f".format(rank.combinedScore)} vector=${rank.vectorScore?.let { "%.4f".format(it) } ?: "-"}@${rank.vectorRank ?: "-"} lexical=${"%.4f".format(rank.lexicalScore)}@${rank.lexicalRank ?: "-"} | messageIds=${rank.chunk.messageIds()}"
+                                }
+                        )
+                    }
+
+                    if (ragSourcePlan.includeDocuments) {
+                        ragDebugLogs.add("知识库文档召回完成。阈值: ${appSettings.docRagSimilarityThreshold}, Top-K: ${appSettings.docRagTopK}。召回块数: ${topDocChunks.size}")
+                    }
+                    if (ragSourcePlan.includeMemory) {
+                        ragDebugLogs.add("对话记忆召回完成。阈值: ${appSettings.memoryRagSimilarityThreshold}, Top-K: ${appSettings.memoryRagTopK}。召回块数: ${topMemChunks.size}")
+                    }
+
+                    val finalCards = (topDocChunks.map { it.chunk } +
+                        topMemChunks.map { it.chunk })
+                        .distinctBy { it.id }
+                        .map { RetrievedKnowledgeCard.fromChunk(it) }
+                    if (finalCards.isNotEmpty()) {
+                        ragDebugLogs.add("--- 最终召回的文本块详情 ---")
+                        finalCards.forEachIndexed { i, card ->
+                            ragDebugLogs.add("[召回 ${i + 1} | 类型: ${card.type} | 来源: ${card.sourceLabel} | ID: ${card.sourceId}]\n${card.content}")
+                        }
+                    }
+                    finalCards
+                    }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                ragDebugLogs.add("错误：RAG 检索过程中抛出异常: ${e.message}")
+                emptyList()
+            }
+        } else {
+            ragDebugLogs.add("RAG 检索未启用：未配置全局 Embedding 模型。")
+            emptyList()
+        }
+
+        // 5. 组装 System Prompt
+        val (wbPrompt, wbOutlets, wbTimed) = buildWorldBookPrompt(
+            card = charCard,
+            session = currentSession,
+            previousTimed = currentSession.timedWorldInfo,
+            excludedMessageId = alternativeTargetMessageId,
+            transientUserMessage = userMsg.takeIf {
+                !persistUserMessage && resumedUserMessage == null &&
+                    alternativeTargetMessageId == null && finalUserContent.isNotBlank()
+            },
+            scanContext = com.example.chatbar.domain.worldbook.WorldBookScanContext.fromCard(
+                charCard, activePlayerSetting, activePlayerNameOrNull
+            ),
+            debugLogs = ragDebugLogs
+        )
+        if (!outlineOnly && wbTimed != currentSession.timedWorldInfo) {
+            _session.value = chatRepository.updateSessionWorldBookClock(
+                sessionId, currentSession.characterCardId, wbTimed
+            )
+        }
+        val replyLength = currentSession.replyLength
+        val renderedFormatCardContent = activeFormatCard
+            ?.content
+            ?.takeIf(String::isNotBlank)
+            ?.let { formatCardContent ->
+                promptAssembler.renderFormatCardForUserMessage(
+                    content = formatCardContent,
+                    playerName = activePlayerNameOrNull,
+                    botName = charCard.effectiveBotName,
+                    worldBookOutlets = wbOutlets
+                )
+            }
+        // 当前输入不属于历史；完整上一轮作为末尾热区，其余消息留在稳定缓存之后。
+        val regenTargetUserMsg = resumedUserMessage ?: if (alternativeTargetMessageId != null) {
+            contextMsgs.lastOrNull { it.role == MessageRole.USER }
+        } else null
+        val currentUserContent = when {
+            persistUserMessage -> renderSessionText(finalUserContent)
+            regenTargetUserMsg != null -> renderSessionText(regenTargetUserMsg.displayContent)
+            content.isNotBlank() -> renderSessionText(content)
+            else -> null
+        }
+        val currentUserImages = when {
+            persistUserMessage -> userMsgImages
+            regenTargetUserMsg != null -> regenTargetUserMsg.images
+            else -> emptyList()
+        }
+        val requestUserContent = currentUserContent?.let { text ->
+            FormatCardUserToolPolicy.appendRequestSuffix(
+                userContent = text,
+                tools = activeFormatCard?.userTools.orEmpty(),
+            )
+        }
+        val currentUserApiMessage = requestUserContent?.let { text ->
+            if (currentUserImages.isNotEmpty() && modelConfig.isMultimodal) {
+                try {
+                    val base64 = encodeImageToBase64(currentUserImages.first())
+                    ChatApiMessage.withImage(role = "user", text = text, imageBase64 = base64)
+                } catch (e: Exception) {
+                    text.takeIf(String::isNotBlank)?.let { ChatApiMessage.text("user", it) }
+                }
+            } else {
+                text.takeIf(String::isNotBlank)?.let { ChatApiMessage.text("user", it) }
+            }
+        }
+        val narrativeEcho = NarrativeHistoryEcho.forDispatchedRequest(
+            requestNarrativeMode,
+            renderedFormatCardContent,
+            modelConfig.formatPromptPosition,
+            hasCurrentUser = currentUserApiMessage != null,
+        )
+        val latestMessageId = when {
+            persistUserMessage -> userMsg.id
+            regenTargetUserMsg != null -> regenTargetUserMsg.id
+            else -> null
+        }
+        val promptMessageGroups = contextWindowManager.getPromptMessageGroups(
+            contextMessages = contextMsgs,
+            latestMessageId = latestMessageId
+        )
+        val requirementsSystemPrompt =
+            PromptTemplates.currentTurnOutputRequirementsSystemPrompt(
+                formatCardContent = renderedFormatCardContent,
+                replyLength = replyLength,
+                includeFormatHistoryContinuityNotice =
+                    ChatHistoryPromptPolicy.shouldIncludeFormatContinuityNotice(
+                        excludeAssistantStatusFromHistory =
+                            appSettings.excludeAssistantStatusFromHistory,
+                        formatCardContent = renderedFormatCardContent,
+                        earlierHistoryMessages = promptMessageGroups.historyMessages
+                    )
+            )
+        fun assemblePromptLayers() =
+            promptAssembler.assembleCachePromptLayers(
+                characterCard = charCard,
+                playerSetting = activePlayerSetting,
+                playerName = activePlayerName.takeIf { it.isNotBlank() },
+                supplementarySetting = currentSession.supplementarySetting?.takeIf { it.isNotBlank() },
+                ragResults = ragResults,
+                ragInjectionMode = appSettings.ragInjectionMode,
+                replyLength = replyLength,
+                replyLanguage = currentSession.replyLanguage?.takeIf { it.isNotBlank() },
+                memoryArchive = null,
+                memoryHeadAndTimeline = null,
+                worldBookPrompt = wbPrompt,
+                worldBookOutlets = wbOutlets,
+                narrativeMode = requestNarrativeMode
+            )
+        val memoryView = if (currentSession.longTermMemoryEnabled) {
+            longTermMemoryService.promptView(sessionId).also { view ->
+                check(view.usedArchiveChars == 0 || view.archive.isNotBlank()) {
+                    "长期记忆Archive有正文，但请求快照为空"
+                }
+            }
+        } else {
+            null
+        }
+        val renderedMemoryArchive = memoryView?.archive?.let(renderSessionText)
+        val renderedMemoryHeadAndTimeline = memoryView?.headAndTimeline?.let(renderSessionText)
+        val promptLayers = assemblePromptLayers()
+        val positionedRequirementsSystemPrompt = joinPromptParts(
+            requirementsSystemPrompt,
+            promptLayers.replyConstraintsSystemPrompt,
+            PromptTemplates.replyTailSystemPrompt(
+                replyLength = replyLength,
+                roleplaySpeakerFormatEnabled = _assistantSegmentedBubblesEnabled.value,
+                characterNames = charCard.characters.map { it.name }
+            )
+        )
+        val stablePrefixMessages = buildCcbStablePrefixMessages(
+            coreSystemPrompt = promptLayers.coreSystemPrompt,
+            stableContextSystemPrompt = promptLayers.stableContextSystemPrompt,
+            positionedRequirementsSystemPrompt = positionedRequirementsSystemPrompt,
+            formatPromptPosition = modelConfig.formatPromptPosition,
+            settingReferenceSystemPrompt = promptLayers.settingReferenceSystemPrompt,
+            playerSystemPrompt = promptLayers.playerSystemPrompt,
+            supplementarySystemPrompt = promptLayers.supplementarySystemPrompt,
+            narrativeModeSystemPrompt = promptLayers.narrativeModeSystemPrompt
+        )
+        val promptCacheKey = stablePrefixMessages
+            .takeIf { promptLayers.stablePrefixCacheable && it.isNotEmpty() }
+            ?.let(PromptCacheKeyFactory::cacheKey)
+
+        val apiMessages = stablePrefixMessages.toMutableList()
+        narrativeEcho.recordDispatchedCharacterCore(
+            promptLayers.coreSystemPrompt,
+            hasCustomInstructions = charCard.systemPrompt.isNotBlank(),
+        )
+        narrativeEcho.recordDispatchedCharacterSettingsHeadings(promptLayers.stableContextSystemPrompt)
+        promptLayers.recordDispatchedWorldBookHeadings(narrativeEcho)
+        narrativeEcho.recordDispatchedSupplementarySettings(promptLayers.supplementarySystemPrompt)
+        narrativeEcho.recordDispatchedPlayerSettings(promptLayers.playerSystemPrompt)
+
+        suspend fun addContextMessage(
+            msg: ChatMessage,
+            zone: ChatHistoryPromptZone
+        ) {
+            val role = msg.role.name.lowercase()
+            val sourceText = actionProjection.sourceForHistory(
+                msg, stripStatus = appSettings.excludeAssistantStatusFromHistory &&
+                    zone == ChatHistoryPromptZone.EARLIER_HISTORY,
+            )
+            val renderedBody = renderSessionText(sourceText)
+            val hasSupportedImage = msg.images.isNotEmpty() &&
+                modelConfig.isMultimodal &&
+                msg.role == MessageRole.USER
+            val payloadText = ChatHistoryPromptPolicy.payloadText(
+                renderedBody = renderedBody,
+                hasSupportedImage = hasSupportedImage
+            ) ?: return
+            val history = ChatHistoryPromptPolicy.renderedHistory(
+                msg, payloadText,
+                narrativeModesEnabled = requestNarrativeMode != null,
+                legacyHistoryWrapperDeclaredAsOutput = narrativeEcho.declaresLegacyHistoryWrapper,
+            )
+            val text = history.text
+            if (hasSupportedImage) {
+                try {
+                    val base64 = encodeImageToBase64(msg.images.first())
+                    apiMessages.add(
+                        ChatApiMessage.withImage(
+                            role = role,
+                            text = text,
+                            imageBase64 = base64
+                        )
+                    )
+                } catch (e: Exception) {
+                    if (renderedBody.isBlank()) return
+                    apiMessages.add(ChatApiMessage.text(role, text))
+                }
+            } else {
+                apiMessages.add(ChatApiMessage.text(role, text))
+            }
+            when (msg.role) {
+                MessageRole.ASSISTANT -> narrativeEcho.recordHistoryProjection(
+                    payloadText, text, history.retainsLegacyFraming,
+                )
+                MessageRole.USER -> narrativeEcho.recordNarrativePrompt("", text)
+                else -> Unit
+            }
+        }
+
+        fun addHistorySectionHeading(section: String) {
+            val heading = PromptTemplates.sectionHeading(section)
+            apiMessages.add(ChatApiMessage.text("system", heading))
+            narrativeEcho.recordDispatchedHistoryHeading(heading)
+        }
+
+        // Archive 位于设定确认之后、原始聊天历史之前。
+        ChatRequestMemoryPolicy.archiveMessage(renderedMemoryArchive)?.let(apiMessages::add)
+        if (promptMessageGroups.historyMessages.isNotEmpty()) {
+            addHistorySectionHeading(PromptTemplates.SECTION_CHAT_HISTORY)
+        }
+        for (msg in promptMessageGroups.historyMessages) {
+            addContextMessage(
+                msg = msg,
+                zone = ChatHistoryPromptZone.EARLIER_HISTORY
+            )
+        }
+
+        // 记忆召回紧接历史，HEAD 保持在上一轮之前。
+        val outlineMessage = outlineSnapshot.injection(renderSessionText)
+        ChatRequestMemoryPolicy.orderedDynamicMessages(
+            worldBookAndRag = promptLayers.memoryRagSystemPrompt,
+            archive = null,
+            headAndTimeline = memoryView?.headAndTimeline,
+            playerName = activePlayerNameOrNull,
+            botName = charCard.effectiveBotName,
+            storyOutline = outlineMessage
+        ).forEach(apiMessages::add)
+        if (promptMessageGroups.previousTurnMessages.isNotEmpty()) {
+            addHistorySectionHeading(PromptTemplates.SECTION_PREVIOUS_TURN)
+        }
+        for (msg in promptMessageGroups.previousTurnMessages) {
+            addContextMessage(
+                msg = msg,
+                zone = ChatHistoryPromptZone.PREVIOUS_TURN
+            )
+        }
+
+        apiMessages.add(ChatApiMessage.text(
+            "system", PromptTemplates.CCB_CONTINUATION_SYSTEM_PROMPT.trimIndent().trim()
+        ))
+        val postUserSystemPrompt = buildCcbFinalTailSystemPrompt(
+            postHistorySystemPrompt = promptLayers.tailSystemPrompt,
+            positionedRequirementsSystemPrompt = positionedRequirementsSystemPrompt,
+            formatPromptPosition = modelConfig.formatPromptPosition
+        )
+
+        // 3. 本次用户输入；随后加入可选强提示 System 和 CCB assistant 开写尾缀。
+        narrativeEcho.recordNarrativePrompt(promptLayers.narrativeModeSystemPrompt, null)
+        var directorPrefixSize = apiMessages.size
+        if (currentUserApiMessage != null && outlineOnly) {
+            apiMessages.add(currentUserApiMessage)
+            directorPrefixSize = apiMessages.size
+        } else if (currentUserApiMessage != null) {
+            val strongPromptSystemSuffix = FormatCardUserToolPolicy.strongPromptSystemSuffix(
+                activeFormatCard?.userTools.orEmpty()
+            )
+            val narrativeModeTail = ChatHistoryPromptPolicy.narrativeTailDispatch(
+                requestNarrativeMode,
+                contextMsgs,
+                alternativeTargetMessageId?.let { chatRepository.getMessage(it, sessionId) },
+            )
+            directorPrefixSize = appendCurrentUserAndCcbTailMessages(
+                messages = apiMessages,
+                userMessage = currentUserApiMessage,
+                strongPromptSystemSuffix = strongPromptSystemSuffix,
+                postUserSystemPrompt = postUserSystemPrompt,
+                narrativeModeSystemPrompt = narrativeModeTail.text
+            )
+            narrativeModeTail.record(narrativeEcho, requestUserContent)
+            narrativeEcho.recordCurrentLiteralTags(currentUserContent)
+            narrativeEcho.recordDispatchedPostHistory(
+                promptLayers.tailSystemPrompt,
+                hasCustomInstructions = charCard.postHistoryInstructions.isNotBlank(),
+            )
+            narrativeEcho.recordAuthoredOutput(strongPromptSystemSuffix)
+        }
+
+        ChatRequestMemoryPolicy.requireArchiveIncluded(apiMessages, renderedMemoryArchive)
+        val promptSystemDebug = apiMessages
+            .asSequence()
+            .filter { it.role == "system" }
+            .mapNotNull { (it.content as? JsonPrimitive)?.contentOrNull }
+            .filter(String::isNotBlank)
+            .joinToString("\n\n")
+
+        return PreparedChatRequest(
+            messages = apiMessages,
+            narrativeEcho = narrativeEcho,
+            promptCacheKey = promptCacheKey,
+            ragDebugLogs = ragDebugLogs,
+            promptSystemDebug = promptSystemDebug,
+            directorForkPrefix = if (outlineSnapshot.enabled) apiMessages.take(directorPrefixSize) else emptyList(),
+            hasExistingOutline = outlineMessage != null
+        )
     }
 
     private suspend fun persistGeneratedAssistantMessage(
@@ -4201,6 +4432,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             chatRepository.forEachMessage(sessionId) { message ->
                 message.images.forEach { deleteDisposableChatImage(it) }
             }
+            storyOutlineCoordinator.cancelAndJoin(sessionId)
+            recentStoryOutlineFork.set(null)
             fishAudioCoordinator.cancelAndJoinForSession(sessionId)
             voiceMessageRepository.deleteForSession(sessionId).forEach { voice ->
                 ChatBarApp.instance.fishAudioStorage.deleteIfOwned(voice.audioPath)
@@ -4247,6 +4480,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
     fun regenerateResponse(messageId: String) {
         if (_isResponding.value || _isArchived.value || _saveSlotOperation.value.busy) return
         val requestNarrativeMode = snapshotNarrativeMode()
+        val outlineSnapshot = snapshotStoryOutline()
 
         viewModelScope.launch {
             val timelineRevision = chatRepository.messageTimelineRevision(sessionId)
@@ -4296,6 +4530,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             sendMessageInternal(
                 content = "",
                 requestNarrativeMode = requestNarrativeMode,
+                outlineSnapshot = outlineSnapshot,
                 imagePaths = emptyList(),
                 persistUserMessage = false,
                 regenerationTarget = RegenerationTarget(targetMessage, timelineRevision),
@@ -4410,6 +4645,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 replyLanguage = curSession.replyLanguage,
                 roleplayStyle = curSession.roleplayStyle,
                 narrativeMode = curSession.narrativeMode,
+                storyOutlineEnabled = curSession.storyOutlineEnabled,
+                storyOutline = curSession.storyOutline?.withoutRunningTask(),
                 chatBackground = curSession.chatBackground,
                 characterParticipation = curSession.characterParticipation,
                 autoPauseAbsentPeople = curSession.autoPauseAbsentPeople,
@@ -4500,6 +4737,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 try {
                     _saveSlotOperation.value = SaveSlotOperationState(true, "正在读取存档…", true, restoring = true)
                     narrativeModeSaveMutex.withLock { }
+                    storyOutlineCoordinator.cancelAndJoin(sessionId)
+                    recentStoryOutlineFork.set(null)
                     fishAudioCoordinator.cancelAndJoinForSession(sessionId)
                     longTermMemoryAutoMaintenanceCoordinator.pauseForSaveSlotRestore(sessionId)
                     val status = LocalDataMaintenance.restoreSessionExclusively {
@@ -4629,6 +4868,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             replyLanguage = slot.replyLanguage,
             roleplayStyle = slot.roleplayStyle,
             narrativeMode = slot.narrativeMode,
+            storyOutlineEnabled = slot.storyOutlineEnabled,
+            storyOutline = slot.storyOutline?.withoutRunningTask(),
             chatBackground = background,
             characterParticipation = slot.characterParticipation,
             autoPauseAbsentPeople = slot.autoPauseAbsentPeople,

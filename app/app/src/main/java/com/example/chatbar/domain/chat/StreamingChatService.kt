@@ -209,7 +209,8 @@ class StreamingChatService(
         promptCacheKey: String? = null,
         maxTokens: Int? = null,
         onToolReplyPrefixReader: ((() -> List<String>) -> Unit)? = null,
-        onReplyCompletion: (ChatReplyCompletion) -> Unit = {}
+        onReplyCompletion: (ChatReplyCompletion) -> Unit = {},
+        storyOutlineRequest: Boolean = false
     ): Flow<StreamEvent> = callbackFlow {
         val maxRetries = 2
         var retryCount = 0
@@ -225,7 +226,8 @@ class StreamingChatService(
             maxTokens = maxTokens,
             promptCacheKey = promptCacheKey.takeIf { supportsOpenAiCacheInstrumentation },
             includeStreamUsage = supportsOpenAiCacheInstrumentation,
-            experimentalApiMode = experimentalApiMode
+            experimentalApiMode = experimentalApiMode,
+            storyOutlineRequest = storyOutlineRequest
         )
 
         // 写入 Debug 日志开始记录（仅一次）
@@ -236,6 +238,7 @@ class StreamingChatService(
             requestBodyJson = requestBody,
             systemPrompt = systemPrompt,
             ragChunks = ragChunks,
+            taskContext = if (storyOutlineRequest) AiTaskContext(AiTaskKind.STORY_OUTLINE).forRequest() else null,
             secrets = listOf(modelConfig.apiKey)
         )
 
@@ -254,7 +257,7 @@ class StreamingChatService(
                 val terminalDelivered = AtomicBoolean(false)
                 val finishReasonObserved = AtomicBoolean(false)
                 val replyCompletion = AtomicReference(ChatReplyCompletion())
-                val toolDecoder = if (experimentalApiMode) ExperimentalToolReplyDecoder() else null
+                val toolDecoder = if (experimentalApiMode && !storyOutlineRequest) ExperimentalToolReplyDecoder() else null
                 if (toolDecoder != null && onToolReplyPrefixReader != null) {
                     onToolReplyPrefixReader {
                         if (replyCompletion.get().refused) emptyList() else toolDecoder.interruptedMultipartPrefix()
@@ -468,6 +471,36 @@ class StreamingChatService(
 
         close()
     }.buffer(Channel.UNLIMITED)
+
+    internal suspend fun completeStoryOutline(
+        sessionId: String,
+        messages: List<ChatApiMessage>,
+        modelConfig: ModelConfig,
+        promptCacheKey: String?,
+        ragChunks: List<String>
+    ): String {
+        val body = StringBuilder()
+        var completion: ChatReplyCompletion? = null
+        streamChat(
+            sessionId = sessionId,
+            messages = messages,
+            modelConfig = modelConfig,
+            promptCacheKey = promptCacheKey,
+            ragChunks = ragChunks,
+            onReplyCompletion = { completion = it },
+            storyOutlineRequest = true
+        ).collect { event ->
+            when (event) {
+                is StreamEvent.Delta -> body.append(event.text)
+                is StreamEvent.Error -> throw event.asException()
+                else -> Unit
+            }
+        }
+        check(completion?.let { !it.refused && !it.transportFailed && it.finishReason != "content_filter" } == true) {
+            "推演回复未完整结束"
+        }
+        return body.toString()
+    }
 
     /** One HTTP request per collection. Task confirmation is assembled only at this boundary. */
     fun streamText(
@@ -878,7 +911,8 @@ class StreamingChatService(
         disableThinking: Boolean = false,
         isolatedTaskParameters: Boolean = false,
         responseFormatJson: Boolean = false,
-        experimentalApiMode: Boolean = experimentalApiModeEnabled()
+        experimentalApiMode: Boolean = experimentalApiModeEnabled(),
+        storyOutlineRequest: Boolean = false
     ): String {
         val legacyThinking = ThinkingRequestPolicy.usesLegacyControls(modelConfig)
         val taskEffort = ThinkingRequestPolicy.taskEffort(
@@ -888,8 +922,9 @@ class StreamingChatService(
         val isOfficialGeminiEndpoint = GeminiOpenAiEndpoint.resolve(modelConfig.baseUrl) != null
         val useGeminiCompatibility = isOfficialGeminiEndpoint ||
             modelConfig.modelName.contains("gemini", ignoreCase = true)
+        val useExperimentalTools = experimentalApiMode && !storyOutlineRequest
         val requestMessages = when {
-            experimentalApiMode -> messages
+            useExperimentalTools -> messages
             useGeminiCompatibility -> GeminiChatTemplatePolicy.adaptMessages(messages)
             else -> CleartextHttpChatTemplatePolicy.adaptMessages(
                 messages = messages,
@@ -966,7 +1001,7 @@ class StreamingChatService(
             }
         }
 
-        val transportBody = if (experimentalApiMode) {
+        val transportBody = if (useExperimentalTools) {
             ExperimentalToolChatPolicy.wrap(bodyObj, requestMessages)
         } else {
             bodyObj

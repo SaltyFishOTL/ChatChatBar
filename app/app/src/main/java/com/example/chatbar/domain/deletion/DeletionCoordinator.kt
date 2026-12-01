@@ -1,5 +1,7 @@
 package com.example.chatbar.domain.deletion
 
+import com.example.chatbar.domain.chat.StoryOutlineCoordinator
+
 import android.util.Log
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.CharacterCard
@@ -39,7 +41,8 @@ class DeletionCoordinator(
     private val voiceStorage: FishAudioStorage,
     private val voicePlayback: VoicePlaybackController,
     private val voiceGeneration: FishAudioGenerationCoordinator,
-    private val memoryMaintenance: LongTermMemoryAutoMaintenanceCoordinator
+    private val memoryMaintenance: LongTermMemoryAutoMaintenanceCoordinator,
+    private val storyOutlines: StoryOutlineCoordinator
 ) {
     private val cleanupMutex = Mutex()
 
@@ -54,6 +57,7 @@ class DeletionCoordinator(
         cleanupMutex.withLock {
             memoryMaintenance.cancelAndJoinForSession(id)
             voiceGeneration.cancelAndJoinForSession(id)
+            storyOutlines.cancelAndJoinForDeletion(id)
             val session = chatRepository.getSessionForDeletion(id) ?: return@withLock
             submit(PendingDeletion.forSession(id, fingerprint(ChatSession.serializer(), session)))
         }
@@ -104,6 +108,7 @@ class DeletionCoordinator(
             PendingDeletionType.SESSION -> {
                 memoryMaintenance.cancelAndJoinForSession(task.ownerId)
                 voiceGeneration.cancelAndJoinForSession(task.ownerId)
+                storyOutlines.cancelAndJoinForDeletion(task.ownerId)
                 if (!chatRepository.deleteSessionRecordWhen(task.ownerId) {
                         task.ownerFingerprint == fingerprint(ChatSession.serializer(), it)
                     }) return false

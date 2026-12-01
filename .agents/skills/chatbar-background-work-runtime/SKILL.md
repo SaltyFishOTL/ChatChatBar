@@ -22,6 +22,8 @@ Use chatbar-model-request-runtime for HTTP/SSE behavior, chatbar-image-generatio
 
 ## Ownership
 
+- `StoryOutlineCoordinator` runs the latest director fork per session under `AiBackgroundWorkManager`. Replacement cancels and joins superseded work, and deletion rejects new work before joining. Director errors surface in the outline page and request logs without generating chat messages.
+
 - `AiBackgroundWorkManager` owns active-work counting, foreground lease generations, readiness, protection-loss propagation, network monitoring, and final service release.
 - `StreamingForegroundService` owns immediate foreground promotion, locks, stop-action handling, and destruction signals.
 - `StreamingNotificationManager` owns notification construction and channels; it does not own work lifetime.

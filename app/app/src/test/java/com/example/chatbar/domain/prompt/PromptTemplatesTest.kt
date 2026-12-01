@@ -1,11 +1,44 @@
 package com.example.chatbar.domain.prompt
 
 import com.example.chatbar.domain.image.NovelAiImageModel
+import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PromptTemplatesTest {
+    @Test
+    fun narrativeAgencyRetainsRealTimeAndPlayerBoundaries() {
+        val focus = PromptTemplates.FOCUS_NARRATIVE_MODE_SYSTEM_PROMPT
+        assertTrue(focus.contains("1:1"))
+        assertTrue(focus.contains("自身欲望"))
+        assertTrue(focus.contains("快进"))
+        assertTrue(focus.contains("替玩家做任何决定"))
+        assertTrue(PromptTemplates.ADVANCE_NARRATIVE_MODE_SYSTEM_PROMPT.contains("未出场角色"))
+        assertTrue(PromptTemplates.POST_HISTORY_INSTRUCTIONS_TEMPLATE.contains("独立的主动性"))
+        assertTrue(PromptTemplates.POST_HISTORY_INSTRUCTIONS_TEMPLATE.contains("替代\$username"))
+    }
+
+    @Test
+    fun promptDirectoryListsBothStoryOutlineBuildersAndAgencyPrompts() {
+        val suffix = "src/main/java/com/example/chatbar/domain/prompt/PromptTemplates.kt"
+        val source = listOf(File(suffix), File("app/$suffix"), File("app/app/$suffix")).first(File::isFile)
+        val directory = source.readText(Charsets.UTF_8).substringBefore("object PromptTemplates")
+        assertTrue(directory.contains("AI 提示词目录"))
+        for (symbol in listOf(
+            "FOCUS_NARRATIVE_MODE_SYSTEM_PROMPT", "ADVANCE_NARRATIVE_MODE_SYSTEM_PROMPT",
+            "POST_HISTORY_INSTRUCTIONS_TEMPLATE", "storyOutlineDirectorUserPrompt", "storyOutlineInjectionSystemPrompt"
+        )) {
+            assertTrue(directory.contains("`$symbol`"))
+        }
+        val director = PromptTemplates.storyOutlineDirectorUserPrompt(true)
+        assertTrue(director.contains("3–5"))
+        assertTrue(director.contains("250–380"))
+        assertTrue(director.contains("未启用人物"))
+        assertTrue(director.contains("旧大纲"))
+        assertFalse(PromptTemplates.storyOutlineDirectorUserPrompt(false).contains("旧大纲"))
+    }
+
     @Test
     fun novelAiPromptSystemUsesVersionSpecificBudgetsWithoutChangingV45Contract() {
         val v45 = PromptTemplates.NOVELAI_IMAGE_PROMPT_SYSTEM

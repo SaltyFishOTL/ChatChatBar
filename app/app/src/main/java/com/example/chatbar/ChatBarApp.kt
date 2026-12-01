@@ -119,6 +119,8 @@ class ChatBarApp : Application() {
         private set
     lateinit var longTermMemoryAutoMaintenanceCoordinator: LongTermMemoryAutoMaintenanceCoordinator
         private set
+    lateinit var storyOutlineCoordinator: com.example.chatbar.domain.chat.StoryOutlineCoordinator
+        private set
     lateinit var speakerTagHistoryService: SpeakerTagHistoryService
         private set
     lateinit var worldBookEngine: WorldBookEngine
@@ -423,6 +425,9 @@ class ChatBarApp : Application() {
             modelResolver = effectiveModelResolver,
             memoryService = longTermMemoryService
         )
+        storyOutlineCoordinator = com.example.chatbar.domain.chat.StoryOutlineCoordinator(
+            applicationScope, chatRepository, streamingChatService
+        )
         messageFormatRepairService = MessageFormatRepairService(streamingChatService)
         momentScheduler = MomentScheduler(
             context = this,
@@ -542,7 +547,8 @@ class ChatBarApp : Application() {
             fishAudioStorage,
             voicePlaybackController,
             fishAudioGenerationCoordinator,
-            longTermMemoryAutoMaintenanceCoordinator
+            longTermMemoryAutoMaintenanceCoordinator,
+            storyOutlineCoordinator
         )
         StreamingNotificationManager.init(this)
         QqVoiceTransferNotificationManager.init(this)

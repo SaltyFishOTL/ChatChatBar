@@ -1,5 +1,8 @@
 package com.example.chatbar.data.repository
 
+import com.example.chatbar.data.local.entity.StoryOutlineState
+import com.example.chatbar.domain.chat.afterHistoryMutation
+
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.ChatContextCandidateSnapshot
 import com.example.chatbar.data.local.entity.ChatDraft
@@ -62,6 +65,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
     private val messageAppendMutex = Mutex()
     private val messageTimelineRevisions = mutableMapOf<String, Long>()
     private val ragSourceRevisions = mutableMapOf<String, Long>()
+    private val storyOutlineHistoryRevisions = mutableMapOf<String, Long>()
     private val messageIndexMutex = Mutex()
     private val messageIndexes = ConcurrentHashMap<String, ChatMessageIndex>()
     private val unpersistedTombstones = ConcurrentHashMap<String, List<SourceTurnTombstone>>()
@@ -72,8 +76,18 @@ class ChatRepository(private val storage: JsonFileStorage) {
 
     suspend fun initialize() {
         if (initialized) return
-        refreshSessionCache()
-        initialized = true
+        sessionSettingsMutex.withDataAccess {
+            if (initialized) return@withDataAccess
+            val sessions = storage.loadAll(SESSION_TYPE, ChatSession.serializer())
+            _sessions.value = sessions.map { session ->
+                val restored = session.copy(storyOutline = session.storyOutline?.withoutRunningTask())
+                if (restored != session) {
+                    storage.saveEntity(SESSION_TYPE, restored.id, restored, ChatSession.serializer())
+                }
+                restored
+            }.sortedWith(sessionComparator)
+            initialized = true
+        }
     }
 
     private suspend fun refreshSessionCache() {
@@ -124,9 +138,13 @@ class ChatRepository(private val storage: JsonFileStorage) {
             // Background memory/preview writes carry snapshots. Preserve newer user choices;
             // the existing explicit save-slot restore path restores its stored choices instead.
             updateSessionLocked(
-                if (restoreNarrativeMode || latest == null) session
+                if (restoreNarrativeMode || latest == null) {
+                    session.copy(storyOutline = session.storyOutline?.withoutRunningTask())
+                }
                 else session.copy(
                     narrativeMode = latest.narrativeMode,
+                    storyOutlineEnabled = latest.storyOutlineEnabled,
+                    storyOutline = latest.storyOutline,
                     characterParticipation = latest.characterParticipation,
                     autoPauseAbsentPeople = latest.autoPauseAbsentPeople,
                     sourceTurnTombstones = latest.sourceTurnTombstones,
@@ -141,6 +159,70 @@ class ChatRepository(private val storage: JsonFileStorage) {
             val latest = getSession(sessionId) ?: error("会话已不存在")
             latest.copy(narrativeMode = mode).also { updateSessionLocked(it) }
         }
+
+    suspend fun setStoryOutlineEnabled(sessionId: String, enabled: Boolean) =
+        sessionSettingsMutex.withDataAccess {
+            val latest = getSession(sessionId) ?: return@withDataAccess
+            if (latest.storyOutlineEnabled != enabled) {
+                updateSessionLocked(latest.copy(storyOutlineEnabled = enabled), refreshAll = false)
+            }
+        }
+
+    internal suspend fun storyOutlineHistoryRevision(sessionId: String): Long =
+        messageAppendMutex.withDataAccess { storyOutlineHistoryRevisions[sessionId] ?: 0L }
+
+    internal suspend fun latestStoryOutlineMessages(sessionId: String): Pair<ChatMessage?, ChatMessage?> =
+        messageAppendMutex.withDataAccess {
+            val entries = loadMessageIndex(sessionId).entries
+            val last = entries.lastOrNull { it.role != MessageRole.SYSTEM && it.generatedFromMessageId == null }
+            val assistant = entries.lastOrNull { it.role == MessageRole.ASSISTANT && it.generatedFromMessageId == null }
+            last?.let { getMessage(it.messageId, sessionId) } to assistant?.let { getMessage(it.messageId, sessionId) }
+        }
+
+    internal suspend fun mutateStoryOutline(
+        sessionId: String,
+        expectedHistoryRevision: Long? = null,
+        change: (StoryOutlineState?) -> StoryOutlineState?
+    ): StoryOutlineState? = messageAppendMutex.withDataAccess {
+        if (expectedHistoryRevision != null &&
+            expectedHistoryRevision != (storyOutlineHistoryRevisions[sessionId] ?: 0L)
+        ) return@withDataAccess null
+        updateStoryOutlineLocked(sessionId, change)
+    }
+
+    private suspend fun updateStoryOutlineLocked(
+        sessionId: String,
+        change: suspend (StoryOutlineState?) -> StoryOutlineState?
+    ): StoryOutlineState? = sessionSettingsMutex.withDataAccess {
+        val session = getSession(sessionId) ?: return@withDataAccess null
+        val updated = change(session.storyOutline)
+        if (updated != session.storyOutline) {
+            updateSessionLocked(session.copy(storyOutline = updated), refreshAll = false)
+        }
+        updated
+    }
+
+    private suspend fun markStoryOutlineHistoryChanged(
+        sessionId: String,
+        affected: ChatMessageIndexEntry? = null,
+        wholeTimeline: Boolean = false
+    ) {
+        if (!wholeTimeline && (affected == null || affected.role == MessageRole.SYSTEM)) return
+        invalidateStoryOutlineHistory(sessionId)
+        updateStoryOutlineLocked(sessionId) { outline ->
+            outline?.let {
+                val basis = it.basedOnMessageId?.let { id ->
+                    loadMessageIndex(sessionId).entries.firstOrNull { entry -> entry.messageId == id }
+                }
+                it.afterHistoryMutation(wholeTimeline || basis == null ||
+                    affected != null && indexComparator.compare(affected, basis) <= 0)
+            }
+        }
+    }
+
+    private fun invalidateStoryOutlineHistory(sessionId: String) {
+        storyOutlineHistoryRevisions[sessionId] = (storyOutlineHistoryRevisions[sessionId] ?: 0L) + 1
+    }
 
     suspend fun relinkArchivedSession(
         sessionId: String,
@@ -699,6 +781,9 @@ class ChatRepository(private val storage: JsonFileStorage) {
             orderKey = persisted?.orderKey ?: message.orderKey
         )
         saveMessageRecord(updated, ragSourceChanged = persisted == null || !hasSameRagSource(updated, persisted))
+        if (persisted != null && (!hasSameRagSource(updated, persisted) || updated.images != persisted.images)) {
+            markStoryOutlineHistoryChanged(updated.sessionId, updated.toIndexEntry())
+        }
 
         val latest = latestMessage(updated.sessionId)
         if (latest?.id == updated.id) {
@@ -856,6 +941,9 @@ class ChatRepository(private val storage: JsonFileStorage) {
             saveMessageRecord(replacement, updateIndex = false, ragSourceChanged = ragSourceChanged)
         }
         onCommitted()
+        if (replacement != null && (!hasSameRagSource(expected, replacement) || expected.images != replacement.images)) {
+            markStoryOutlineHistoryChanged(expected.sessionId, expected.toIndexEntry())
+        }
         publishReplyRemovalTimeline(
             expected.sessionId, expected.id, expected.role, expected.sourceTurnId, expected.sourceTurnOrder,
             expected.timelineTurn, replacement, index, repairIndex = false
@@ -901,6 +989,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
         val retained = index.entries.filterNot { it.messageId == messageId }
         if (current == null) {
             try {
+                markStoryOutlineHistoryChanged(sessionId, index.entries.firstOrNull { it.messageId == messageId })
                 updateSessionAfterMessageDeletion(sessionId, retained, role, sourceTurnId, sourceTurnOrder, timelineTurn)
             } finally {
                 messageIndexMutex.withDataAccess { writeMessageIndexLocked(sessionId, retained, publishBeforeWrite = true) }
@@ -952,6 +1041,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
             }
         }
         val remainingEntries = index.entries.filterNot { it.messageId == messageId }
+        markStoryOutlineHistoryChanged(sessionId, index.entries.firstOrNull { it.messageId == messageId })
         updateMessageIndex(sessionId, index) { remainingEntries }
         updateSessionAfterMessageDeletion(sessionId, remainingEntries, removed?.role,
             removed?.sourceTurnId, removed?.sourceTurnOrder, removed?.timelineTurn)
@@ -1005,7 +1095,9 @@ class ChatRepository(private val storage: JsonFileStorage) {
 
     suspend fun deleteMessagesForSession(sessionId: String): Int = messageAppendMutex.withDataAccess {
         invalidateMessageTimeline(sessionId)
-        deleteMessagesForSessionLocked(sessionId)
+        deleteMessagesForSessionLocked(sessionId).also {
+            updateStoryOutlineLocked(sessionId) { null }
+        }
     }
 
     private suspend fun deleteMessagesForSessionLocked(sessionId: String): Int {
@@ -1026,6 +1118,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
         deleteMessagesForSessionLocked(sessionId)
         deleteScrollPosition(sessionId)
         storage.saveAllUncached(MESSAGE_TYPE, entities, ChatMessage.serializer())
+        markStoryOutlineHistoryChanged(sessionId, wholeTimeline = true)
         messageIndexMutex.withDataAccess {
             writeMessageIndexLocked(
                 sessionId,
@@ -1079,6 +1172,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
         }
         deleteScrollPosition(sessionId)
         storage.deleteEntity<ChatMessageOrderBackup>(MESSAGE_ORDER_BACKUP_TYPE, sessionId)
+        markStoryOutlineHistoryChanged(sessionId, wholeTimeline = true)
         messageIndexMutex.withDataAccess {
             writeMessageIndexLocked(sessionId, entries.sortedWith(indexComparator))
         }
@@ -1097,6 +1191,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
 
     private fun invalidateMessageTimeline(sessionId: String) {
         messageTimelineRevisions[sessionId] = (messageTimelineRevisions[sessionId] ?: 0L) + 1L
+        invalidateStoryOutlineHistory(sessionId)
         invalidateRagSources(sessionId)
     }
 

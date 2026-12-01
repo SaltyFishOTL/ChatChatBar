@@ -1,6 +1,10 @@
 package com.example.chatbar.domain.chat
 
 import com.example.chatbar.data.local.entity.ChatMessage
+import com.example.chatbar.data.local.entity.AppSettings
+import com.example.chatbar.data.local.entity.ChatSession
+import com.example.chatbar.data.local.entity.StoryOutlineState
+import com.example.chatbar.data.local.entity.StoryOutlineStatus
 import com.example.chatbar.data.local.entity.MessageRole
 import com.example.chatbar.data.local.entity.MemoryCommit
 import com.example.chatbar.data.local.entity.MemoryHead
@@ -53,6 +57,33 @@ class SaveSlotSerializationTest {
         assertEquals(null, slot.audiobookModeEnabled)
         assertEquals(null, slot.voiceLanguage)
         assertEquals(300, slot.replyLength)
+        assertTrue(slot.storyOutlineEnabled)
+        assertNull(slot.storyOutline)
+    }
+
+    @Test
+    fun storyOutlineSettingsDefaultAndRoundTripAcrossSessionAndArchive() {
+        assertTrue(json.decodeFromString(AppSettings.serializer(), "{}").storyOutlineEnabled)
+        val oldSession = """
+            {"id":"session","characterCardId":"card","title":"fixture","createdAt":1,"updatedAt":2}
+        """.trimIndent()
+        val session = json.decodeFromString(ChatSession.serializer(), oldSession)
+        assertTrue(session.storyOutlineEnabled)
+        assertNull(session.storyOutline)
+        val outline = StoryOutlineState("draft", 3, "reply", 2, StoryOutlineStatus.UPDATING, isUserEdited = true)
+        val source = session.copy(storyOutlineEnabled = false, storyOutline = outline)
+        assertEquals(source, json.decodeFromString(ChatSession.serializer(), json.encodeToString(ChatSession.serializer(), source)))
+        val copyPolicy = SessionCopyPolicy("copy", setOf("reply"))
+        val duplicate = copyPolicy.session(source, "copy", "copy", 4L)
+        assertEquals(false, duplicate.storyOutlineEnabled)
+        assertEquals(outline.copy(status = StoryOutlineStatus.IDLE, basedOnMessageId = copyPolicy.messageId("reply")), duplicate.storyOutline)
+        val saved = SaveSlot.create(session.id, "archive").copy(
+            storyOutlineEnabled = source.storyOutlineEnabled, storyOutline = outline.withoutRunningTask()
+        )
+        val exported = ByteArrayOutputStream().also { SaveSlotJsonTransfer.write(saved, it) }
+        val imported = SaveSlotJsonTransfer.read(exported.toByteArray().inputStream())
+        assertEquals(false, imported.storyOutlineEnabled)
+        assertEquals(outline.withoutRunningTask(), imported.storyOutline)
     }
 
     @Test

@@ -57,6 +57,9 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
             }
             "characterId", "senderCharacterId" -> "characters"
             "messageId", "messageIds", "generatedFromMessageId", "anchorMessageId", "longTermMemoryUpdatedThroughMessageId" -> "chat_messages"
+            "basedOnMessageId" -> "chat_messages".takeIf {
+                record.type in setOf("chat_sessions", "save_slots") && fields == listOf("storyOutline", "basedOnMessageId")
+            }
             ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS -> "chat_messages".takeIf {
                 fields.getOrNull(fields.lastIndex - 1) == "metadata" &&
                     (record.type == "vector_chunks" || "vectorChunks" in fields)
@@ -116,7 +119,7 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
         )
 
         val fields = setOf("id", "sessionId", "characterCardId", "importedCharacterCardId", "cardId", "disabledPersonIds", "automaticallyPausedPersonIds", "characterId", "senderCharacterId", "messageId", "messageIds",
-            "generatedFromMessageId", "anchorMessageId", "longTermMemoryUpdatedThroughMessageId", "modelId", "imageModelId", "defaultModelId",
+            "generatedFromMessageId", "anchorMessageId", "longTermMemoryUpdatedThroughMessageId", "basedOnMessageId", "modelId", "imageModelId", "defaultModelId",
             "defaultImageModelId", "visionModelId", "formatRepairModelId", "voiceTagModelId", "aiDesignModelId", "designModelId", "defaultEmbeddingId",
             "formatCardId", "defaultFormatCardId", "worldBookIds", "extraWorldBookIds", "boundWorldBookId", "entryId", "postId", "currentConversationId",
             "targetId", "draftSessionId", "pendingDeletedDocumentIds", "childId", "childIds", "activeNodeIds", "uncheckpointedAddedNodeIds",
