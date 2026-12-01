@@ -3180,10 +3180,12 @@ object NarrativeHistoryEcho {
             val lazyQuoteLineStarts = mutableSetOf<Int>()
             val containerLineStarts = mutableSetOf<Int>()
             val listItemLineStarts = mutableSetOf<Int>()
+            val listItemContexts = mutableMapOf<Int, MarkdownCodeFences.ListItemContext>()
+            val blankLineContainers = mutableMapOf<Int, List<Int>>()
             val lazyListItemLineStarts = mutableSetOf<Int>()
             val indentedParagraphLineStarts = mutableSetOf<Int>()
             val indentedCode = mutableListOf<IntRange>()
-            val fences = MarkdownCodeFences.blocks(
+            val fences = MarkdownCodeFences.blocksWithListItemContexts(
                 source,
                 onLazyQuoteLine = { lazyQuoteLineStarts += it },
                 onIndentedCodeLine = { indentedCode += it },
@@ -3191,6 +3193,8 @@ object NarrativeHistoryEcho {
                 onListItemLine = { listItemLineStarts += it },
                 onIndentedParagraphLine = { indentedParagraphLineStarts += it },
                 onLazyListItemLine = { lazyListItemLineStarts += it },
+                onExplicitListItem = if (hasMarkup) { start, context -> listItemContexts[start] = context } else null,
+                onBlankContainerLine = if (hasMarkup) { start, parents -> blankLineContainers[start] = parents } else null,
             )
             val codeBlocks = indentedCode + fences.map { it.range }
             val inlineCode = inlineCodeRangesOutsideBlocks(source, codeBlocks, indentedParagraphLineStarts)
@@ -3223,7 +3227,7 @@ object NarrativeHistoryEcho {
             val collectMarkup = { markup: LiteralMarkup ->
                 pendingMarkup += markup
                 !markupCanChangeMarkdown ||
-                    canBatchMarkup(source, markup, containerLineStarts, lazyQuoteLineStarts, listItemLineStarts)
+                    canBatchMarkup(source, markup, containerLineStarts, lazyQuoteLineStarts, listItemLineStarts, listItemContexts, blankLineContainers)
             }
             val quotes = proseQuoteRanges(
                 end, source, quoteDelimitersToSkip, includeUnclosed, closings, interiorClosings,
@@ -3262,6 +3266,8 @@ object NarrativeHistoryEcho {
         containers: Set<Int>,
         lazyQuotes: Set<Int>,
         listItems: Set<Int>,
+        listItemContexts: Map<Int, MarkdownCodeFences.ListItemContext>,
+        blankLineContainers: Map<Int, List<Int>>,
     ): Boolean {
         val range = markup.range
         val containsBackticks = range.any { text[it] == '`' }
@@ -3288,6 +3294,9 @@ object NarrativeHistoryEcho {
         // paragraph state intact. Empty items and notes containing block or code syntax still rescan.
         if (markup.isComment && start in listItems &&
             MarkdownCodeFences.hasListProseBefore(text, start, range.first)
+        ) return true
+        if (markup.isComment && start in listItems &&
+            MarkdownCodeFences.hasNextCommentOnlyListSibling(text, start, range.first, range.last + 1, listItemContexts, blankLineContainers)
         ) return true
         if (!prefix.isBlank() || start in containers || start in lazyQuotes) return false
         val after = text.indexOf('\n', range.last + 1).let { if (it < 0) text.length else it }
