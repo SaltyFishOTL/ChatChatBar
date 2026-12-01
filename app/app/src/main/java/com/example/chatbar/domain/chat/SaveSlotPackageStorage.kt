@@ -206,9 +206,7 @@ class SaveSlotPackageStorage(private val context: Context) {
             emit: suspend (VectorChunk) -> Unit
         ) {
             forEachJsonLine(RAG_ENTRY, VectorChunk.serializer()) { chunk ->
-                val restoredId = UUID.nameUUIDFromBytes(
-                    "$targetSessionId\u0000${chunk.id}".toByteArray(Charsets.UTF_8)
-                ).toString()
+                val restoredId = SaveSlotJsonTransfer.restoredEntityId(targetSessionId, chunk.id)
                 emit(chunk.copy(id = restoredId, sourceId = targetSessionId))
             }
         }
@@ -283,11 +281,13 @@ class SaveSlotPackageStorage(private val context: Context) {
                 .canonicalFile
             require(finalFile.parentFile == directory)
             val tempFile = File(directory, ".${finalFile.name}.${UUID.randomUUID()}.part")
+            SaveSlotRestoreJournal.captureNewMedia(tempFile)
             try {
                 zip.getInputStream(entry).use { input ->
                     tempFile.outputStream().buffered().use { output -> copyCancellable(input, output) }
                 }
                 require(tempFile.length() > 0L) { "存档图片资源为空" }
+                SaveSlotRestoreJournal.captureNewMedia(finalFile)
                 moveReplacing(tempFile, finalFile)
                 createdImages += finalFile.absolutePath
                 restoredImagePaths[resourceId] = finalFile.absolutePath
@@ -587,7 +587,8 @@ class SaveSlotPackageStorage(private val context: Context) {
     fun deleteBySlotId(slotId: String): Boolean = runCatching {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val file = packageFile(slotId)
-            !file.exists() || file.delete()
+            java.nio.file.Files.deleteIfExists(file.toPath())
+            true
         }
     }.getOrDefault(false)
 

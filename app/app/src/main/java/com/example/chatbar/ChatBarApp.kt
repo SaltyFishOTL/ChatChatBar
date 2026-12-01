@@ -235,6 +235,7 @@ class ChatBarApp : Application() {
         instance = this
         applicationScope.launch {
             try {
+                com.example.chatbar.domain.chat.SaveSlotRestoreJournal.recoverOnStartup(this@ChatBarApp)
                 backupRestoreActive = AppBackupBootstrap.applyPending(this@ChatBarApp)
                 backupStartupNotice.value = AppBackupBootstrap.recoveryNotice
                 withContext(Dispatchers.Main) {
@@ -571,6 +572,7 @@ class ChatBarApp : Application() {
 
     private suspend fun initializePersistentStateLocked() {
         jsonFileStorage.deleteSingleton("novelai_prompt_translation_cache")
+        saveSlotRepository.resumePendingDeletions()
         deletionCoordinator.resumePending()
         CharacterSpeakerMigration(jsonFileStorage, characterRepository).run()
         speakerTagHistoryService.resumePending()

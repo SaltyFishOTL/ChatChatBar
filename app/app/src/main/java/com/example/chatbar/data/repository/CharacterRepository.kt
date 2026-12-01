@@ -37,8 +37,8 @@ class CharacterRepository(private val storage: JsonFileStorage) {
         return _characters.value
     }
 
-    suspend fun getById(id: String): CharacterCard? {
-        return storage.loadEntity(ENTITY_TYPE, id, CharacterCard.serializer())
+    suspend fun getById(id: String, requireReadable: Boolean = false): CharacterCard? {
+        return storage.loadEntity(ENTITY_TYPE, id, CharacterCard.serializer(), requireReadable)
     }
 
     suspend fun save(card: CharacterCard) {
@@ -52,8 +52,14 @@ class CharacterRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun delete(id: String) {
-        storage.deleteEntity<CharacterCard>(ENTITY_TYPE, id)
+        storage.deleteEntity<CharacterCard>(ENTITY_TYPE, id, requireSuccess = true)
         _characters.value = _characters.value.filterNot { it.id == id }
+    }
+
+    internal suspend fun deleteWhen(id: String, matches: (CharacterCard) -> Boolean): Boolean {
+        if (!storage.deleteEntityWhen(ENTITY_TYPE, id, CharacterCard.serializer(), matches)) return false
+        _characters.value = _characters.value.filterNot { it.id == id }
+        return true
     }
 
     suspend fun exists(id: String): Boolean {

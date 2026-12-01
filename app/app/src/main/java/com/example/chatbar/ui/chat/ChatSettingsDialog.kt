@@ -313,7 +313,7 @@ fun ChatSettingsDialog(
                             )
     }
     fun requestLeave(action: () -> Unit) {
-        if (saving) return
+        if (saving || saveSlotOperation.restoring) return
         if (settingsDirty) pendingLeave = action else action()
     }
     fun back() {
@@ -337,9 +337,9 @@ fun ChatSettingsDialog(
                 CbTopBar(
                     title = "会话设置",
                     statusBarInset = true,
-                    navigation = { CbIconButton(AppIcons.Close, "关闭", { requestLeave(onDismiss) }, enabled = !saving) },
+                    navigation = { CbIconButton(AppIcons.Close, "关闭", { requestLeave(onDismiss) }, enabled = !saving && !saveSlotOperation.restoring) },
                     actions = {
-                        CbDirtySaveButton(settingsDirty, { save() }, enabled = !saving, variant = ButtonVariant.Ghost)
+                        CbDirtySaveButton(settingsDirty, { save() }, enabled = !saving && !saveSlotOperation.restoring, variant = ButtonVariant.Ghost)
                     }
                 )
                 if (saving) CbText("正在保存…", Modifier.padding(horizontal = 16.dp))
@@ -351,12 +351,12 @@ fun ChatSettingsDialog(
                     add("存档")
                 }
                 if (tab >= tabs.size) tab = tabs.lastIndex
-                CbTabs(tabs, tab, { tab = it })
+                CbTabs(tabs, tab, { if (!saveSlotOperation.restoring) tab = it })
                 Box(
                     Modifier
                         .weight(1f)
                         .swipeToAdjacentTab(
-                            enabled = tab != 0,
+                            enabled = tab != 0 && !saveSlotOperation.restoring,
                             selectedIndex = tab,
                             itemCount = tabs.size,
                             onSelected = { tab = it }

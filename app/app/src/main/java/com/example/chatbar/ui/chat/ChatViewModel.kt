@@ -34,6 +34,10 @@ import com.example.chatbar.domain.chat.PlaceholderRenderer
 import com.example.chatbar.domain.chat.PromptCacheKeyFactory
 import com.example.chatbar.domain.chat.resolveFormatCardForRequest
 import com.example.chatbar.domain.chat.SaveSlotJsonTransfer
+import com.example.chatbar.domain.chat.SaveSlotRecoveryRequired
+import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
+import com.example.chatbar.domain.chat.SaveSlotPackageStorage
+import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.domain.chat.StreamEvent
 import com.example.chatbar.domain.chat.TimelineArchiveBoundaryPolicy
 import com.example.chatbar.domain.chat.editRoleplayMessageSegment
@@ -327,7 +331,8 @@ data class MessageFormatRepairState(
 data class SaveSlotOperationState(
     val busy: Boolean = false,
     val status: String? = null,
-    val cancellable: Boolean = false
+    val cancellable: Boolean = false,
+    val restoring: Boolean = false
 )
 
 data class DebugMessageOrderMove(
@@ -627,15 +632,21 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     private fun observeVoiceMessages() {
         viewModelScope.launch {
-            combine(_messages, voiceMessageRepository.voices) { messages, _ -> messages }
+            combine(_messages, voiceMessageRepository.voices, LocalDataMaintenance.blocked) { messages, _, blocked ->
+                messages.takeUnless { blocked }
+            }
                 .collect { currentMessages ->
-                    val placements = linkedMapOf<String, List<VoiceMessagePlacement>>()
-                    currentMessages.forEach { message ->
-                        if (message.role == MessageRole.ASSISTANT) {
-                            placements[message.id] = voiceMessageRepository.placementsForMessage(message)
+                    if (currentMessages == null) return@collect
+                    val lease = LocalDataMaintenance.tryEnter() ?: return@collect
+                    lease.use {
+                        val placements = linkedMapOf<String, List<VoiceMessagePlacement>>()
+                        currentMessages.forEach { message ->
+                            if (message.role == MessageRole.ASSISTANT) {
+                                placements[message.id] = voiceMessageRepository.placementsForMessage(message)
+                            }
                         }
+                        _voicePlacements.value = placements
                     }
-                    _voicePlacements.value = placements
                 }
         }
     }
@@ -783,8 +794,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     private fun observeSessionChanges() {
         viewModelScope.launch {
-            chatRepository.observeSessions().collect { sessions ->
-                sessions.find { it.id == sessionId }?.let { updatedSession ->
+            combine(chatRepository.observeSessions(), LocalDataMaintenance.blocked) { sessions, blocked ->
+                sessions.takeUnless { blocked }
+            }.collect { sessions ->
+                if (sessions == null) return@collect
+                val updatedSession = sessions.find { it.id == sessionId } ?: return@collect
+                val lease = LocalDataMaintenance.tryEnter() ?: return@collect
+                lease.use {
                     acceptPersistedNarrativeMode(updatedSession)
                     val modelChanged = _session.value?.modelId != updatedSession.modelId
                     val voiceLanguageChanged =
@@ -4471,7 +4487,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
     }
 
     fun cancelSaveSlotOperation() {
-        saveSlotOperationJob?.cancel()
+        if (_saveSlotOperation.value.cancellable) saveSlotOperationJob?.cancel()
     }
 
     /**
@@ -4481,224 +4497,163 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         if (saveSlotOperationJob?.isActive == true || _saveSlotOperation.value.busy) return
         saveSlotOperationJob = viewModelScope.launch {
             formatRepairCommitMutex.withLock {
-                val dataAccess = com.example.chatbar.domain.backup.LocalDataMaintenance.enter()
                 try {
-                  _saveSlotOperation.value = SaveSlotOperationState(
-                      busy = true,
-                      status = "正在读取存档…",
-                      cancellable = true
-                  )
-                  narrativeModeSaveMutex.withLock { }
-                  val renderSession = chatRepository.getSession(sessionId) ?: error("当前会话尚未加载")
-                  fishAudioCoordinator.cancelAndJoinForSession(sessionId)
-                  val slot = saveSlotRepository.getById(summary.id) ?: error("存档不存在")
-                  val restoredRenderContext = placeholderRenderContext(renderSession.copy(playerName = slot.playerName))
-                  val status = replyRemovalCoordinator.withRestoredReplyMemory(
-                      sessionId, { it.renderWith(restoredRenderContext) }
-                  ) { prepareChunk ->
-                      val curSession = chatRepository.getSession(sessionId) ?: error("当前会话尚未加载")
-                      if (slot.schemaVersion >= com.example.chatbar.domain.chat.SaveSlotPackageStorage.SCHEMA_VERSION &&
-                          slot.packageRef != null
-                      ) {
-                           return@withRestoredReplyMemory loadPackagedSaveSlot(curSession, slot, prepareChunk)
-                      }
-                      val materializedImages = materializeSaveSlotImages(slot)
-                      val materializedAudio = try {
-                          materializeSaveSlotAudio(materializedImages.slot)
-                      } catch (error: Throwable) {
-                          materializedImages.createdPaths.forEach { deleteDisposableChatImage(it) }
-                          throw error
-                      }
-                      val materializedSlot = materializedAudio.slot
-                      val currentMsgs = chatRepository.getMessages(sessionId)
-                      val currentVoices = voiceMessageRepository.listForSession(sessionId)
-                      val currentChunks = ChatBarApp.instance.ragRepository.getAllChunksForSession(sessionId)
-                      longTermMemoryService.ensureMigrated(sessionId)
-                      val currentMemorySnapshot = longTermMemoryService.snapshot(sessionId)
-                      val currentImages = currentMsgs.flatMap { it.images + it.generatedImageMetadata.map { metadata -> metadata.imagePath } }.toSet() +
-                          listOfNotNull(curSession.chatBackground)
-                      val latest = materializedSlot.messages.lastOrNull()
-                      val restoredSession = curSession.copy(
-                          playerSetting = materializedSlot.playerSetting,
-                          playerName = materializedSlot.playerName,
-                          supplementarySetting = materializedSlot.supplementarySetting,
-                          modelId = materializedSlot.modelId,
-                          imageModelId = materializedSlot.imageModelId,
-                          novelAiImageModel = materializedSlot.novelAiImageModel,
-                          novelAiNaturalLanguageMode = materializedSlot.novelAiNaturalLanguageMode,
-                          automaticImageGenerationEnabled = materializedSlot.automaticImageGenerationEnabled,
-                          formatCardId = materializedSlot.formatCardId,
-                          replyLength = materializedSlot.replyLength,
-                          replyLanguage = materializedSlot.replyLanguage,
-                          roleplayStyle = materializedSlot.roleplayStyle,
-                          narrativeMode = materializedSlot.narrativeMode,
-                          chatBackground = materializedSlot.chatBackground,
-                          characterParticipation = materializedSlot.characterParticipation,
-                          autoPauseAbsentPeople = materializedSlot.autoPauseAbsentPeople,
-                          audiobookModeEnabled = materializedSlot.audiobookModeEnabled,
-                          voiceLanguage = materializedSlot.voiceLanguage,
-                          longTermMemoryEnabled = materializedSlot.longTermMemoryEnabled,
-                          longTermMemory = materializedSlot.longTermMemory,
-                          longTermMemoryUpdatedThroughMessageId = materializedSlot.longTermMemoryUpdatedThroughMessageId,
-                          nextSourceTurnOrder = materializedSlot.nextSourceTurnOrder,
-                          sourceTurnTombstones = materializedSlot.sourceTurnTombstones,
-                          nextTimelineTurn = materializedSlot.nextTimelineTurn,
-                          timelineTombstones = materializedSlot.timelineTombstones,
-                          memoryLimitChars = materializedSlot.memoryLimitChars,
-                          contextWindowSize = materializedSlot.contextWindowSize ?: curSession.contextWindowSize,
-                          extraWorldBookIds = materializedSlot.extraWorldBookIds,
-                          timedWorldInfo = materializedSlot.timedWorldInfo,
-                          lastMessagePreview = latest?.saveSlotPreviewText(),
-                          lastMessageTime = latest?.createdAt,
-                          lastMessageRole = latest?.role
-                      )
-                      fishAudioCoordinator.stopPlaybackForRestore()
-                      try {
-                          chatRepository.replaceMessagesForSession(sessionId, materializedSlot.messages)
-                          voiceMessageRepository.restoreForSession(
-                              sessionId,
-                              materializedSlot.voiceMessages,
-                              materializedSlot.messages
-                          )
-                          chatRepository.withStableMessageTimeline {
-                              ChatBarApp.instance.ragRepository.deleteChunksBySource(ChunkSourceType.CHAT_MEMORY, sessionId)
-                              ChatBarApp.instance.ragRepository.saveChunks(materializedSlot.vectorChunks.mapNotNull { prepareChunk(it) })
-                          }
-                          chatRepository.updateSession(restoredSession, restoreNarrativeMode = true)
-                          longTermMemoryService.loadSnapshot(
-                              sessionId, materializedSlot.memorySnapshot,
-                              sourceSessionId = SaveSlotJsonTransfer.sourceSessionIdForRestore(materializedSlot)
-                          )
-                      } catch (error: Throwable) {
-                          chatRepository.replaceMessagesForSession(sessionId, currentMsgs)
-                          voiceMessageRepository.restoreForSession(sessionId, currentVoices, currentMsgs)
-                          ChatBarApp.instance.ragRepository.deleteChunksBySource(
-                              ChunkSourceType.CHAT_MEMORY,
-                              sessionId
-                          )
-                          ChatBarApp.instance.ragRepository.saveChunks(currentChunks)
-                          chatRepository.updateSession(curSession, restoreNarrativeMode = true)
-                          runCatching { longTermMemoryService.loadSnapshot(sessionId, currentMemorySnapshot, sourceSessionId = sessionId) }
-                          materializedAudio.createdPaths.forEach {
-                              ChatBarApp.instance.fishAudioStorage.deleteIfOwned(it)
-                          }
-                          materializedImages.createdPaths.forEach { deleteDisposableChatImage(it) }
-                          throw error
-                      }
-
-                       finishSaveSlotMediaCleanup(currentImages, currentVoices)
-                  }
-                  loadSessionData()
-                  _saveSlotOperation.value = SaveSlotOperationState(status = status)
-                } catch (error: Throwable) {
-                  if (error is CancellationException) {
-                      _saveSlotOperation.value = SaveSlotOperationState(status = "已取消读档。")
-                      throw error
-                  }
-                  _saveSlotOperation.value = SaveSlotOperationState(
-                      status = "读档失败：${error.message ?: error::class.simpleName}"
-                  )
-                } finally {
-                    dataAccess.close()
+                    _saveSlotOperation.value = SaveSlotOperationState(true, "正在读取存档…", true, restoring = true)
+                    narrativeModeSaveMutex.withLock { }
+                    fishAudioCoordinator.cancelAndJoinForSession(sessionId)
+                    longTermMemoryAutoMaintenanceCoordinator.pauseForSaveSlotRestore(sessionId)
+                    val status = LocalDataMaintenance.restoreSessionExclusively {
+                        val session = chatRepository.getSession(sessionId) ?: error("当前会话尚未加载")
+                        val slot = saveSlotRepository.getById(summary.id) ?: error("存档不存在")
+                        val renderContext = placeholderRenderContext(session.copy(playerName = slot.playerName))
+                        replyRemovalCoordinator.withRestoredReplyMemory(sessionId, { it.renderWith(renderContext) }) { prepareChunk ->
+                            restoreSaveSlot(slot, prepareChunk)
+                        }
+                    }
+                    loadSessionData()
+                    _saveSlotOperation.value = SaveSlotOperationState(status = status)
+                } catch (error: CancellationException) {
+                    _saveSlotOperation.value = SaveSlotOperationState(status = "已取消读档。")
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(CHAT_VIEW_MODEL_TAG, "Save slot restore failed", error)
+                    if (error is SaveSlotRecoveryRequired) ChatBarApp.instance.backupStartupError.value = error.message
+                    _saveSlotOperation.value = SaveSlotOperationState(status = "读档失败：${error.message ?: error::class.simpleName}")
                 }
             }
         }
     }
 
-    private suspend fun loadPackagedSaveSlot(
-        curSession: ChatSession,
+    private suspend fun restoreSaveSlot(
         slot: SaveSlot,
         prepareChunk: suspend (VectorChunk) -> VectorChunk?
     ): String {
+        val app = ChatBarApp.instance
+        val session = chatRepository.getSession(sessionId) ?: error("当前会话尚未加载")
         val currentImages = linkedSetOf<String>()
         chatRepository.forEachMessage(sessionId) { message ->
             currentImages += message.images
             message.generatedImageMetadata.mapTo(currentImages) { it.imagePath }
         }
-        curSession.chatBackground?.let(currentImages::add)
+        session.chatBackground?.let(currentImages::add)
         val currentVoices = voiceMessageRepository.listForSession(sessionId)
-        val packageStorage = ChatBarApp.instance.saveSlotPackageStorage
-        packageStorage.openReader(slot).use { reader ->
-            var messagesCommitted = false
-            try {
-                _saveSlotOperation.value = SaveSlotOperationState(true, "正在校验存档…", true)
-                reader.validate()
-                val sourceSessionId = withContext(Dispatchers.IO) { reader.originalSessionId() }
-                val restoredBackground = reader.materializeBackground()
-                _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复语音…", true)
-                val restoredVoices = reader.restoreVoices(
-                    targetSessionId = sessionId,
-                    fishAudioStorage = ChatBarApp.instance.fishAudioStorage
-                )
-                _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复消息…", true)
-                fishAudioCoordinator.stopPlaybackForRestore()
-                chatRepository.replaceMessagesForSessionStreaming(sessionId) { emit ->
-                    reader.streamMessages(sessionId, emit)
-                }
-                messagesCommitted = true
-                _saveSlotOperation.value = SaveSlotOperationState(true, "正在提交会话状态…", false)
-                withContext(NonCancellable) {
-                    voiceMessageRepository.restorePackagedForSession(sessionId, restoredVoices) { emit ->
-                        reader.streamVoiceAnchors(sessionId, emit)
-                    }
-                    chatRepository.withStableMessageTimeline {
-                        ChatBarApp.instance.ragRepository.replaceChunksForSessionStreaming(sessionId) { emit ->
-                            reader.streamRag(sessionId) { chunk -> prepareChunk(chunk)?.let { emit(it) } }
-                        }
-                    }
-                    val messageState = chatRepository.getSession(sessionId) ?: curSession
-                    chatRepository.updateSession(
-                        messageState.copy(
-                            playerSetting = slot.playerSetting,
-                            playerName = slot.playerName,
-                            supplementarySetting = slot.supplementarySetting,
-                            modelId = slot.modelId,
-                            imageModelId = slot.imageModelId,
-                            novelAiImageModel = slot.novelAiImageModel,
-                            novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
-                            automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
-                            formatCardId = slot.formatCardId,
-                            replyLength = slot.replyLength,
-                            replyLanguage = slot.replyLanguage,
-                            roleplayStyle = slot.roleplayStyle,
-                            narrativeMode = slot.narrativeMode,
-                            chatBackground = restoredBackground,
-                            characterParticipation = slot.characterParticipation,
-                            autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
-                            audiobookModeEnabled = slot.audiobookModeEnabled,
-                            voiceLanguage = slot.voiceLanguage,
-                            longTermMemoryEnabled = slot.longTermMemoryEnabled,
-                            longTermMemory = slot.longTermMemory,
-                            longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
-                            nextSourceTurnOrder = slot.nextSourceTurnOrder,
-                            sourceTurnTombstones = slot.sourceTurnTombstones,
-                            nextTimelineTurn = slot.nextTimelineTurn,
-                            timelineTombstones = slot.timelineTombstones,
-                            memoryLimitChars = slot.memoryLimitChars,
-                            contextWindowSize = slot.contextWindowSize ?: curSession.contextWindowSize,
-                            extraWorldBookIds = slot.extraWorldBookIds,
-                            timedWorldInfo = slot.timedWorldInfo
-                        ),
-                        restoreNarrativeMode = true
-                    )
-                    longTermMemoryService.loadSnapshot(sessionId, slot.memorySnapshot, sourceSessionId)
-                }
-            } catch (error: Throwable) {
-                if (!messagesCommitted) {
-                    reader.cleanupCreatedFiles(ChatBarApp.instance.fishAudioStorage)
-                }
-                throw error
+        SaveSlotRestoreJournal.run(app, refreshAfterRecovery = { entityTypes ->
+            app.jsonFileStorage.invalidateRecoveredEntities(entityTypes)
+            chatRepository.refreshAfterSaveSlotRecovery(sessionId)
+            voiceMessageRepository.refreshAfterSaveSlotRecovery()
+        }) {
+            when {
+                slot.schemaVersion >= SaveSlotPackageStorage.SCHEMA_VERSION && slot.packageRef != null ->
+                    app.saveSlotPackageStorage.openReader(slot).use { reader -> loadPackagedSaveSlot(slot, reader, prepareChunk) }
+                else -> loadLegacySaveSlot(slot, prepareChunk)
             }
-
         }
         return finishSaveSlotMediaCleanup(currentImages, currentVoices)
+    }
+
+    private suspend fun loadPackagedSaveSlot(
+        slot: SaveSlot,
+        reader: SaveSlotPackageStorage.Reader,
+        prepareChunk: suspend (VectorChunk) -> VectorChunk?
+    ) {
+        val app = ChatBarApp.instance
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在校验存档…", true, restoring = true)
+        reader.validate()
+        val sourceSessionId = withContext(Dispatchers.IO) { reader.originalSessionId() }
+        val background = reader.materializeBackground()
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复语音…", true, restoring = true)
+        val voices = reader.restoreVoices(sessionId, app.fishAudioStorage)
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复消息…", true, restoring = true)
+        fishAudioCoordinator.stopPlaybackForRestore()
+        chatRepository.replaceMessagesForSessionStreaming(sessionId) { emit -> reader.streamMessages(sessionId, emit) }
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在提交会话状态…", false, restoring = true)
+        voiceMessageRepository.restorePackagedForSession(sessionId, voices) { emit ->
+            reader.streamVoiceAnchors(sessionId, emit)
+        }
+        chatRepository.withStableMessageTimeline {
+            app.ragRepository.replaceChunksForSessionStreaming(sessionId) { emit ->
+                reader.streamRag(sessionId) { chunk -> prepareChunk(chunk)?.let { emit(it) } }
+            }
+        }
+        applySaveSlotSettings(slot, background, sourceSessionId)
+    }
+
+    private suspend fun loadLegacySaveSlot(slot: SaveSlot, prepareChunk: suspend (VectorChunk) -> VectorChunk?) {
+        val app = ChatBarApp.instance
+        val restored = materializeSaveSlotAudio(materializeSaveSlotImages(slot))
+        val messages = restored.messages.map { it.copy(sessionId = sessionId) }
+        val latest = messages.lastOrNull()
+        val voices = restored.voiceMessages.map { it.copy(id = UUID.randomUUID().toString()) }
+        longTermMemoryService.ensureMigrated(sessionId)
+        fishAudioCoordinator.stopPlaybackForRestore()
+        chatRepository.replaceMessagesForSessionStreaming(sessionId) { emit -> messages.forEach { emit(it) } }
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在提交会话状态…", false, restoring = true)
+        voiceMessageRepository.restoreForSession(sessionId, voices, messages)
+        chatRepository.withStableMessageTimeline {
+            app.ragRepository.replaceChunksForSessionStreaming(sessionId) { emit ->
+                restored.vectorChunks.forEach { chunk ->
+                    val id = SaveSlotJsonTransfer.restoredEntityId(sessionId, chunk.id)
+                    prepareChunk(chunk.copy(id = id))?.let { emit(it) }
+                }
+            }
+        }
+        val messageState = checkNotNull(chatRepository.getSession(sessionId))
+        applySaveSlotSettings(
+            restored, restored.chatBackground, SaveSlotJsonTransfer.sourceSessionIdForRestore(restored),
+            messageState.copy(
+                lastMessagePreview = latest?.saveSlotPreviewText(),
+                lastMessageTime = latest?.createdAt,
+                lastMessageRole = latest?.role
+            )
+        )
+    }
+
+    private suspend fun applySaveSlotSettings(
+        slot: SaveSlot,
+        background: String?,
+        sourceSessionId: String?,
+        messageState: ChatSession? = null
+    ) {
+        val session = messageState ?: checkNotNull(chatRepository.getSession(sessionId))
+        chatRepository.updateSession(session.copy(
+            playerSetting = slot.playerSetting,
+            playerName = slot.playerName,
+            supplementarySetting = slot.supplementarySetting,
+            modelId = slot.modelId,
+            imageModelId = slot.imageModelId,
+            novelAiImageModel = slot.novelAiImageModel,
+            novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
+            automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
+            formatCardId = slot.formatCardId,
+            replyLength = slot.replyLength,
+            replyLanguage = slot.replyLanguage,
+            roleplayStyle = slot.roleplayStyle,
+            narrativeMode = slot.narrativeMode,
+            chatBackground = background,
+            characterParticipation = slot.characterParticipation,
+            autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
+            audiobookModeEnabled = slot.audiobookModeEnabled,
+            voiceLanguage = slot.voiceLanguage,
+            longTermMemoryEnabled = slot.longTermMemoryEnabled,
+            longTermMemory = slot.longTermMemory,
+            longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
+            nextSourceTurnOrder = slot.nextSourceTurnOrder,
+            sourceTurnTombstones = slot.sourceTurnTombstones,
+            nextTimelineTurn = slot.nextTimelineTurn,
+            timelineTombstones = slot.timelineTombstones,
+            memoryLimitChars = slot.memoryLimitChars,
+            contextWindowSize = slot.contextWindowSize ?: session.contextWindowSize,
+            extraWorldBookIds = slot.extraWorldBookIds,
+            timedWorldInfo = slot.timedWorldInfo
+        ), restoreNarrativeMode = true)
+        longTermMemoryService.loadSnapshot(sessionId, slot.memorySnapshot, sourceSessionId)
     }
 
     private suspend fun finishSaveSlotMediaCleanup(
         imagePaths: Collection<String>,
         voices: List<GeneratedVoiceMessage>
     ): String = withContext(NonCancellable) {
-        _saveSlotOperation.value = SaveSlotOperationState(true, "正在核对旧附件…", false)
+        _saveSlotOperation.value = SaveSlotOperationState(true, "正在核对旧附件…", false, restoring = true)
         var complete = true
         try {
             chatRepository.deleteUnreferencedChatImages(imagePaths) { path ->
@@ -4727,8 +4682,15 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
      */
     fun deleteSaveSlot(slotId: String) {
         viewModelScope.launch {
-            saveSlotRepository.delete(slotId)
-            refreshSaveSlots()
+            try {
+                saveSlotRepository.delete(slotId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _saveSlotOperation.value = SaveSlotOperationState(status = "删除存档失败：${error.message}")
+            } finally {
+                refreshSaveSlots()
+            }
         }
     }
 
@@ -4808,87 +4770,45 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         }
     }
 
-    private data class MaterializedSaveSlotImages(
-        val slot: SaveSlot,
-        val createdPaths: List<String>
-    )
-
-    private suspend fun materializeSaveSlotImages(
-        slot: SaveSlot
-    ): MaterializedSaveSlotImages = withContext(Dispatchers.IO) {
-        if (slot.imageResources.isEmpty()) {
-            return@withContext MaterializedSaveSlotImages(slot, emptyList())
+    private suspend fun materializeSaveSlotImages(slot: SaveSlot): SaveSlot = withContext(Dispatchers.IO) {
+        if (slot.imageResources.isEmpty()) return@withContext slot
+        val pathsByResourceId = slot.imageResources.mapValues { (resourceId, image) ->
+            val file = createSaveSlotImageFile(slot.id, resourceId, image.fileName)
+            SaveSlotRestoreJournal.captureNewMedia(file)
+            file.writeBytes(Base64.decode(image.data, Base64.DEFAULT))
+            file.absolutePath
         }
-        val createdFiles = mutableListOf<File>()
-        try {
-            val pathsByResourceId = slot.imageResources.mapValues { (resourceId, image) ->
-                val file = createSaveSlotImageFile(slot.id, resourceId, image.fileName)
-                createdFiles += file
-                file.writeBytes(Base64.decode(image.data, Base64.DEFAULT))
-                file.absolutePath
-            }
-            MaterializedSaveSlotImages(
-                slot = slot.copy(
-                    chatBackground = slot.chatBackground?.let { pathsByResourceId[it] ?: it },
-                    messages = slot.messages.map { message ->
-                        message.copy(
-                            images = message.images.map { pathsByResourceId[it] ?: it },
-                            generatedImageMetadata = message.generatedImageMetadata.map { metadata ->
-                                metadata.copy(
-                                    imagePath = pathsByResourceId[metadata.imagePath] ?: metadata.imagePath
-                                )
-                            }
-                        )
+        slot.copy(
+            chatBackground = slot.chatBackground?.let { pathsByResourceId[it] ?: it },
+            messages = slot.messages.map { message ->
+                message.copy(
+                    images = message.images.map { pathsByResourceId[it] ?: it },
+                    generatedImageMetadata = message.generatedImageMetadata.map { metadata ->
+                        metadata.copy(imagePath = pathsByResourceId[metadata.imagePath] ?: metadata.imagePath)
                     }
-                ),
-                createdPaths = createdFiles.map(File::getAbsolutePath)
-            )
-        } catch (error: Throwable) {
-            createdFiles.forEach { it.delete() }
-            throw error
-        }
+                )
+            }
+        )
     }
 
-    private data class MaterializedSaveSlotAudio(
-        val slot: SaveSlot,
-        val createdPaths: List<String>
-    )
-
-    private suspend fun materializeSaveSlotAudio(slot: SaveSlot): MaterializedSaveSlotAudio {
-        if (slot.audioResources.isEmpty()) {
-            return MaterializedSaveSlotAudio(slot, emptyList())
-        }
-        val createdPaths = mutableListOf<String>()
-        return try {
-            val voices = slot.voiceMessages.map { voice ->
-                val resourceId = when {
-                    voice.audioPath in slot.audioResources -> voice.audioPath
-                    voice.id in slot.audioResources -> voice.id
-                    else -> null
-                } ?: return@map voice
-                val resource = slot.audioResources.getValue(resourceId)
-                val audio = ChatBarApp.instance.fishAudioStorage.restoreArchivedAudio(
-                    sessionId = sessionId,
-                    resourceId = resourceId,
-                    data = Base64.decode(resource.data, Base64.DEFAULT)
-                )
-                createdPaths += audio.path
-                voice.copy(
-                    sessionId = sessionId,
-                    audioPath = audio.path,
-                    durationMs = audio.durationMs,
-                    byteLength = audio.byteLength,
-                    updatedAt = System.currentTimeMillis()
-                )
-            }
-            MaterializedSaveSlotAudio(
-                slot.copy(voiceMessages = voices),
-                createdPaths
+    private suspend fun materializeSaveSlotAudio(slot: SaveSlot): SaveSlot {
+        if (slot.audioResources.isEmpty()) return slot
+        val voices = slot.voiceMessages.map { voice ->
+            val resource = slot.audioResources[voice.audioPath] ?: slot.audioResources[voice.id] ?: return@map voice
+            val audio = ChatBarApp.instance.fishAudioStorage.restoreArchivedAudio(
+                sessionId = sessionId,
+                resourceId = if (voice.audioPath in slot.audioResources) voice.audioPath else voice.id,
+                data = Base64.decode(resource.data, Base64.DEFAULT)
             )
-        } catch (error: Throwable) {
-            createdPaths.forEach { ChatBarApp.instance.fishAudioStorage.deleteIfOwned(it) }
-            throw error
+            voice.copy(
+                sessionId = sessionId,
+                audioPath = audio.path,
+                durationMs = audio.durationMs,
+                byteLength = audio.byteLength,
+                updatedAt = System.currentTimeMillis()
+            )
         }
+        return slot.copy(voiceMessages = voices)
     }
 
     private fun createSaveSlotImageFile(slotId: String, resourceId: String, fileName: String): File {

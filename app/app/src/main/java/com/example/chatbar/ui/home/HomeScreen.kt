@@ -340,7 +340,9 @@ fun HomeScreen(
                 CbButton(
                     "删除",
                     {
-                        viewModel.deleteSession(session)
+                        viewModel.deleteSession(session) { message ->
+                            android.widget.Toast.makeText(greetingContext, message, android.widget.Toast.LENGTH_LONG).show()
+                        }
                         deleteTarget = null
                     },
                     variant = ButtonVariant.Destructive

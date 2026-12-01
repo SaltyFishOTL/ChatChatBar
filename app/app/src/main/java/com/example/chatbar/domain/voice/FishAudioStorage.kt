@@ -163,6 +163,7 @@ class FishAudioStorage(private val context: Context) {
                 "restored-${safeSegment(resourceId)}-${UUID.randomUUID()}.mp3"
             )
             val tempFile = File(directory, ".${finalFile.name}.${UUID.randomUUID()}.part")
+            com.example.chatbar.domain.chat.SaveSlotRestoreJournal.captureNewMedia(tempFile)
             try {
                 var received = 0L
                 input.buffered().use { source ->
@@ -180,6 +181,7 @@ class FishAudioStorage(private val context: Context) {
                 require(received > 0L) { "存档语音资源为空" }
                 val duration = readDuration(tempFile)
                 require(duration > 0L) { "存档语音资源无法解析" }
+                com.example.chatbar.domain.chat.SaveSlotRestoreJournal.captureNewMedia(finalFile)
                 moveReplacing(tempFile, finalFile)
                 FishAudioStoredAudio(finalFile.absolutePath, duration, finalFile.length())
             } catch (error: Throwable) {

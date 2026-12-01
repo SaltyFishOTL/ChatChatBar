@@ -103,20 +103,16 @@ class CharacterCardTransferService(
             try {
                 repository.save(replacement)
             } catch (error: Throwable) {
-                deleteMaterializedFiles(replacement)
+                cleanupFailedSave(replacement, error)
                 throw error
             }
-            deleteOwnedResources(existing, preservePaths = replacement.ownedFilePaths())
+            deleteOwnedResources(existing)
             replacement
         }
     }
 
     suspend fun deleteCard(id: String) = withContext(Dispatchers.IO) {
-        com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            val previous = repository.getById(id)
-            if (previous != null) deleteOwnedResources(previous)
-            repository.delete(id)
-        }
+        app.deletionCoordinator.deleteCharacter(id)
     }
 
     private suspend fun packageCard(card: CharacterCard): CharacterCardPackage {
@@ -371,7 +367,7 @@ class CharacterCardTransferService(
         try {
             repository.save(card)
         } catch (error: Throwable) {
-            deleteMaterializedFiles(card)
+            cleanupFailedSave(card, error)
             throw error
         }
         return card
@@ -383,23 +379,19 @@ class CharacterCardTransferService(
     private fun safeFileName(value: String): String =
         value.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "document.txt" }
 
-    private fun deleteMaterializedFiles(card: CharacterCard) {
-        card.ownedFilePaths().forEach { File(it).delete() }
+    private suspend fun cleanupFailedSave(card: CharacterCard, error: Throwable) {
+        withContext(kotlinx.coroutines.NonCancellable) {
+            try {
+                CharacterMediaCleanup.deleteUnreferenced(app.jsonFileStorage, card.assetPaths())
+            } catch (cleanup: Exception) {
+                error.addSuppressed(cleanup)
+            }
+        }
     }
 
-    private suspend fun deleteOwnedResources(card: CharacterCard, preservePaths: Set<String> = emptySet()) {
-        val retained = CharacterBackgroundRetention.currentReferences(app, card.id) + preservePaths
-        com.example.chatbar.domain.moment.MomentMediaRetention.unreferencedPaths(
-            card.ownedFilePaths(), app.momentRepository.getAllPosts(), retained
-        ).forEach { File(it).delete() }
+    private suspend fun deleteOwnedResources(card: CharacterCard) {
+        CharacterMediaCleanup.deleteUnreferenced(app.jsonFileStorage, card.assetPaths())
         ragRepository.deleteChunksBySource(com.example.chatbar.data.local.entity.ChunkSourceType.DOCUMENT, card.id)
     }
 
-    private fun CharacterCard.ownedFilePaths(): Set<String> = buildSet {
-        avatar?.takeIf { it.isNotBlank() }?.let(::add)
-        chatBackground?.takeIf { it.isNotBlank() }?.let(::add)
-        addAll(chatBackgroundImages.filter(String::isNotBlank))
-        characters.mapNotNullTo(this) { it.appearanceImage?.takeIf(String::isNotBlank) }
-        customDocuments.mapNotNullTo(this) { it.filePath.takeIf(String::isNotBlank) }
-    }
 }

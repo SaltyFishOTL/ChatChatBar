@@ -3,6 +3,7 @@ package com.example.chatbar.domain.deletion
 import android.util.Log
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.data.local.entity.ChatSession
 import com.example.chatbar.data.local.entity.ChunkSourceType
 import com.example.chatbar.data.repository.CharacterRepository
 import com.example.chatbar.data.repository.ChatRepository
@@ -13,15 +14,17 @@ import com.example.chatbar.data.repository.VoiceMessageRepository
 import com.example.chatbar.domain.rag.RagRepository
 import com.example.chatbar.domain.image.NovelAiImageStorage
 import com.example.chatbar.domain.memory.LongTermMemoryAutoMaintenanceCoordinator
-import com.example.chatbar.domain.moment.MomentMediaRetention
+import com.example.chatbar.domain.card.CharacterMediaCleanup
+import com.example.chatbar.domain.card.assetPaths
 import com.example.chatbar.domain.voice.FishAudioStorage
 import com.example.chatbar.domain.voice.FishAudioGenerationCoordinator
 import com.example.chatbar.domain.voice.VoicePlaybackController
-import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.KSerializer
+import java.security.MessageDigest
 
 class DeletionCoordinator(
     private val storage: JsonFileStorage,
@@ -40,23 +43,19 @@ class DeletionCoordinator(
 ) {
     private val cleanupMutex = Mutex()
 
-    suspend fun deleteCharacter(id: String) {
-        com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            val card = characterRepository.getById(id) ?: return
-            enqueue(PendingDeletion.forCharacter(card))
-            characterRepository.delete(id)
-            drainPending()
+    suspend fun deleteCharacter(id: String) = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+        cleanupMutex.withLock {
+            val card = characterRepository.getById(id, requireReadable = true) ?: return@withLock
+            submit(PendingDeletion.forCharacter(card, fingerprint(CharacterCard.serializer(), card)))
         }
     }
 
-    suspend fun deleteSession(id: String) {
-        com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            if (chatRepository.getSession(id) == null) return
-            enqueue(PendingDeletion.forSession(id))
+    suspend fun deleteSession(id: String) = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+        cleanupMutex.withLock {
             memoryMaintenance.cancelAndJoinForSession(id)
             voiceGeneration.cancelAndJoinForSession(id)
-            chatRepository.deleteSessionRecord(id)
-            drainPending()
+            val session = chatRepository.getSessionForDeletion(id) ?: return@withLock
+            submit(PendingDeletion.forSession(id, fingerprint(ChatSession.serializer(), session)))
         }
     }
 
@@ -64,18 +63,18 @@ class DeletionCoordinator(
         drainPending()
     }
 
-    private suspend fun enqueue(task: PendingDeletion) {
+    private suspend fun submit(task: PendingDeletion) {
         storage.saveEntity(TASK_TYPE, task.id, task, PendingDeletion.serializer())
+        check(complete(task)) { "记录已更新，请重新确认删除" }
     }
 
-    private suspend fun drainPending() = cleanupMutex.withLock {
-        com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+    private suspend fun drainPending() = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+        cleanupMutex.withLock {
             storage.loadAll(TASK_TYPE, PendingDeletion.serializer())
                 .sortedBy { it.createdAt }
                 .forEach { task ->
                     try {
-                        process(task)
-                        storage.deleteEntity<PendingDeletion>(TASK_TYPE, task.id)
+                        complete(task)
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         Log.e(TAG, "Pending deletion cleanup failed: ${task.id}", error)
@@ -84,25 +83,33 @@ class DeletionCoordinator(
         }
     }
 
-    private suspend fun process(task: PendingDeletion) {
+    private suspend fun complete(task: PendingDeletion): Boolean {
+        val removed = process(task)
+        storage.deleteEntity<PendingDeletion>(TASK_TYPE, task.id, requireSuccess = true)
+        return removed
+    }
+
+    private suspend fun process(task: PendingDeletion): Boolean {
         when (task.type) {
             PendingDeletionType.CHARACTER -> {
-                characterRepository.delete(task.ownerId)
+                if (!characterRepository.deleteWhen(task.ownerId) {
+                        task.ownerFingerprint == fingerprint(CharacterCard.serializer(), it)
+                    }) return false
                 // Historical posts own their saved author identity and media independently of the card.
-                MomentMediaRetention.unreferencedPaths(task.filePaths, momentRepository.getAllPosts(),
-                    com.example.chatbar.domain.card.CharacterBackgroundRetention.currentReferences(com.example.chatbar.ChatBarApp.instance, task.ownerId))
-                    .forEach(::deleteOwnedFile)
-                ragRepository.deleteChunksBySource(ChunkSourceType.DOCUMENT, task.ownerId)
+                CharacterMediaCleanup.deleteUnreferenced(storage, task.filePaths)
+                ragRepository.deleteChunksBySource(ChunkSourceType.DOCUMENT, task.ownerId, requireSuccessfulDelete = true)
                 momentRepository.deletePendingTasksForCharacter(task.ownerId)
             }
 
             PendingDeletionType.SESSION -> {
                 memoryMaintenance.cancelAndJoinForSession(task.ownerId)
                 voiceGeneration.cancelAndJoinForSession(task.ownerId)
-                chatRepository.deleteSessionRecord(task.ownerId)
+                if (!chatRepository.deleteSessionRecordWhen(task.ownerId) {
+                        task.ownerFingerprint == fingerprint(ChatSession.serializer(), it)
+                    }) return false
                 chatRepository.deleteMessagesForSession(task.ownerId)
                 saveSlotRepository.deleteBySessionId(task.ownerId)
-                ragRepository.deleteChunksBySource(ChunkSourceType.CHAT_MEMORY, task.ownerId)
+                ragRepository.deleteChunksBySource(ChunkSourceType.CHAT_MEMORY, task.ownerId, requireSuccessfulDelete = true)
                 memoryRepository.deleteForSession(task.ownerId)
                 check(imageStorage.deleteSession(task.ownerId)) { "无法清理会话生成图片: ${task.ownerId}" }
                 val removedVoices = voiceRepository.deleteForSession(task.ownerId)
@@ -112,12 +119,13 @@ class DeletionCoordinator(
                 check(voiceStorage.deleteSession(task.ownerId)) { "无法清理会话语音: ${task.ownerId}" }
             }
         }
+        return true
     }
 
-    private fun deleteOwnedFile(path: String) {
-        val file = File(path)
-        check(!file.exists() || file.delete()) { "无法删除资源文件：$path" }
-    }
+    private fun <T> fingerprint(serializer: KSerializer<T>, value: T): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(storage.json.encodeToString(serializer, value).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private companion object {
         const val TAG = "DeletionCoordinator"
@@ -131,26 +139,23 @@ private data class PendingDeletion(
     val type: PendingDeletionType,
     val ownerId: String,
     val filePaths: List<String> = emptyList(),
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val ownerFingerprint: String? = null
 ) {
     companion object {
-        fun forCharacter(card: CharacterCard) = PendingDeletion(
+        fun forCharacter(card: CharacterCard, fingerprint: String) = PendingDeletion(
             id = "character_${card.id}",
             type = PendingDeletionType.CHARACTER,
             ownerId = card.id,
-            filePaths = buildList {
-                card.avatar?.let(::add)
-                card.chatBackground?.let(::add)
-                addAll(card.chatBackgroundImages)
-                card.characters.mapNotNullTo(this) { it.appearanceImage }
-                card.customDocuments.mapTo(this) { it.filePath }
-            }.filter(String::isNotBlank).distinct()
+            filePaths = card.assetPaths(),
+            ownerFingerprint = fingerprint
         )
 
-        fun forSession(id: String) = PendingDeletion(
+        fun forSession(id: String, fingerprint: String) = PendingDeletion(
             id = "session_$id",
             type = PendingDeletionType.SESSION,
-            ownerId = id
+            ownerId = id,
+            ownerFingerprint = fingerprint
         )
     }
 }

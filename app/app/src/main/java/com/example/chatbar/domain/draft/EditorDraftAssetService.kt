@@ -3,6 +3,7 @@ package com.example.chatbar.domain.draft
 import android.content.Context
 import android.net.Uri
 import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.domain.card.assetPaths
 import com.example.chatbar.data.local.entity.DocumentInfo
 import com.example.chatbar.data.local.entity.EditorDraft
 import com.example.chatbar.data.local.entity.EditorDraftType
@@ -133,13 +134,7 @@ class EditorDraftAssetService(private val context: Context) {
         }
     }
 
-    fun ownedAssetPaths(card: CharacterCard): List<String> = buildList {
-        card.avatar?.let(::add)
-        card.chatBackground?.let(::add)
-        addAll(card.chatBackgroundImages)
-        card.characters.mapNotNullTo(this) { it.appearanceImage }
-        card.customDocuments.mapTo(this) { it.filePath }
-    }.filter(String::isNotBlank).distinct()
+    fun ownedAssetPaths(card: CharacterCard): List<String> = card.assetPaths()
 
     private suspend fun copyUriToDraft(draftSessionId: String, uri: Uri, fileName: String): String =
         withContext(Dispatchers.IO) {

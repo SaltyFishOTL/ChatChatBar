@@ -41,6 +41,10 @@ import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -112,7 +116,12 @@ class WorldBookEditViewModel(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val draftSessionId = routeDraftId.ifBlank { UUID.randomUUID().toString() }
     private var baseBook: WorldBook? = null
-    private var loadedDraft: EditorDraft? = null
+    private val draftSnapshots = com.example.chatbar.domain.draft.EditorDraftSnapshots()
+    private var loadedDraft: EditorDraft?
+        get() = draftSnapshots.current
+        set(value) { draftSnapshots.current = value }
+    private var ignoredDraft: EditorDraft? = null
+    private val draftWrites = Mutex()
     private var draftJob: Job? = null
     private var aiJob: Job? = null
     private var aiGenerationToken = 0
@@ -154,6 +163,8 @@ class WorldBookEditViewModel(
     var matchWholeWords by mutableStateOf(false)
     val entries = mutableStateListOf<WorldBookEntry>()
     var draftSavedAt by mutableStateOf<Long?>(null)
+        private set
+    var draftError by mutableStateOf<String?>(null)
         private set
     var draftReady by mutableStateOf(false)
         private set
@@ -670,7 +681,7 @@ class WorldBookEditViewModel(
                 }
                 if (draft != null) {
                     if (book == null) {
-                        loadedDraft = draft.copy(targetId = null)
+                        loadedDraft = draft
                         draft.worldBookPayload?.let(::applyBook)
                         restoreOpenModal(draft.openModalState)
                         refreshChangeState()
@@ -705,6 +716,7 @@ class WorldBookEditViewModel(
     }
 
     fun keepOriginal() {
+        ignoredDraft = restoreDraft
         restoreDraft = null
         restoreConflict = false
     }
@@ -718,20 +730,21 @@ class WorldBookEditViewModel(
                 if (draftReady && !_isSaving.value && remembered != null && drafts.none { it.id == remembered.id }) {
                     discardDraft()
                 }
+                if (ignoredDraft?.let { ignored -> drafts.none { it.id == ignored.id } } == true) ignoredDraft = null
             }
         }
     }
 
     fun discardDraft(onDone: (() -> Unit)? = null) {
+        if (!draftReady || _isSaving.value) return
         draftReady = false
         viewModelScope.launch {
             try {
                 draftJob?.cancelAndJoin()
                 draftJob = null
                 val savedBook = worldBookId?.let { repository.getById(it) }
-                loadedDraft?.id?.let { draftRepository.delete(it) }
-                draftRepository.deleteForTarget(EditorDraftType.WORLD_BOOK, worldBookId)
-                loadedDraft = null
+                draftWrites.withLock { draftSnapshots.remove(draftRepository, restoreDraft ?: ignoredDraft) }
+                ignoredDraft = null
                 // Reopening this book can reuse the editor instance in the same process.
                 baseBook = savedBook
                 applyBook(savedBook)
@@ -743,6 +756,12 @@ class WorldBookEditViewModel(
                 entryModalState = null
                 restoreDraft = null
                 restoreConflict = false
+                draftError = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                draftError = "清除草稿失败：${error.message}"
+                return@launch
             } finally {
                 draftReady = true
             }
@@ -751,11 +770,12 @@ class WorldBookEditViewModel(
     }
 
     fun save(onSuccess: () -> Unit, forceOverwrite: Boolean = false, saveAsNew: Boolean = false) {
-        if (name.isBlank()) return
+        if (name.isBlank() || !draftReady || _isSaving.value) return
         _isSaving.value = true
         viewModelScope.launch {
             draftJob?.cancelAndJoin()
             draftJob = null
+            draftWrites.withLock { }
             val targetId = if (saveAsNew || sourceDeleted) null else worldBookId
             if (!forceOverwrite && targetId != null && loadedDraft != null && draftRepository.isChanged(repository.getById(targetId), loadedDraft!!)) {
                 saveConflict = true
@@ -797,14 +817,29 @@ class WorldBookEditViewModel(
                 createdAt = now,
                 updatedAt = now
             )
-            repository.save(book)
-            loadedDraft?.id?.let { draftRepository.delete(it) }
-            draftRepository.deleteForTarget(EditorDraftType.WORLD_BOOK, worldBookId)
-            _worldBook.value = book
-            baseBook = book
-            hasLocalChanges = false
-            hasUnsavedDraftChanges = false
-            _isSaving.value = false
+            try {
+                withContext(NonCancellable) {
+                    repository.save(book)
+                    _worldBook.value = book
+                    baseBook = book
+                    hasLocalChanges = false
+                    hasUnsavedDraftChanges = false
+                    draftError = try {
+                        draftSnapshots.remove(draftRepository, restoreDraft ?: ignoredDraft)
+                        ignoredDraft = null
+                        null
+                    } catch (error: Exception) {
+                        "世界书已保存，清理草稿失败：${error.message}"
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                draftError = "保存世界书失败：${error.message}"
+                return@launch
+            } finally {
+                _isSaving.value = false
+            }
             onSuccess()
         }
     }
@@ -895,7 +930,7 @@ class WorldBookEditViewModel(
     }
 
     fun scheduleDraftSave() {
-        if (!draftReady || restoreDraft != null) return
+        if (!draftReady || _isSaving.value || restoreDraft != null) return
         refreshChangeState()
         if (!hasLocalChanges) {
             hasUnsavedDraftChanges = false
@@ -914,13 +949,14 @@ class WorldBookEditViewModel(
         viewModelScope.launch {
             draftJob?.cancelAndJoin()
             draftJob = null
-            if (hasUnsavedDraftChanges) saveDraftNow()
+            if (hasUnsavedDraftChanges && !saveDraftNow()) return@launch
             onDone()
         }
     }
 
-    private suspend fun saveDraftNow() {
-        if (!draftReady || restoreDraft != null) return
+    private suspend fun saveDraftNow(): Boolean = draftWrites.withLock {
+        if (!draftReady || _isSaving.value || restoreDraft != null) return@withLock false
+        val request = currentCoroutineContext()[Job]
         val draft = draftRepository.worldBookDraft(
             targetId = if (sourceDeleted) null else worldBookId,
             draftSessionId = draftSessionId,
@@ -928,9 +964,25 @@ class WorldBookEditViewModel(
             base = baseBook,
             openModalState = entryModalState?.let { json.encodeToString(it) }
         )
-        loadedDraft = draftRepository.save(draft)
-        draftSavedAt = loadedDraft?.updatedAt
-        hasUnsavedDraftChanges = false
+        withContext(NonCancellable) {
+            try {
+                val expected = loadedDraft ?: ignoredDraft
+                val update = loadedDraft?.let {
+                    draft.copy(baseHash = it.baseHash, baseUpdatedAt = it.baseUpdatedAt)
+                } ?: draft
+                val saved = checkNotNull(draftSnapshots.save(draftRepository, update, expected)) { "草稿已更新或清除，请重新打开世界书" }
+                ignoredDraft = null
+                draftSavedAt = saved.updatedAt
+                draftError = null
+                if (request?.isActive != false) hasUnsavedDraftChanges = false
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                draftError = "保存草稿失败：${error.message}"
+                false
+            }
+        }
     }
 
     private fun currentPayload(): WorldBook {

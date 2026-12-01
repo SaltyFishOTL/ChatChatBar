@@ -29,6 +29,21 @@ class JsonFileStorageSafetyTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
+    fun strictDeleteFailureKeepsCachedRecordAndBulkPrefixFailureIsVisible() = runTest {
+        val dir = temp.newFolder()
+        val storage = storage(dir)
+        storage.saveEntity("items", "session_record", "before", String.serializer())
+        val record = File(dir, "entities/items/session_record.json")
+        assertTrue(record.delete())
+        check(record.mkdir())
+        File(record, "content").writeText("remains")
+        expectFailure<IOException> { storage.deleteEntity<String>("items", "session_record", requireSuccess = true) }
+        assertEquals(listOf("before"), storage.observeAll("items", String.serializer()).first())
+        expectFailure<IOException> { storage.deleteByIdPrefixUncached("items", "session_") }
+        assertEquals("remains", File(record, "content").readText())
+    }
+
+    @Test
     fun failedStreamingWriteKeepsPreviousSingletonAndRemovesTemporaryFile() = runTest {
         val dir = temp.newFolder()
         val storage = storage(dir)

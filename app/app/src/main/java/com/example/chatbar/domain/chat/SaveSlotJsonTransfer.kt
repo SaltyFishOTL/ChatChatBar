@@ -3,6 +3,7 @@ package com.example.chatbar.domain.chat
 import com.example.chatbar.data.local.entity.SaveSlot
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
@@ -23,6 +24,9 @@ object SaveSlotJsonTransfer {
     @OptIn(ExperimentalSerializationApi::class)
     fun read(input: InputStream): SaveSlot =
         json.decodeFromStream(SaveSlot.serializer(), input)
+
+    internal fun restoredEntityId(sessionId: String, archivedId: String): String =
+        UUID.nameUUIDFromBytes("$sessionId\u0000$archivedId".toByteArray(Charsets.UTF_8)).toString()
 
     /** Older inline import and export can write the destination ID into the archive header. */
     internal fun sourceSessionIdForRestore(slot: SaveSlot): String? {

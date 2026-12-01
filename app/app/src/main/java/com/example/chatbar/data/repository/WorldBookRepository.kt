@@ -33,8 +33,8 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
         return _worldBooks.value
     }
 
-    suspend fun getById(id: String): WorldBook? {
-        return storage.loadEntity(ENTITY_TYPE, id, WorldBook.serializer())
+    suspend fun getById(id: String, requireReadable: Boolean = false): WorldBook? {
+        return storage.loadEntity(ENTITY_TYPE, id, WorldBook.serializer(), requireReadable)
     }
 
     suspend fun save(book: WorldBook) {

@@ -63,7 +63,7 @@ import com.example.chatbar.domain.image.NovelAiStylePreset
 import com.example.chatbar.domain.image.NovelAiStylePromptFillState
 import com.example.chatbar.domain.image.hasImageDesignSource
 import com.example.chatbar.domain.model.hasConfiguredAuthentication
-import com.example.chatbar.domain.moment.MomentMediaRetention
+import com.example.chatbar.domain.card.CharacterMediaCleanup
 import com.example.chatbar.domain.prompt.PromptTemplates
 import com.example.chatbar.domain.search.CharacterReferenceDocument
 import com.example.chatbar.domain.search.CharacterResearchOptions
@@ -2737,12 +2737,8 @@ class CharacterEditViewModel(
         val newAssets = draftAssetService.ownedAssetPaths(newCard).toSet()
         val removedAssets = oldAssets - newAssets + pendingDeletedAssets
         if (removedAssets.isNotEmpty()) {
-            val app = ChatBarApp.instance
-            val retained = com.example.chatbar.domain.card.CharacterBackgroundRetention.currentReferences(app, newCard.id) +
-                newCard.chatBackgroundImages + listOfNotNull(newCard.chatBackground)
-            val removableAssets = MomentMediaRetention.unreferencedPaths(removedAssets, app.momentRepository.getAllPosts(), retained)
-            val stagedAssets = removableAssets.filter(draftAssetService::isDraftAsset).toSet()
-            draftAssetService.deleteFiles(removableAssets - stagedAssets)
+            val stagedAssets = removedAssets.filter(draftAssetService::isDraftAsset).toSet()
+            CharacterMediaCleanup.deleteUnreferenced(ChatBarApp.instance.jsonFileStorage, removedAssets - stagedAssets)
             if (stagedAssets.isNotEmpty()) {
                 draftRepository.withDraftsForAssetCleanup { remaining ->
                     draftAssetService.deleteUnreferencedDraftAssets(remaining, files = stagedAssets)

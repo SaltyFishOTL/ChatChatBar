@@ -232,9 +232,17 @@ class ManageViewModel : ViewModel() {
     }
 
     // ===== 角色卡 CRUD =====
-    fun deleteCharacterCard(id: String) {
+    fun deleteCharacterCard(id: String, onFailure: (String) -> Unit) {
         ChatBarApp.instance.applicationScope.launch {
-            ChatBarApp.instance.deletionCoordinator.deleteCharacter(id)
+            try {
+                ChatBarApp.instance.deletionCoordinator.deleteCharacter(id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    onFailure("删除角色卡未完成：${error.message}")
+                }
+            }
         }
     }
 

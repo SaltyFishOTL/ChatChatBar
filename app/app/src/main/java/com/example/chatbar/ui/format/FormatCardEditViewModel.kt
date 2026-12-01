@@ -23,6 +23,11 @@ import com.example.chatbar.domain.chat.RoleplayActionOptionsPolicy
 import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,7 +58,12 @@ class FormatCardEditViewModel(
     private val draftRepository = ChatBarApp.instance.editorDraftRepository
     private val draftSessionId = routeDraftId.ifBlank { UUID.randomUUID().toString() }
     private var baseCard: FormatCard? = null
-    private var loadedDraft: EditorDraft? = null
+    private val draftSnapshots = com.example.chatbar.domain.draft.EditorDraftSnapshots()
+    private var loadedDraft: EditorDraft?
+        get() = draftSnapshots.current
+        set(value) { draftSnapshots.current = value }
+    private var ignoredDraft: EditorDraft? = null
+    private val draftWrites = Mutex()
     private var draftJob: Job? = null
     private var aiJob: Job? = null
     val autoFillProgress = com.example.chatbar.domain.chat.AiStreamProgress()
@@ -90,6 +100,8 @@ class FormatCardEditViewModel(
         private set
     var isDefault by mutableStateOf(false)
     var saveError by mutableStateOf<String?>(null)
+    var draftError by mutableStateOf<String?>(null)
+        private set
     var draftSavedAt by mutableStateOf<Long?>(null)
         private set
     var draftReady by mutableStateOf(false)
@@ -265,7 +277,7 @@ class FormatCardEditViewModel(
                 if (card != null) applyCard(card) else sourceDeleted = draft != null
                 if (draft != null) {
                     if (card == null) {
-                        loadedDraft = draft.copy(targetId = null)
+                        loadedDraft = draft
                         draft.formatPayload?.let(::applyCard)
                         refreshChangeState()
                     } else {
@@ -282,6 +294,11 @@ class FormatCardEditViewModel(
                 }
             }
             draftReady = true
+            draftRepository.drafts.collect { drafts ->
+                val remembered = loadedDraft ?: restoreDraft
+                if (draftReady && remembered != null && drafts.none { it.id == remembered.id }) discardDraft()
+                if (ignoredDraft?.let { ignored -> drafts.none { it.id == ignored.id } } == true) ignoredDraft = null
+            }
         }
     }
 
@@ -297,21 +314,39 @@ class FormatCardEditViewModel(
     }
 
     fun keepOriginal() {
+        ignoredDraft = restoreDraft
         restoreDraft = null
         restoreConflict = false
     }
 
     fun discardDraft(onDone: (() -> Unit)? = null) {
+        if (!draftReady) return
+        draftReady = false
         viewModelScope.launch {
-            draftJob?.cancelAndJoin()
-            draftJob = null
-            loadedDraft?.id?.let { draftRepository.delete(it) }
-            draftRepository.deleteForTarget(com.example.chatbar.data.local.entity.EditorDraftType.FORMAT_CARD, formatCardId)
-            hasLocalChanges = false
-            hasUnsavedDraftChanges = false
-            loadedDraft = null
-            restoreDraft = null
-            restoreConflict = false
+            try {
+                draftJob?.cancelAndJoin()
+                draftJob = null
+                val savedCard = formatCardId?.let { repository.getById(it) }
+                draftWrites.withLock { draftSnapshots.remove(draftRepository, restoreDraft ?: ignoredDraft) }
+                ignoredDraft = null
+                baseCard = savedCard
+                applyCard(savedCard)
+                hasLocalChanges = false
+                hasUnsavedDraftChanges = false
+                restoreDraft = null
+                restoreConflict = false
+                saveConflict = false
+                sourceDeleted = false
+                draftSavedAt = null
+                draftError = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                draftError = "清除草稿失败：${error.message}"
+                return@launch
+            } finally {
+                draftReady = true
+            }
             onDone?.invoke()
         }
     }
@@ -320,51 +355,68 @@ class FormatCardEditViewModel(
      * 保存格式卡片
      */
     fun saveFormatCard(onSuccess: () -> Unit, forceOverwrite: Boolean = false, saveAsNew: Boolean = false) {
-        if (!canSave) return
+        if (!canSave || !draftReady) return
 
+        draftReady = false
         viewModelScope.launch {
-            draftJob?.cancelAndJoin()
-            draftJob = null
-            name = NamePolicy.normalize(name)
-            val targetId = if (saveAsNew || sourceDeleted) null else formatCardId
-            if (!forceOverwrite && targetId != null && loadedDraft != null && draftRepository.isChanged(repository.getById(targetId), loadedDraft!!)) {
-                saveConflict = true
-                return@launch
-            }
-            val all = repository.getAll()
-            if (targetId == null && all.any { NamePolicy.isSame(it.name, name) }) {
-                name = NamePolicy.nextCopyName(name, all.map { it.name })
-            }
-            val conflict = all.firstOrNull { it.id != targetId && NamePolicy.isSame(it.name, name) }
-            if (conflict != null) {
-                saveError = "名称与“${conflict.name}”冲突"
-                return@launch
-            }
-            saveError = null
-            val card = targetId?.let { repository.getById(it) }?.copy(
-                name = name,
-                content = content,
-                actionOptionsFormat = actionOptionsFormat,
-                userTools = userTools,
-                isDefault = isDefault
-            ) ?: FormatCard(
-                id = targetId ?: UUID.randomUUID().toString(),
-                name = name,
-                content = content,
-                actionOptionsFormat = actionOptionsFormat,
-                userTools = userTools,
-                isDefault = isDefault,
-                createdAt = _formatCard.value?.createdAt ?: System.currentTimeMillis()
-            )
+            try {
+                draftJob?.cancelAndJoin()
+                draftJob = null
+                draftWrites.withLock { }
+                name = NamePolicy.normalize(name)
+                val targetId = if (saveAsNew || sourceDeleted) null else formatCardId
+                if (!forceOverwrite && targetId != null && loadedDraft != null && draftRepository.isChanged(repository.getById(targetId), loadedDraft!!)) {
+                    saveConflict = true
+                    return@launch
+                }
+                val all = repository.getAll()
+                if (targetId == null && all.any { NamePolicy.isSame(it.name, name) }) {
+                    name = NamePolicy.nextCopyName(name, all.map { it.name })
+                }
+                val conflict = all.firstOrNull { it.id != targetId && NamePolicy.isSame(it.name, name) }
+                if (conflict != null) {
+                    saveError = "名称与“${conflict.name}”冲突"
+                    return@launch
+                }
+                saveError = null
+                val card = targetId?.let { repository.getById(it) }?.copy(
+                    name = name,
+                    content = content,
+                    actionOptionsFormat = actionOptionsFormat,
+                    userTools = userTools,
+                    isDefault = isDefault
+                ) ?: FormatCard(
+                    id = targetId ?: UUID.randomUUID().toString(),
+                    name = name,
+                    content = content,
+                    actionOptionsFormat = actionOptionsFormat,
+                    userTools = userTools,
+                    isDefault = isDefault,
+                    createdAt = _formatCard.value?.createdAt ?: System.currentTimeMillis()
+                )
 
-            repository.save(card)
-            loadedDraft?.id?.let { draftRepository.delete(it) }
-            draftRepository.deleteForTarget(com.example.chatbar.data.local.entity.EditorDraftType.FORMAT_CARD, formatCardId)
-            baseCard = card
-            _formatCard.value = card
-            hasLocalChanges = false
-            hasUnsavedDraftChanges = false
-            onSuccess()
+                withContext(NonCancellable) {
+                    repository.save(card)
+                    baseCard = card
+                    _formatCard.value = card
+                    hasLocalChanges = false
+                    hasUnsavedDraftChanges = false
+                    draftError = try {
+                        draftSnapshots.remove(draftRepository, restoreDraft ?: ignoredDraft)
+                        ignoredDraft = null
+                        null
+                    } catch (error: Exception) {
+                        "格式卡已保存，清理草稿失败：${error.message}"
+                    }
+                }
+                onSuccess()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                saveError = "保存格式卡失败：${error.message}"
+            } finally {
+                draftReady = true
+            }
         }
     }
 
@@ -426,13 +478,14 @@ class FormatCardEditViewModel(
         viewModelScope.launch {
             draftJob?.cancelAndJoin()
             draftJob = null
-            if (hasUnsavedDraftChanges) saveDraftNow()
+            if (hasUnsavedDraftChanges && !saveDraftNow()) return@launch
             onDone()
         }
     }
 
-    private suspend fun saveDraftNow() {
-        if (!draftReady || restoreDraft != null) return
+    private suspend fun saveDraftNow(): Boolean = draftWrites.withLock {
+        if (!draftReady || restoreDraft != null) return@withLock false
+        val request = currentCoroutineContext()[Job]
         val payload = currentPayload()
         val draft = draftRepository.formatDraft(
             targetId = if (sourceDeleted) null else formatCardId,
@@ -440,9 +493,23 @@ class FormatCardEditViewModel(
             payload = payload,
             base = baseCard
         )
-        loadedDraft = draftRepository.save(draft)
-        draftSavedAt = loadedDraft?.updatedAt
-        hasUnsavedDraftChanges = false
+        withContext(NonCancellable) {
+            try {
+                val expected = loadedDraft ?: ignoredDraft
+                val update = loadedDraft?.let { draft.copy(baseHash = it.baseHash, baseUpdatedAt = it.baseUpdatedAt) } ?: draft
+                val saved = checkNotNull(draftSnapshots.save(draftRepository, update, expected)) { "草稿已更新或清除，请重新打开格式卡" }
+                ignoredDraft = null
+                draftSavedAt = saved.updatedAt
+                draftError = null
+                if (request?.isActive != false) hasUnsavedDraftChanges = false
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                draftError = "保存草稿失败：${error.message}"
+                false
+            }
+        }
     }
 
     private fun currentPayload(): FormatCard =
@@ -462,13 +529,13 @@ class FormatCardEditViewModel(
             createdAt = System.currentTimeMillis()
         )
 
-    private fun applyCard(card: FormatCard) {
+    private fun applyCard(card: FormatCard?) {
         _formatCard.value = card
-        name = card.name
-        content = card.content
-        actionOptionsFormat = card.actionOptionsFormat
-        userTools = card.userTools
-        isDefault = card.isDefault
+        name = card?.name.orEmpty()
+        content = card?.content.orEmpty()
+        actionOptionsFormat = card?.actionOptionsFormat
+        userTools = card?.userTools.orEmpty()
+        isDefault = card?.isDefault ?: false
     }
 
     private fun refreshChangeState() {

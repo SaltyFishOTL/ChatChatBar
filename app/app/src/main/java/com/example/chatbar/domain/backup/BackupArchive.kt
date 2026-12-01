@@ -77,6 +77,7 @@ internal class BackupArchive(
                             source.strictUtf8Reader().use { reader ->
                                 converted.bufferedWriter().use { writer ->
                                     BackupJsonStream(reader, writer, checkActive = checkActive,
+                                        editorDraft = relative.startsWith("entities/edit_drafts/"),
                                         replaceValue = { fields -> selection?.replacement(source, fields) },
                                         extraRootFields = selection?.extraFields(source).orEmpty()
                                     ) { path, fields ->
@@ -140,7 +141,8 @@ internal class BackupArchive(
         workspace: File,
         targetFilesRoot: File,
         appVersionCode: Int,
-        validateOnly: Boolean = false
+        validateOnly: Boolean = false,
+        onWarning: (String) -> Unit = {}
     ): AppBackupSummary {
         workspace.mkdirs()
         val archive = File(workspace, "payload.zip")
@@ -248,6 +250,7 @@ internal class BackupArchive(
             File(workspace, "preferences.json").writeText(backupJson.encodeToString(preferences))
             manifest
         }
+        var missingLegacyModalImages = 0
         stage.walkTopDown().filter { it.isFile && it.extension == "json" &&
             it.relativeTo(stage).invariantSeparatorsPath.startsWith("entities/") }.forEach { entity ->
             checkActive()
@@ -255,8 +258,20 @@ internal class BackupArchive(
             val relative = entity.relativeTo(stage).invariantSeparatorsPath
             entity.strictUtf8Reader().use { reader ->
                 converted.bufferedWriter().use { writer ->
-                    BackupJsonStream(reader, writer, checkActive = checkActive) { path, fields ->
+                    BackupJsonStream(reader, writer, checkActive = checkActive,
+                        editorDraft = relative.startsWith("entities/edit_drafts/")
+                    ) { path, fields ->
                         if (!path.startsWith(BACKUP_PATH_PREFIX)) {
+                            if (fields == listOf("openModalState", "character", "appearanceImage") &&
+                                (File(path).isAbsolute || path.startsWith("file:") || path.startsWith("content:"))) {
+                                // Older exporters left the raw source path in the modal string.
+                                val relativePath = legacyModalMediaRelative(path, summary.sourceFilesRoot)
+                                if (relativePath != null && BackupDataRegistry.target(stage, relativePath).isFile) {
+                                    return@BackupJsonStream BackupDataRegistry.target(targetFilesRoot, relativePath).absolutePath
+                                }
+                                missingLegacyModalImages++
+                                return@BackupJsonStream ""
+                            }
                             require(!File(path).isAbsolute && !path.startsWith("file:") && !path.startsWith("content:")) {
                                 "存档含未转换的旧机资源路径"
                             }
@@ -278,9 +293,26 @@ internal class BackupArchive(
             }
             java.nio.file.Files.move(converted.toPath(), entity.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
+        if (missingLegacyModalImages > 0) {
+            onWarning("旧存档有 $missingLegacyModalImages 张角色草稿弹窗图片缺失。草稿已保留，其弹窗图片已清空。")
+        }
         File(workspace, "manifest.json").writeText(backupJson.encodeToString(summary))
         archive.delete()
         return summary
+    }
+
+    private fun legacyModalMediaRelative(path: String, sourceFilesRoot: String): String? {
+        fun androidPath(value: String): String =
+            if (value.startsWith("/data/data/")) "/data/user/0/" + value.removePrefix("/data/data/") else value
+        val prefix = androidPath(sourceFilesRoot).trimEnd('/') + "/"
+        val sourcePath = if (path.startsWith("file:")) {
+            runCatching { File(java.net.URI(path)).path }.getOrNull() ?: return null
+        } else path
+        val source = androidPath(sourcePath)
+        if (!source.startsWith(prefix)) return null
+        return source.removePrefix(prefix).takeIf {
+            it.substringBefore('/') in setOf("images", "draft_assets") && BackupDataRegistry.isSelectedFile(it)
+        }
     }
 
     private fun portablePath(

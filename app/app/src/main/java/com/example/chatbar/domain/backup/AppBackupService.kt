@@ -210,8 +210,9 @@ class AppBackupService(
         var ready = false
         try {
             _state.value = AppBackupState(AppBackupPhase.VALIDATING, "正在校验全量存档")
+            val archiveWarnings = mutableListOf<String>()
             val summary = open().use {
-                engine().extract(it, password, work, context.filesDir, BuildConfig.VERSION_CODE)
+                engine().extract(it, password, work, context.filesDir, BuildConfig.VERSION_CODE, onWarning = { archiveWarnings += it })
             }
             val activeCoroutine = currentCoroutineContext()
             val validation = BackupEntityValidator.validateTree(context, File(work, "files")) { activeCoroutine.ensureActive() }
@@ -220,7 +221,7 @@ class AppBackupService(
             ready = true
             _state.value = AppBackupState(
                 AppBackupPhase.AWAITING_CONFIRMATION, "存档校验完成，等待确认恢复", summary = summary,
-                warnings = validation.warnings
+                warnings = archiveWarnings + validation.warnings
             )
         } finally { if (!ready) work.deleteRecursively() }
     }

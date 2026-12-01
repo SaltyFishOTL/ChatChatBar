@@ -284,6 +284,7 @@ class BackupExportCatalog internal constructor(
                 try {
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = fields,
+                            editorDraft = relative.startsWith("entities/edit_drafts/"),
                             observeField = { path, text -> values.getOrPut(path.joinToString(".")) { linkedSetOf() }.add(text) },
                             checkActive = checkActive
                         ) { path, ancestors -> resources.add(BackupResourceReference(path, ancestors)); path }.copy()

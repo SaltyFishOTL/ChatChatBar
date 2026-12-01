@@ -135,9 +135,17 @@ class HomeViewModel : ViewModel() {
         }
     }
 
-    fun deleteSession(session: ChatSession) {
+    fun deleteSession(session: ChatSession, onFailure: (String) -> Unit) {
         ChatBarApp.instance.applicationScope.launch {
-            ChatBarApp.instance.deletionCoordinator.deleteSession(session.id)
+            try {
+                ChatBarApp.instance.deletionCoordinator.deleteSession(session.id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    onFailure("删除会话未完成：${error.message}")
+                }
+            }
         }
     }
 }

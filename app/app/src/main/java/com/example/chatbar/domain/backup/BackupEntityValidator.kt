@@ -45,6 +45,7 @@ internal object BackupEntityValidator {
                         skeleton.bufferedWriter().use { output ->
                             BackupJsonStream(input, output,
                                 validationSkeleton = true,
+                                editorDraft = type == "edit_drafts",
                                 validateRecord = { collection, record ->
                                     when (collection) {
                                         "messages" -> entityJson.decodeFromString(ChatMessage.serializer(), record).also {

@@ -21,6 +21,13 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
     }
     fun fieldSpace(record: BackupMergeRecord, fields: List<String>): String? {
         val field = fields.lastOrNull() ?: return null
+        if (record.type == "edit_drafts" && fields.first() == "openModalState") {
+            return when (fields) {
+                listOf("openModalState", "character", "id") -> "characters"
+                listOf("openModalState", "documentId") -> "documents"
+                else -> null
+            }
+        }
         if (fields.any { it in setOf("extensions", "customParams", "voice", "initialResearch", "research") }) return null
         if (field == "id") {
             if (fields.size == 1) return record.type.takeUnless { record.singleton && record.type !in setOf("retrieval_model_config", "embedding_model_config") }

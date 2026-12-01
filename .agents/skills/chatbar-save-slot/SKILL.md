@@ -12,7 +12,7 @@ Keep archive size independent from peak app memory. Treat SaveSlot as a cross-st
 - Models and legacy inline fields: `app/app/src/main/java/com/example/chatbar/data/local/entity/SaveSlot.kt`.
 - Summary persistence and legacy raw export: `data/repository/SaveSlotRepository.kt`.
 - v8 package creation, validation, import/export, and media materialization: `domain/chat/SaveSlotPackageStorage.kt`.
-- Chat orchestration and rollback: `ui/chat/ChatViewModel.kt`.
+- Chat orchestration: `ui/chat/ChatViewModel.kt`. Raw-file undo and boot recovery: `domain/chat/SaveSlotRestoreJournal.kt`.
 - Image/audio choices, progress, cancellation, and document pickers: `ui/chat/ChatSettingsDialog.kt`.
 - Streaming entity replacement primitives: `data/local/JsonFileStorage.kt`, `data/repository/ChatRepository.kt`, and `domain/rag/RagRepository.kt`.
 - Voice file restore: `domain/voice/FishAudioStorage.kt`; use `chatbar-fish-audio-voice` when voice ownership changes.
@@ -43,11 +43,12 @@ Whole-app .cbbackup is independent; use chatbar-app-backup. Per-session archive 
 
 ## Restore and Ownership
 
-- Stage and validate the package plus materialize resources before committing session data. Replace message and RAG entity sets through their streaming transactional APIs.
+- Validate the package before replacing session state. Inline and v8 restores take an exclusive local-data lease and record touched JSON files and new media in a local undo journal. An interrupted journal rolls back before repositories open, including voice anchors and memory revision history. Reload chat and voice caches after an in-process rollback. Remove replaced media only after committing the journal.
 - Settle any durable deletion intent for the session before restoring a snapshot under the same message IDs. For automatic RAG affected by pending reply cleanup, validate archived current-format chunk content against the restored active messages before authorizing it to survive retry. Preserve manual chunks and keep legacy automatic formats eligible for explicit rebuild.
 - Remap restored message session IDs, RAG IDs, voice IDs, image paths, metadata paths, and background path to the target session. Stop queued and active voice playback before replacing messages in both restore routes.
 - Persist replacement records before deleting old owned media. Legacy and v8 reads reuse reply-media ownership scans for current messages, backgrounds, other surviving references and legacy archives. The final media check runs after publication with cancellation disabled. Failed cleanup leaves the newly read conversation available and reports the remaining files. On pre-commit failure or cancellation, delete only files created by that attempt.
 - Never delete external files. Package deletion may target only the deterministic app-private SaveSlot package path.
+- SaveSlotRepository records pending deletions, removes the JSON record successfully, and then deletes its package. Startup retries unfinished package cleanup.
 - Restore only the current long-term-memory snapshot. Do not archive histories, running jobs, coordinator state, or stale runtime progress.
 - `automaticImageGenerationEnabled` is a default-false manifest/session setting. ChatViewModel writes it at SaveSlot creation and restores it in packaged and legacy paths; loading history never triggers automatic images.
 - `novelAiNaturalLanguageMode` is also default false in session/manifest JSON; preserve it at creation and both restore paths independently of the selected NovelAI model, so switching back to V5 restores the preference.

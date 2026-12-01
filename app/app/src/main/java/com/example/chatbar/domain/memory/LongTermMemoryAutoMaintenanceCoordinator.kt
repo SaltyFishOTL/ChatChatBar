@@ -109,6 +109,10 @@ class LongTermMemoryAutoMaintenanceCoordinator(
     /** Explicit session deletion cancels application-owned memory work before data removal. */
     suspend fun cancelAndJoinForSession(sessionId: String) {
         currentSessionId.compareAndSet(sessionId, null)
+        pauseForSaveSlotRestore(sessionId)
+    }
+
+    internal suspend fun pauseForSaveSlotRestore(sessionId: String) {
         sessionJobs.cancelAndJoin(sessionId)
         maintenanceMailbox.cancel(sessionId)
         _backfillProgress.update { it - sessionId }

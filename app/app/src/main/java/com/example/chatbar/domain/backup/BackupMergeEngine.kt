@@ -486,6 +486,7 @@ internal class BackupMergeEngine(
         val preservedInlineOwners = identity.preservedInlineMemoryOwnerPaths(record)
         BackupMessageVersionIdentity(record.type, writer, File(work, "message-versions"), checkActive).use { versions ->
             val stream = BackupJsonStream(reader, versions.writer, checkActive = checkActive, mappedFields = BackupMergeIdentity.fields,
+                editorDraft = record.type == "edit_drafts",
                 observeObject = { path, start -> versions.objectEvent(path, start); proof.objectEvent(path, start) },
                 capturedFields = proof.observedFields + versions.observedFields,
                 observeField = { path, value -> versions.fieldEvent(path, value); proof.fieldEvent(path, value) },

@@ -623,6 +623,9 @@ class VoiceMessageRepository(
 
     suspend fun deleteForSession(sessionId: String): List<GeneratedVoiceMessage> = mutex.withLock {
         ensureInitializedLocked()
+        _voices.value = storage.loadAll(VOICE_TYPE, GeneratedVoiceMessage.serializer(), requireComplete = true)
+        completeVoiceRevision = storage.entityWriteRevision(VOICE_TYPE)
+        loadAnchorsLocked(requireComplete = true)
         val removed = _voices.value.filter { it.sessionId == sessionId }
         val anchorKeys = anchorsByVersion.filterValues { state ->
             state.sessionId == sessionId || unscopedAnchorOwner(state) == sessionId
@@ -692,12 +695,16 @@ class VoiceMessageRepository(
     }
 
     private suspend fun replaceSessionVoicesLocked(sessionId: String, voices: List<GeneratedVoiceMessage>) = updateVoiceCache {
-        val old = _voices.value.filter { it.sessionId == sessionId }
+        val persisted = storage.loadAll(VOICE_TYPE, GeneratedVoiceMessage.serializer(), requireComplete = true)
+        val unaffected = persisted.filterNot { it.sessionId == sessionId }
+        val incomingIds = voices.mapTo(hashSetOf(), GeneratedVoiceMessage::id)
+        check(incomingIds.size == voices.size && unaffected.none { it.id in incomingIds }) { "存档语音 ID 冲突" }
+        val old = persisted.filter { it.sessionId == sessionId }
         old.forEach { storage.deleteEntity<GeneratedVoiceMessage>(VOICE_TYPE, it.id, requireSuccess = true) }
         voices.forEach { voice ->
             storage.saveEntity(VOICE_TYPE, voice.id, voice, GeneratedVoiceMessage.serializer())
         }
-        _voices.value = _voices.value.filterNot { it.sessionId == sessionId } + voices
+        _voices.value = unaffected + voices
     }
 
     suspend fun restoreForSession(
@@ -772,10 +779,20 @@ class VoiceMessageRepository(
         } catch (_: java.io.IOException) {
             storage.loadAll(VOICE_TYPE, GeneratedVoiceMessage.serializer())
         }
-        anchorsByVersion = storage.loadAllById(ANCHOR_TYPE, VoiceAnchorState.serializer()).entries
+        loadAnchorsLocked()
+        initialized = true
+    }
+
+    private suspend fun loadAnchorsLocked(requireComplete: Boolean = false) {
+        anchorsByVersion = storage.loadAllById(ANCHOR_TYPE, VoiceAnchorState.serializer(), requireComplete).entries
             .groupBy { VoiceAnchorStateKey(it.value) }
             .mapValues { (key, entries) -> (entries.firstOrNull { it.key == key.storageId } ?: entries.first()).value }
-        initialized = true
+    }
+
+    internal suspend fun refreshAfterSaveSlotRecovery() = mutex.withLock {
+        initialized = false
+        completeVoiceRevision = null
+        ensureInitializedLocked()
     }
 
     private suspend fun migrateLegacyVoiceVersionsLocked(message: ChatMessage) {

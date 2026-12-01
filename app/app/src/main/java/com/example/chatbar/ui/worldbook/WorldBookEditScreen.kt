@@ -108,6 +108,10 @@ fun WorldBookEditScreen(
     val fillAiFormState by viewModel.fillAiFormState.collectAsState()
     val availableCharacterCards by viewModel.availableCharacterCards.collectAsState()
     val context = LocalContext.current
+    fun finishSave() {
+        viewModel.draftError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+        onBack()
+    }
     val referenceDocumentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val callback = pendingReferenceDocumentPick
         pendingReferenceDocumentPick = null
@@ -143,7 +147,7 @@ fun WorldBookEditScreen(
                     CbIconButton(
                         AppIcons.Save,
                         "保存",
-                        { viewModel.save(onBack) },
+                        { viewModel.save(::finishSave) },
                         enabled = viewModel.name.isNotBlank(),
                         tint = ChatBarTheme.colors.primary,
                         dirty = viewModel.hasLocalChanges
@@ -161,6 +165,7 @@ fun WorldBookEditScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             CbText("基础信息", color = ChatBarTheme.colors.primary, style = ChatBarTheme.typography.heading)
+            viewModel.draftError?.let { CbText(it, color = ChatBarTheme.colors.destructive) }
             viewModel.draftSavedAt?.let { savedAt ->
                 CbText(
                     "草稿已保存 ${formatDraftSavedAt(savedAt)}",
@@ -397,6 +402,7 @@ fun WorldBookEditScreen(
             )
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                viewModel.draftError?.let { CbText(it, color = ChatBarTheme.colors.destructive) }
                 CbButton("恢复草稿", viewModel::restoreDraft, modifier = Modifier.fillMaxWidth())
                 CbButton("查看原内容", viewModel::keepOriginal, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
                 CbButton("清除草稿", { viewModel.discardDraft() }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Destructive)
@@ -410,7 +416,10 @@ fun WorldBookEditScreen(
             title = "退出编辑",
             dismissOnClickOutside = false
         ) {
-            CbText("当前修改已自动保存为草稿。", color = ChatBarTheme.colors.mutedForeground)
+            CbText(
+                viewModel.draftError ?: if (viewModel.hasUnsavedDraftChanges) "当前修改尚未保存为草稿。" else "当前修改已保存为草稿。",
+                color = if (viewModel.draftError == null) ChatBarTheme.colors.mutedForeground else ChatBarTheme.colors.destructive
+            )
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CbButton("保存草稿并退出", { viewModel.saveDraftAndExit(onBack) }, modifier = Modifier.fillMaxWidth())
@@ -429,8 +438,8 @@ fun WorldBookEditScreen(
             CbText("草稿创建后，原世界书已有新改动。请选择覆盖原书或另存为新世界书。", color = ChatBarTheme.colors.mutedForeground)
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CbButton("覆盖原书", { viewModel.saveConflict = false; viewModel.save(onBack, forceOverwrite = true) }, modifier = Modifier.fillMaxWidth())
-                CbButton("另存为新书", { viewModel.saveConflict = false; viewModel.save(onBack, saveAsNew = true) }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
+                CbButton("覆盖原书", { viewModel.saveConflict = false; viewModel.save(::finishSave, forceOverwrite = true) }, modifier = Modifier.fillMaxWidth())
+                CbButton("另存为新书", { viewModel.saveConflict = false; viewModel.save(::finishSave, saveAsNew = true) }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
                 CbButton("取消", { viewModel.saveConflict = false }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Ghost)
             }
         }

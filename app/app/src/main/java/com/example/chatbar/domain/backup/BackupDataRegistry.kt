@@ -121,7 +121,7 @@ object BackupDataRegistry {
         if (candidates.isEmpty()) return
         for (file in entityFiles(directory, types)) {
             file.strictUtf8Reader().use { reader ->
-                BackupJsonStream(reader, BackupMergeCatalog.discardWriter) { path, _ ->
+                BackupJsonStream(reader, BackupMergeCatalog.discardWriter, editorDraft = file.parentFile?.name == "edit_drafts") { path, _ ->
                     canonicalLocalMediaPath(directory, path)?.let(candidates::remove)
                     path
                 }.copy()

@@ -10,6 +10,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupJsonStreamTest {
+    @Test fun draftModalMapsOnlyCharacterImageAndTypedIds() {
+        fun remap(modal: String): kotlinx.serialization.json.JsonObject {
+            val source = """{"openModalState":${Json.encodeToString(modal)}}"""
+            val output = StringWriter()
+            BackupJsonStream(StringReader(source), output, editorDraft = true, mapString = { id, path ->
+                assertEquals("openModalState", path.first())
+                "new-$id"
+            }) { path, fields ->
+                assertEquals(listOf("openModalState", "character", "appearanceImage"), fields)
+                path.replace("/old/", "/new/")
+            }.copy()
+            val jsonString = Json.parseToJsonElement(output.toString()).jsonObject.getValue("openModalState").jsonPrimitive
+            assertTrue(jsonString.isString)
+            return Json.parseToJsonElement(jsonString.content).jsonObject
+        }
+        val character = remap("""{"kind":"CHARACTER","character":{"id":"person","appearanceImage":"/old/a.png","profile":"/old/a.png"}}""")
+            .getValue("character").jsonObject
+        assertEquals("new-person", character.getValue("id").jsonPrimitive.content)
+        assertEquals("/new/a.png", character.getValue("appearanceImage").jsonPrimitive.content)
+        assertEquals("/old/a.png", character.getValue("profile").jsonPrimitive.content)
+        val document = remap("""{"kind":"EDIT_DOCUMENT","documentId":"doc","documentContent":"doc"}""")
+        assertEquals("new-doc", document.getValue("documentId").jsonPrimitive.content)
+        assertEquals("doc", document.getValue("documentContent").jsonPrimitive.content)
+    }
     @Test fun streamedMediaReplacementSkipsMappingAndAddsMissingFieldsWithoutChangingText() {
         val output = StringWriter()
         val images = { writer: java.io.Writer -> writer.write("[\"/local/original.png\"]") }

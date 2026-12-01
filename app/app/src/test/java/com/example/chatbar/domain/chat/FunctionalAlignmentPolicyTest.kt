@@ -2,12 +2,15 @@ package com.example.chatbar.domain.chat
 
 import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.domain.card.*
-import com.example.chatbar.domain.moment.MomentMediaRetention
+import com.example.chatbar.domain.backup.BackupDataRegistry
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 
 class FunctionalAlignmentPolicyTest {
+    @get:Rule val temp = TemporaryFolder()
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
     private val first = CharacterInfo("p1", "合成人物甲", profile = "synthetic-profile-first")
     private val second = CharacterInfo("p2", "合成人物乙", profile = "synthetic-profile-second")
@@ -90,12 +93,22 @@ class FunctionalAlignmentPolicyTest {
         assertThrows(IllegalArgumentException::class.java) { decoded.copy(images = decoded.images - "b").validateForImport() }
     }
 
-    @Test fun galleryCleanupRetainsConversationAndArchiveReferences() {
-        val a = "synthetic-background-a.png"
-        val b = "synthetic-background-b.png"
-        val refs = CharacterBackgroundRetention.references(emptyList(), listOf(session.copy(chatBackground = a)),
-            emptyList(), listOf(SaveSlotSummary("slot", session.id, "synthetic", null, 0, 1, chatBackground = b)))
-        assertTrue(MomentMediaRetention.unreferencedPaths(listOf(a, b), emptyList(), refs).isEmpty())
-        assertEquals(listOf(b), MomentMediaRetention.unreferencedPaths(listOf(a, b), emptyList(), listOf(a)))
+    @Test fun mediaCleanupRetainsOtherCardsAndConversationArchives() {
+        val root = temp.newFolder()
+        val owner = root.resolve("entities/character_cards/other.json")
+        val conversation = root.resolve("entities/chat_sessions/current.json")
+        val archive = root.resolve("entities/save_slots/old.json")
+        requireNotNull(owner.parentFile).mkdirs()
+        requireNotNull(conversation.parentFile).mkdirs()
+        requireNotNull(archive.parentFile).mkdirs()
+        owner.writeText("""{"avatar":"images/avatar.png","characters":[{"appearanceImage":"images/person.png"}],"customDocuments":[{"filePath":"documents/reference.txt"}]}""")
+        conversation.writeText("""{"chatBackground":"images/conversation.png"}""")
+        archive.writeText("""{"chatBackground":"images/archive.png"}""")
+        val unreferenced = root.resolve("images/unused.png").canonicalPath
+        val candidates = listOf("images/avatar.png", "images/person.png", "documents/reference.txt",
+            "images/conversation.png", "images/archive.png").map { root.resolve(it).canonicalPath }.toMutableSet()
+        candidates.add(unreferenced)
+        BackupDataRegistry.retainReferencedMedia(root, candidates, setOf("character_cards", "chat_sessions", "save_slots"))
+        assertEquals(setOf(unreferenced), candidates)
     }
 }

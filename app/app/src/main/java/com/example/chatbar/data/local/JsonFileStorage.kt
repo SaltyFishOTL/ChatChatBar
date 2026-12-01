@@ -1,6 +1,7 @@
 package com.example.chatbar.data.local
 
 import android.content.Context
+import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,16 @@ import java.util.UUID
 class JsonFileStorage(private val context: Context) {
     internal fun canonicalMediaPath(path: String): String? =
         com.example.chatbar.domain.backup.BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, path)
+
+    internal fun canonicalCharacterMediaPath(path: String): String? {
+        val canonical = canonicalMediaPath(path) ?: return null
+        val target = File(canonical).toPath()
+        val root = context.filesDir.canonicalFile.toPath()
+        return canonical.takeIf { listOf("images", "documents").any { directory ->
+            val owner = root.resolve(directory)
+            target != owner && target.startsWith(owner)
+        } }
+    }
 
     internal suspend fun deleteUnreferencedRegisteredMedia(
         candidates: Set<String>,
@@ -131,6 +142,13 @@ class JsonFileStorage(private val context: Context) {
 
     internal fun entityWriteRevision(entityType: String): Long = entityWriteRevisions[entityType] ?: 0L
 
+    internal fun invalidateRecoveredEntities(entityTypes: Set<String>) {
+        entityTypes.forEach { type ->
+            cacheFlows[type]?.value = emptyMap()
+            entityWriteRevisions[type] = entityWriteRevision(type) + 1
+        }
+    }
+
     private suspend inline fun <T> mutateEntities(entityType: String, block: () -> T): T =
         mutexFor(entityType).withStorageAccess {
             entityWriteRevisions[entityType] = entityWriteRevision(entityType) + 1
@@ -189,6 +207,7 @@ class JsonFileStorage(private val context: Context) {
             tempFile.outputStream().buffered().use { output ->
                 json.encodeToStream(serializer, entity, output)
             }
+            SaveSlotRestoreJournal.captureEntityChange(file)
             try {
                 Files.move(
                     tempFile.toPath(),
@@ -202,6 +221,11 @@ class JsonFileStorage(private val context: Context) {
         } finally {
             tempFile.delete()
         }
+    }
+
+    private fun deleteFile(file: File, requireSuccess: Boolean = false): Boolean {
+        SaveSlotRestoreJournal.captureEntityChange(file)
+        return if (requireSuccess || SaveSlotRestoreJournal.recording) Files.deleteIfExists(file.toPath()) else file.delete()
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -322,19 +346,22 @@ class JsonFileStorage(private val context: Context) {
     /** 流式读取原始 JSON 文件；调用方可只提取摘要，避免反序列化大型内联资源。 */
     suspend fun <R> mapRawFilesUncached(
         entityType: String,
+        requireComplete: Boolean = false,
         transform: (storageId: String, input: InputStream) -> R?
     ): List<R> = mutexFor(entityType).withStorageAccess {
         withContext(Dispatchers.IO) {
-            entityDir(entityType)
-                .listFiles { file -> file.extension == "json" }
-                .orEmpty()
-                .mapNotNull { file ->
-                    runCatching {
-                        file.inputStream().buffered().use { input ->
-                            transform(file.nameWithoutExtension, input)
-                        }
-                    }.getOrNull()
+            val files = entityDir(entityType).listFiles { file -> file.extension == "json" }
+            if (requireComplete && files == null) throw IOException("无法读取全部本地记录")
+            files.orEmpty().mapNotNull { file ->
+                try {
+                    val result = openSerializedInput(file).use { input -> transform(file.nameWithoutExtension, input) }
+                    if (requireComplete && result == null) throw IOException("本地记录内容不完整")
+                    result
+                } catch (error: Exception) {
+                    if (requireComplete || error is kotlinx.coroutines.CancellationException) throw error
+                    null
                 }
+            }
         }
     }
 
@@ -559,12 +586,15 @@ class JsonFileStorage(private val context: Context) {
             entityType = entityType,
             serializer = serializer,
             currentMatches = { file ->
-                runCatching {
+                try {
                     file.inputStream().buffered().use { input ->
                         @OptIn(ExperimentalSerializationApi::class)
                         predicate(json.decodeFromStream(serializer, input))
                     }
-                }.getOrDefault(false)
+                } catch (error: Exception) {
+                    if (SaveSlotRestoreJournal.recording || error is kotlinx.coroutines.CancellationException) throw error
+                    false
+                }
             },
             producer = producer
         )
@@ -581,6 +611,8 @@ class JsonFileStorage(private val context: Context) {
         val staging = File(directory, ".replace-$transactionId").canonicalFile
         val backup = File(directory, ".backup-$transactionId").canonicalFile
         require(staging.parentFile == directory && backup.parentFile == directory)
+        SaveSlotRestoreJournal.recordEntityStaging(staging)
+        SaveSlotRestoreJournal.recordEntityStaging(backup)
         check(staging.mkdirs()) { "无法创建实体暂存目录" }
         val emittedIds = mutableSetOf<String>()
         var count = 0
@@ -595,22 +627,29 @@ class JsonFileStorage(private val context: Context) {
                 count++
             }
 
-            val currentFiles = directory
-                .listFiles { file -> file.isFile && file.extension == "json" && currentMatches(file) }
-                .orEmpty()
+            val existing = directory.listFiles { file -> file.isFile && file.extension == "json" && currentMatches(file) }
+            if (SaveSlotRestoreJournal.recording && existing == null) throw IOException("无法读取 $entityType 文件目录")
+            val currentFiles = existing.orEmpty()
             check(backup.mkdirs()) { "无法创建实体备份目录" }
+            val stagedFiles = requireNotNull(staging.listFiles { file -> file.isFile && file.extension == "json" })
+            if (SaveSlotRestoreJournal.recording) {
+                val replacedNames = currentFiles.mapTo(hashSetOf(), File::getName)
+                check(stagedFiles.none { file ->
+                    file.name !in replacedNames && !Files.notExists(File(directory, file.name).toPath(), LinkOption.NOFOLLOW_LINKS)
+                }) { "读档实体 ID 与其他记录冲突" }
+            }
+            currentFiles.forEach(SaveSlotRestoreJournal::captureEntityChange)
+            stagedFiles.forEach { SaveSlotRestoreJournal.captureEntityChange(File(directory, it.name)) }
             val installed = mutableListOf<File>()
             try {
                 currentFiles.forEach { file ->
                     Files.move(file.toPath(), File(backup, file.name).toPath())
                 }
-                staging.listFiles { file -> file.isFile && file.extension == "json" }
-                    .orEmpty()
-                    .forEach { file ->
-                        val target = File(directory, file.name)
-                        Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                        installed += target
-                    }
+                stagedFiles.forEach { file ->
+                    val target = File(directory, file.name)
+                    Files.move(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    installed += target
+                }
             } catch (error: Throwable) {
                 installed.forEach(File::delete)
                 try {
@@ -643,8 +682,7 @@ class JsonFileStorage(private val context: Context) {
     suspend fun deleteEntityUncached(entityType: String, id: String, requireSuccessfulDelete: Boolean = false) =
         mutateEntities(entityType) {
             withContext(Dispatchers.IO) {
-                val file = entityFile(entityType, id)
-                if (requireSuccessfulDelete) Files.deleteIfExists(file.toPath()) else file.delete()
+                deleteFile(entityFile(entityType, id), requireSuccessfulDelete)
             }
         }
 
@@ -659,7 +697,7 @@ class JsonFileStorage(private val context: Context) {
             } catch (_: NoSuchFileException) {
                 return@withContext
             }
-            if (current == expected) Files.deleteIfExists(file.toPath())
+            if (current == expected) deleteFile(file, requireSuccess = true)
         }
     }
 
@@ -672,7 +710,8 @@ class JsonFileStorage(private val context: Context) {
     ): Int = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
             val files = entityDir(entityType).listFiles { file -> file.extension == "json" }
-            check(!requireSuccessfulDelete || files != null) { "无法读取 $entityType 文件目录" }
+            val strict = requireSuccessfulDelete || SaveSlotRestoreJournal.recording
+            check(!strict || files != null) { "无法读取 $entityType 文件目录" }
             files
                 .orEmpty()
                 .count { file ->
@@ -682,10 +721,10 @@ class JsonFileStorage(private val context: Context) {
                             predicate(json.decodeFromStream(serializer, input))
                         }
                     } catch (error: Exception) {
-                        if (requireSuccessfulDelete || error is kotlinx.coroutines.CancellationException) throw error
+                        if (strict || error is kotlinx.coroutines.CancellationException) throw error
                         false
                     }
-                    matches && if (requireSuccessfulDelete) Files.deleteIfExists(file.toPath()) else file.delete()
+                    matches && deleteFile(file, strict)
                 }
         }
     }
@@ -700,19 +739,34 @@ class JsonFileStorage(private val context: Context) {
     ) = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
             val file = entityFile(entityType, id)
-            if (requireSuccess) {
-                try {
-                    Files.deleteIfExists(file.toPath())
-                } catch (error: IOException) {
-                    throw IOException("删除本地记录失败", error)
-                }
-            } else {
-                file.delete()
+            try {
+                deleteFile(file, requireSuccess)
+            } catch (error: IOException) {
+                throw IOException("删除本地记录失败", error)
             }
 
             // 更新缓存
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any> deleteEntityWhen(
+        entityType: String, id: String, serializer: KSerializer<T>, matches: (T) -> Boolean
+    ): Boolean = mutateEntities(entityType) {
+        withContext(Dispatchers.IO) {
+            val file = entityFile(entityType, id)
+            val value = try {
+                openSerializedInput(file).use { json.decodeFromStream(serializer, it) }
+            } catch (_: NoSuchFileException) {
+                null
+            }
+            if (value != null && !matches(value)) return@withContext false
+            if (value != null) deleteFile(file, requireSuccess = true)
+            val flow = getCacheFlow<T>(entityType)
+            flow.value = flow.value - id
+            true
         }
     }
 
@@ -725,7 +779,7 @@ class JsonFileStorage(private val context: Context) {
                         file.extension == "json" && file.nameWithoutExtension.startsWith(prefix)
                     }
                     .orEmpty()
-                    .mapNotNull { file -> file.nameWithoutExtension.takeIf { file.delete() } }
+                    .mapNotNull { file -> file.nameWithoutExtension.takeIf { deleteFile(file) } }
 
                 if (deletedIds.isNotEmpty()) {
                     val flow = getCacheFlow<T>(entityType)
@@ -746,13 +800,16 @@ class JsonFileStorage(private val context: Context) {
                 .listFiles { file -> file.extension == "json" }
                 .orEmpty()
                 .mapNotNull { file ->
-                    val matches = runCatching {
+                    val matches = try {
                         file.inputStream().buffered().use { input ->
                             @OptIn(ExperimentalSerializationApi::class)
                             predicate(json.decodeFromStream(serializer, input))
                         }
-                    }.getOrDefault(false)
-                    file.nameWithoutExtension.takeIf { matches && file.delete() }
+                    } catch (error: Exception) {
+                        if (SaveSlotRestoreJournal.recording || error is kotlinx.coroutines.CancellationException) throw error
+                        false
+                    }
+                    file.nameWithoutExtension.takeIf { matches && deleteFile(file) }
                 }
 
             if (deletedIds.isNotEmpty()) {
@@ -867,12 +924,10 @@ class JsonFileStorage(private val context: Context) {
     suspend fun deleteByIdPrefixUncached(entityType: String, prefix: String): Int =
         mutateEntities(entityType) {
             withContext(Dispatchers.IO) {
-                entityDir(entityType)
-                    .listFiles { file ->
-                        file.extension == "json" && file.nameWithoutExtension.startsWith(prefix)
-                    }
-                    .orEmpty()
-                    .count(File::delete)
+            val files = entityDir(entityType).listFiles { file ->
+                file.extension == "json" && file.nameWithoutExtension.startsWith(prefix)
+            } ?: throw IOException("无法读取 $entityType 文件目录")
+            files.count { deleteFile(it, requireSuccess = true) }
             }
         }
 

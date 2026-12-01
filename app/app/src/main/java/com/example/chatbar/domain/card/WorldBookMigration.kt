@@ -1,8 +1,10 @@
 package com.example.chatbar.domain.card
 
 import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.WorldBook
 import com.example.chatbar.data.repository.CharacterRepository
 import com.example.chatbar.data.repository.WorldBookRepository
+import java.util.UUID
 import kotlinx.serialization.Serializable
 
 class WorldBookMigration(
@@ -19,18 +21,17 @@ class WorldBookMigration(
             ids += card.worldBookIds
             card.boundWorldBookId?.takeIf { it.isNotBlank() }?.let { ids += it }
             card.characterBook?.let { embedded ->
-                val existing = worldBookRepository.getById(embedded.id)
-                if (existing == null) {
-                    worldBookRepository.save(
-                        embedded.copy(
-                            name = embedded.name.ifBlank { "${card.name} 世界书" },
-                            sourcePresetKey = card.sourcePresetKey,
-                            sourcePresetVersion = card.sourcePresetVersion,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
+                val source = embedded.copy(
+                    name = embedded.name.ifBlank { "${card.name} 世界书" },
+                    sourcePresetKey = card.sourcePresetKey ?: embedded.sourcePresetKey,
+                    sourcePresetVersion = if (card.sourcePresetKey != null) card.sourcePresetVersion else embedded.sourcePresetVersion
+                )
+                val migratedId = persistEmbedded(source, card.id)
+                // Legacy bound IDs pointing at the embedded book follow its new identity.
+                if (migratedId != embedded.id) {
+                    ids.replaceAll { if (it == embedded.id) migratedId else it }
                 }
-                ids += embedded.id
+                ids += migratedId
             }
             val normalizedIds = ids.filter { it.isNotBlank() }.distinct()
             if (normalizedIds != card.worldBookIds || card.characterBook != null || card.boundWorldBookId != null) {
@@ -52,8 +53,44 @@ class WorldBookMigration(
         )
     }
 
+    private suspend fun persistEmbedded(book: WorldBook, cardId: String): String {
+        if (book.id.isNotBlank()) {
+            val existing = worldBookRepository.getById(book.id, requireReadable = true)
+            if (existing == null) {
+                worldBookRepository.save(book)
+                return book.id
+            }
+            if (existing.sameLegacyContent(book)) return book.id
+        }
+
+        // A retry after saving the separate book must reuse the same ID and entry IDs.
+        var attempt = 0
+        while (true) {
+            val id = migrationId("book", cardId, book.id, attempt.toString())
+            val copy = book.copy(id = id, entries = book.entries.mapIndexed { index, entry ->
+                entry.copy(id = migrationId("entry", id, entry.id, index.toString()))
+            })
+            val existing = worldBookRepository.getById(id, requireReadable = true)
+            if (existing == null) {
+                worldBookRepository.save(copy)
+                return id
+            }
+            if (existing.sameLegacyContent(copy)) return id
+            attempt++
+        }
+    }
+
+    private fun WorldBook.sameLegacyContent(other: WorldBook): Boolean =
+        copy(sourcePresetKey = null, sourcePresetVersion = null, createdAt = 0, updatedAt = 0) ==
+            other.copy(sourcePresetKey = null, sourcePresetVersion = null, createdAt = 0, updatedAt = 0)
+
     private companion object {
         const val STATE_TYPE = "world_book_migration_state"
+
+        fun migrationId(vararg parts: String): String = UUID.nameUUIDFromBytes(
+            parts.joinToString(prefix = "chatbar-world-book-migration:", separator = "") { "${it.length}:$it" }
+                .toByteArray(Charsets.UTF_8)
+        ).toString()
     }
 }
 

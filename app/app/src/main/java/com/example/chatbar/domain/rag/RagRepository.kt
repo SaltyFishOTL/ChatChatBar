@@ -48,9 +48,10 @@ class RagRepository(private val storage: JsonFileStorage) {
      */
     suspend fun deleteChunksBySource(
         sourceType: ChunkSourceType,
-        sourceId: String
+        sourceId: String,
+        requireSuccessfulDelete: Boolean = false
     ) {
-        storage.deleteWhereUncached(ENTITY_TYPE, VectorChunk.serializer()) { chunk ->
+        storage.deleteWhereUncached(ENTITY_TYPE, VectorChunk.serializer(), requireSuccessfulDelete) { chunk ->
             chunk.sourceType == sourceType && chunk.sourceId == sourceId
         }
     }

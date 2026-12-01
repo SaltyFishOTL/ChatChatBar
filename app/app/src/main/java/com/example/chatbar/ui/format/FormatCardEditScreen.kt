@@ -1,5 +1,6 @@
 package com.example.chatbar.ui.format
 
+import android.widget.Toast
 import com.example.chatbar.ui.kit.AppIcons
 
 import androidx.activity.compose.BackHandler
@@ -24,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.chatbar.data.local.entity.ActionOptionLabels
@@ -64,6 +66,11 @@ fun FormatCardEditScreen(
     var fullscreenField by remember { mutableStateOf<Pair<String, String>?>(null) }
     var fullscreenOnChange by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showExitDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    fun finishSave() {
+        viewModel.draftError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+        onBack()
+    }
     var showToolPicker by remember { mutableStateOf(false) }
 
     fun requestExit() {
@@ -87,7 +94,7 @@ fun FormatCardEditScreen(
                     CbIconButton(
                         imageVector = AppIcons.Save,
                         contentDescription = "保存",
-                        onClick = { viewModel.saveFormatCard(onBack) },
+                        onClick = { viewModel.saveFormatCard(::finishSave) },
                         enabled = viewModel.canSave,
                         tint = ChatBarTheme.colors.primary,
                         dirty = viewModel.hasLocalChanges
@@ -120,6 +127,7 @@ fun FormatCardEditScreen(
                 )
             }
             CbText("格式基本信息", color = ChatBarTheme.colors.primary, style = ChatBarTheme.typography.heading)
+            viewModel.draftError?.let { CbText(it, color = ChatBarTheme.colors.destructive) }
             viewModel.draftSavedAt?.let { savedAt ->
                 CbText(
                     "草稿已保存 ${formatDraftSavedAt(savedAt)}",
@@ -269,6 +277,7 @@ fun FormatCardEditScreen(
             )
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                viewModel.draftError?.let { CbText(it, color = ChatBarTheme.colors.destructive) }
                 CbButton("恢复草稿", viewModel::restoreDraft, modifier = Modifier.fillMaxWidth())
                 CbButton("查看原内容", viewModel::keepOriginal, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
                 CbButton("清除草稿", { viewModel.discardDraft() }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Destructive)
@@ -282,7 +291,10 @@ fun FormatCardEditScreen(
             title = "退出编辑",
             dismissOnClickOutside = false
         ) {
-            CbText("当前修改已自动保存为草稿。", color = ChatBarTheme.colors.mutedForeground)
+            CbText(
+                viewModel.draftError ?: if (viewModel.hasUnsavedDraftChanges) "当前修改尚未保存为草稿。" else "当前修改已保存为草稿。",
+                color = if (viewModel.draftError == null) ChatBarTheme.colors.mutedForeground else ChatBarTheme.colors.destructive
+            )
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CbButton("保存草稿并退出", { viewModel.saveDraftAndExit(onBack) }, modifier = Modifier.fillMaxWidth())
@@ -301,8 +313,8 @@ fun FormatCardEditScreen(
             CbText("草稿创建后，原格式卡已有新改动。请选择覆盖原卡或另存为新格式卡。", color = ChatBarTheme.colors.mutedForeground)
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CbButton("覆盖原卡", { viewModel.saveConflict = false; viewModel.saveFormatCard(onBack, forceOverwrite = true) }, modifier = Modifier.fillMaxWidth())
-                CbButton("另存为新卡", { viewModel.saveConflict = false; viewModel.saveFormatCard(onBack, saveAsNew = true) }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
+                CbButton("覆盖原卡", { viewModel.saveConflict = false; viewModel.saveFormatCard(::finishSave, forceOverwrite = true) }, modifier = Modifier.fillMaxWidth())
+                CbButton("另存为新卡", { viewModel.saveConflict = false; viewModel.saveFormatCard(::finishSave, saveAsNew = true) }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
                 CbButton("取消", { viewModel.saveConflict = false }, modifier = Modifier.fillMaxWidth(), variant = ButtonVariant.Ghost)
             }
         }

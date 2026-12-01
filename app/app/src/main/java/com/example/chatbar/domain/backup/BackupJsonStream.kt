@@ -12,6 +12,7 @@ internal class BackupJsonStream(
     private val input: Reader,
     private var output: Writer,
     private val validationSkeleton: Boolean = false,
+    private val editorDraft: Boolean = false,
     private val validateRecord: (String, String) -> Unit = { _, _ -> },
     private val observeId: (String) -> Unit = {},
     private val checkActive: () -> Unit = {},
@@ -153,6 +154,7 @@ internal class BackupJsonStream(
             }
             '"'.code -> {
                 val resource = !suppressEffects && field != null && BackupDataRegistry.isResourceField(field, ancestors)
+                val modal = !suppressEffects && editorDraft && depth == 1 && field == "openModalState"
                 val identity = !suppressEffects && field == "id" && depth == 1
                 val captureField = !suppressEffects && field in capturedFields
                 val mapped = !suppressEffects && field in mappedFields
@@ -161,7 +163,7 @@ internal class BackupJsonStream(
                 val destination = output
                 val bounded = if (validationSkeleton && !strip && !resource && !identity) BoundedStringWriter() else null
                 if (strip) output = discardWriter else if (bounded != null) output = bounded
-                val text = string(capture = resource || identity || captureField || mapped, observePrefix = !suppressEffects && field == "encodedVibe",
+                val text = string(capture = resource || identity || captureField || mapped || modal, observePrefix = !suppressEffects && field == "encodedVibe",
                     observer = if (suppressEffects) null else observeString(ancestors + listOfNotNull(field)),
                     base64 = validationSkeleton && field == "data" &&
                         ancestors.any { it == "imageResources" || it == "audioResources" })
@@ -171,6 +173,7 @@ internal class BackupJsonStream(
                 if (text.startsWith("chatbar-vibe-file:")) mapPath(text, ancestors + field!!)
                 if (strip) writeString("validation-payload")
                 else if (resource) writeString(mapPath(text, ancestors + field!!))
+                else if (modal) writeString(mapEditorDraftModal(text, mapPath, mapString))
                 else if (identity || captureField || mapped) writeString(if (mapped) mapString(text, ancestors + field!!) else text)
                 else if (bounded != null) {
                     if (bounded.exceeded) writeString("validation-long-text") else output.write(bounded.text.toString())

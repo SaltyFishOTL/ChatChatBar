@@ -80,6 +80,14 @@ class ChatRepository(private val storage: JsonFileStorage) {
         _sessions.value = storage.loadAll(SESSION_TYPE, ChatSession.serializer()).sortedWith(sessionComparator)
     }
 
+    internal suspend fun refreshAfterSaveSlotRecovery(sessionId: String) {
+        messageAppendMutex.withDataAccess {
+            invalidateMessageTimeline(sessionId)
+            messageIndexMutex.withDataAccess { messageIndexes.remove(sessionId) }
+        }
+        sessionSettingsMutex.withDataAccess { refreshSessionCache() }
+    }
+
     private val sessionComparator = compareByDescending<ChatSession> { it.isPinned }
         .thenByDescending { it.lastMessageTime ?: it.createdAt }
 
@@ -244,11 +252,19 @@ class ChatRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun deleteSessionRecord(id: String) {
-        storage.deleteEntity<ChatSession>(SESSION_TYPE, id)
+        deleteSessionRecordWhen(id) { true }
+    }
+
+    internal suspend fun getSessionForDeletion(id: String): ChatSession? =
+        storage.loadEntity(SESSION_TYPE, id, ChatSession.serializer(), requireReadable = true)
+
+    internal suspend fun deleteSessionRecordWhen(id: String, matches: (ChatSession) -> Boolean): Boolean {
+        if (!storage.deleteEntityWhen(SESSION_TYPE, id, ChatSession.serializer(), matches)) return false
         unpersistedTombstones.remove(id)
+        _sessions.value = _sessions.value.filterNot { it.id == id }
         deleteSessionDraft(id)
         deleteScrollPosition(id)
-        _sessions.value = _sessions.value.filterNot { it.id == id }
+        return true
     }
 
     suspend fun pinSession(id: String) {

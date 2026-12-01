@@ -1,21 +1,27 @@
 package com.example.chatbar.domain.backup
 
 import java.io.Closeable
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import com.example.chatbar.domain.chat.SaveSlotRecoveryRequired
 
 /** A process-wide admission barrier. Leases may cross coroutine/thread boundaries. */
 object LocalDataMaintenance {
     private val monitor = Any()
     private var accesses = 0
     private var exclusive = false
+    private val exclusiveOwner = ThreadLocal<Boolean>()
     private val _blocked = MutableStateFlow(false)
     val blocked = _blocked.asStateFlow()
 
-    fun enter(): Closeable {
+    fun enter(): Closeable = checkNotNull(tryEnter()) { "正在迁移本地数据，请完成后重试" }
+
+    internal fun tryEnter(): Closeable? {
         synchronized(monitor) {
-            check(!exclusive) { "正在迁移本地数据，请完成后重试" }
+            if (exclusive && exclusiveOwner.get() != true) return null
             accesses++
         }
         var closed = false
@@ -30,6 +36,19 @@ object LocalDataMaintenance {
     }
 
     inline fun <T> access(block: () -> T): T = enter().use { block() }
+
+    internal suspend fun <T> restoreSessionExclusively(block: suspend () -> T): T {
+        val lease = acquire()
+        var requiresRestart = false
+        try {
+            return withContext(exclusiveOwner.asContextElement(true)) { block() }
+        } catch (error: SaveSlotRecoveryRequired) {
+            requiresRestart = true
+            throw error
+        } finally {
+            if (!requiresRestart) lease.close()
+        }
+    }
 
     suspend fun acquire(): Closeable {
         // Do not cancel existing work. Short writes can drain; long jobs require retry.

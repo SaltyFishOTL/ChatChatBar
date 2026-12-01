@@ -9,6 +9,7 @@ import com.example.chatbar.data.local.entity.FormatCardUserToolConfig
 import com.example.chatbar.data.local.entity.SpeakerTagRename
 import com.example.chatbar.data.local.entity.SpeakerTagRenameTask
 import com.example.chatbar.data.local.entity.WorldBook
+import com.example.chatbar.domain.draft.EditorDraftSnapshots
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -23,6 +24,22 @@ import org.junit.rules.TemporaryFolder
 class EditorDraftRepositoryTest {
     @get:Rule
     val temp = TemporaryFolder()
+
+    @Test fun staleEditorCannotWriteOrDeleteAnotherEditorsDraft() = runTest {
+        val repository = newRepository()
+        val book = WorldBook.create("synthetic")
+        val draft = repository.worldBookDraft(book.id, "first", book, book)
+        val previous = repository.save(draft)
+        val editor = EditorDraftSnapshots().also { it.current = previous }
+        val newer = repository.save(draft.copy(draftSessionId = "second"))
+        assertNull(editor.save(repository, draft, previous))
+        editor.remove(repository, null)
+        assertEquals(newer, repository.getById(newer.id))
+
+        repository.deleteIfUnchanged(newer)
+        assertNull(editor.save(repository, draft, newer))
+        assertNull(repository.getById(newer.id))
+    }
 
     @Test
     fun roundTripUsesSingleNewDraftKey() = runTest {
