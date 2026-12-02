@@ -70,7 +70,6 @@ import com.example.chatbar.domain.memory.MemoryEpisodeBatchPolicy
 import com.example.chatbar.domain.memory.MemoryMaintenanceTrigger
 import com.example.chatbar.domain.memory.MemoryManualMaintenanceKind
 import com.example.chatbar.domain.model.hasConfiguredAuthentication
-import com.example.chatbar.domain.model.isModelAuthenticationConfigured
 import com.example.chatbar.domain.rag.RetrievedKnowledgeCard
 import com.example.chatbar.domain.rag.RetrievalPlan
 import com.example.chatbar.domain.rag.RagSourcePlan
@@ -3366,7 +3365,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             ?: throw ChatRequestConfigurationException(
                 "错误：${configurationStatus.errors.firstOrNull() ?: "未找到可用模型配置"}"
             )
-        if (!isModelAuthenticationConfigured(modelConfig.baseUrl, modelConfig.apiKey, appSettings.allowCleartextModelApi)) {
+        if (!modelConfig.hasConfiguredAuthentication(appSettings)) {
             throw ChatRequestConfigurationException("错误：${configurationStatus.errors.firstOrNull() ?: "API Key 未配置"}")
         }
         return ChatRequestEnvironment(

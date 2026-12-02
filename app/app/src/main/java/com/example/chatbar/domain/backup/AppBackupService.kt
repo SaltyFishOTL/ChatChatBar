@@ -149,7 +149,13 @@ class AppBackupService(
                 val plan = catalog.plan(selection ?: catalog.allSelection())
                 val total = plan.estimate().bytes
                 BackupArchive.ensureSpace(work, Math.multiplyExact(total, 2L))
-                val preferences = BackupPreferenceTransfer.capture(context, plan.selection)
+                val preferences = BackupPreferenceTransfer.capture(context, plan.selection,
+                    llmAccountIds = if (password != null) plan.llmAccountIds else emptySet())
+                val omittedAccounts = plan.llmAccountIds - preferences.llmApiAccounts.map { it.account.id }.toSet()
+                val accountWarnings = if (omittedAccounts.isEmpty()) emptyList() else listOf(
+                    if (password == null) "未启用密码加密，未携带所选模型的对话 API 账户密钥。"
+                    else "有 ${omittedAccounts.size} 个关联账户的密钥不可用，恢复后需重新绑定。"
+                )
                 val validation = BackupEntityValidator.validateTree(context, context.filesDir, exportSelectionOnly = true, selection = plan) {
                     activeCoroutine.ensureActive()
                 }
@@ -182,7 +188,7 @@ class AppBackupService(
                     output.flush()
                 } ?: error("无法写入所选位置")
                 _state.value = AppBackupState(AppBackupPhase.COMPLETE, "所选存档已导出", summary = summary,
-                    warnings = validation.warnings)
+                    warnings = validation.warnings + accountWarnings)
             } finally { work.deleteRecursively() }
         }
     }

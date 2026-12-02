@@ -279,6 +279,43 @@ class LlmApiAccountsTest {
         assertTrue(restored.resolver.effectivePresetApiKey(restored.settings.getAppSettings()).isNotBlank())
     }
 
+    @Test fun `linked named vision and model discovery resolve the same scoped credential`() = runTest {
+        val data = Fixture(temp.newFolder())
+        val external = model("old-gateway", "https://gateway.example/v1", "")
+        data.writeModel(external)
+        data.writeSettings(AppSettings(siliconFlowApiKey = "synthetic-default"))
+        val instance = data.open()
+        val settings = instance.settings.getAppSettings()
+        val migrated = instance.models.getModel(external.id)!!
+        val resolved = instance.resolver.resolveChatConnection(migrated, settings)
+        assertEquals(instance.resolver.auxiliaryChatModel(external.id), resolved)
+        assertEquals("synthetic-default", resolved.apiKey)
+        assertEquals(external.baseUrl, resolved.baseUrl)
+
+        val account = instance.accounts.create("Vision", "https://vision.example/v1/", "synthetic-vision")
+        val visual = model("flash", account.baseUrl, "").copy(
+            isMultimodal = true, selectableForChat = false, requiresExplicitApiKey = true, llmAccountId = account.id
+        )
+        val owner = migrated.copy(visionModelId = visual.id)
+        instance.models.saveModelWithVision(owner, visual)
+        assertEquals("", data.readModel(visual.id)?.apiKey)
+        val reopened = data.open()
+        val vision = reopened.resolver.boundVisionModel(reopened.models.getModel(owner.id)?.visionModelId, settings)
+        assertEquals(account.baseUrl, vision?.baseUrl)
+        assertEquals(account.id, vision?.llmAccountId)
+        assertEquals("synthetic-vision", vision?.apiKey)
+        assertEquals(vision, reopened.resolver.resolveChatConnection(reopened.models.getModel(visual.id)!!, settings))
+        assertFalse(reopened.resolver.availableChatModels(settings).any { it.id == visual.id })
+
+        val editedToAnotherEndpoint = visual.copy(baseUrl = "https://other.example/v1")
+        assertEquals("", instance.resolver.resolveChatConnection(editedToAnotherEndpoint, settings).apiKey)
+        val unboundVisual = visual.copy(baseUrl = SILICON_FLOW_LLM_ENDPOINT, llmAccountId = null)
+        assertEquals("", instance.resolver.resolveChatConnection(unboundVisual, settings).apiKey)
+        assertEquals("synthetic-default", instance.resolver.resolveChatConnection(
+            unboundVisual.copy(requiresExplicitApiKey = false), settings
+        ).apiKey)
+    }
+
     private class Fixture(directory: File) {
         private val context = object : ContextWrapper(null) {
             override fun getFilesDir(): File = directory

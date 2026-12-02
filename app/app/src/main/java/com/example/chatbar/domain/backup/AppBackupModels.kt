@@ -1,5 +1,6 @@
 package com.example.chatbar.domain.backup
 
+import com.example.chatbar.data.local.entity.LlmApiAccount
 import kotlinx.serialization.Serializable
 
 internal val backupJson = kotlinx.serialization.json.Json {
@@ -78,8 +79,13 @@ internal data class BackupPreferences(
     val brushSize: Float = 36f,
     val brushType: String = "Mosaic",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val retainedPreferences: Set<String> = emptySet()
+    val retainedPreferences: Set<String> = emptySet(),
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val llmApiAccounts: List<BackupLlmApiAccount> = emptyList()
 )
+
+@Serializable
+internal class BackupLlmApiAccount(val account: LlmApiAccount, val apiKey: String)
 
 enum class AppBackupPhase {
     IDLE, PREPARING, EXPORTING, VALIDATING, AWAITING_CONFIRMATION, READY_TO_RESTART, COMPLETE, FAILED

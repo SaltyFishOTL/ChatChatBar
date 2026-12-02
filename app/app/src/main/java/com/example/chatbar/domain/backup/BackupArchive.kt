@@ -39,6 +39,7 @@ internal class BackupArchive(
         val counts = linkedMapOf<String, Int>()
         val referencedFiles = linkedMapOf<String, File>()
         val appended = hashSetOf<String>()
+        validateBackupLlmApiAccounts(preferences.llmApiAccounts, encrypted = password != null)
         val payload = AppBackupCodec.encrypting(output, password, if (selection == null) 1 else 2)
         ZipOutputStream(payload).use { zip ->
             zip.setLevel(Deflater.BEST_SPEED)
@@ -147,7 +148,8 @@ internal class BackupArchive(
     ): AppBackupSummary {
         workspace.mkdirs()
         val archive = File(workspace, "payload.zip")
-        AppBackupCodec.decrypting(input, password).use { plain ->
+        var encrypted = false
+        AppBackupCodec.decrypting(input, password) { encrypted = it }.use { plain ->
             archive.outputStream().buffered().use { output ->
                 copy(plain, output, null, "读取存档", workspace.usableSpace - 32L * 1024 * 1024)
             }
@@ -194,6 +196,7 @@ internal class BackupArchive(
             require(hex(MessageDigest.getInstance("SHA-256").digest(preferenceText.toByteArray(Charsets.UTF_8))) ==
                 manifest.preferencesSha256) { "存档偏好与密钥校验失败" }
             val preferences = backupJson.decodeFromString<BackupPreferences>(preferenceText)
+            validateBackupLlmApiAccounts(preferences.llmApiAccounts, encrypted)
             require(preferences.retainedPreferences.isEmpty()) { "存档包含无效的本机偏好指令" }
             preferences.communitySession?.let {
                 kotlinx.serialization.json.Json { ignoreUnknownKeys = true }

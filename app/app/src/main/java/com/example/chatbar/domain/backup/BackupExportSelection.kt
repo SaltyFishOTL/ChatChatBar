@@ -218,7 +218,8 @@ class BackupExportCatalog internal constructor(
         val modelIds = (dependencies("modelId", "imageModelId", "defaultModelId", "defaultImageModelId", "formatRepairModelId", "voiceTagModelId", "aiDesignModelId", "designModelId") +
             (if (chats.isNotEmpty() || selection.studioSettings || selection.moments) sourceSettings?.strings("defaultModelId").orEmpty() +
                 sourceSettings?.strings("defaultImageModelId").orEmpty() else emptySet())).toMutableSet()
-        val storedModels = records.filter { it.type == "model_configs" }.associateBy { it.id }
+        val storedModels = records.filter { it.type == "model_configs" || it.type == "retrieval_model_config" }
+            .sortedBy { it.type == "model_configs" }.associateBy { it.id }
         val dependenciesToVisit = ArrayDeque(modelIds)
         while (dependenciesToVisit.isNotEmpty()) {
             val visual = storedModels[dependenciesToVisit.removeFirst()]?.string("visionModelId")
@@ -294,7 +295,7 @@ class BackupExportCatalog internal constructor(
                 "sourceId", "sourceType", "targetId", "modelId", "imageModelId", "defaultModelId", "defaultImageModelId",
                 "defaultFormatCardId", "formatCardId", "worldBookIds", "boundWorldBookId", "extraWorldBookIds",
                 "formatRepairModelId", "voiceTagModelId", "aiDesignModelId", "designModelId", "visionModelId",
-                "defaultEmbeddingId", "importedCharacterCardId", "fileName")
+                "defaultEmbeddingId", "llmAccountId", "siliconFlowLlmAccountId", "importedCharacterCardId", "fileName")
             val records = BackupDataRegistry.entityFiles(root).map { file ->
                 checkActive()
                 val relative = file.relativeTo(root).invariantSeparatorsPath
@@ -349,6 +350,14 @@ internal class BackupExportPlan(
 ) {
     fun replacement(file: File, fields: List<String>): String? = replacements(recordsByPath.getValue(file.path), fields)
     private val recordsByPath = records.associateBy { it.file.path }
+    val llmAccountIds: Set<String> = records.mapNotNullTo(linkedSetOf()) { record ->
+        when (record.type) {
+            "model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config" ->
+                record.string("llmAccountId")
+            "app_settings" -> record.string("siliconFlowLlmAccountId").takeIf { "siliconFlowApiKey" in selection.globalOptions }
+            else -> null
+        }
+    }
     fun extraFields(file: File): Map<String, String> = additions[file.path].orEmpty()
     fun resourcePath(file: File, path: String, fields: List<String>): String {
         if (recordsByPath.getValue(file.path).type != "novelai_generation_history" || selection.studioHistoryImages ||

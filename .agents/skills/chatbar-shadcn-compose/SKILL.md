@@ -52,6 +52,8 @@ Read [references/shadcn-compose.md](references/shadcn-compose.md) before creatin
 
 ## API Rules
 
+- ModelEditScreen keeps the chat-list visibility control available for vision models after saving and reopening. VisionModelSetupDialog uses the same named account selector and secure input conventions as the model editor.
+
 - World-book list rows use `WorldBookEntryListItem`; their enable switch updates the existing editor draft through `WorldBookEditViewModel.toggleEntry`, while formal persistence still uses Save. The switch owns its touch target independently of the row's edit action.
 
 - Character editor resource bindings use `CharacterResourcePicker` in `CharacterEditScreen.kt`: compact summary buttons open searchable, height-bounded lazy lists; format cards are single-select and world books multi-select. `CharacterEditViewModel` subscribes to both repository flows for live create/edit/delete updates. Missing bindings remain visible for explicit removal rather than silently rewriting the draft.

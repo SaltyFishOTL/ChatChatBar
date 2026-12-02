@@ -193,6 +193,7 @@ fun AppBackupHost(service: AppBackupService, onCloseApp: () -> Unit) {
                 if (!importing && exportContents != null) {
                     CbButton("修改导出清单", { choosing = true }, Modifier.fillMaxWidth(), variant = ButtonVariant.Outline)
                     SettingsSwitch(checked = encrypt, onCheckedChange = { encrypt = it }, label = "密码加密（可选）")
+                    CbText("启用密码加密可随所选模型迁移关联的对话 API 账户密钥。", color = ChatBarTheme.colors.mutedForeground)
                 }
                 if (importing || encrypt && exportContents != null) {
                     CbField(if (importing) "存档密码（加密文件填写）" else "存档密码",

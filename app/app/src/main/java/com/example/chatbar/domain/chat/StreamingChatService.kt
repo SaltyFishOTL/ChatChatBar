@@ -191,10 +191,10 @@ class StreamingChatService(
         .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
         .build()
-    private val accountClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val scopedEndpointClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     private fun requestClient(model: ModelConfig, readTimeoutSeconds: Long? = null): OkHttpClient {
-        val selected = if (model.llmAccountId != null) accountClient else client
+        val selected = if (model.llmAccountId != null || model.requiresExplicitApiKey) scopedEndpointClient else client
         return readTimeoutSeconds?.let { selected.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: selected
     }
 
