@@ -62,15 +62,26 @@ class StoryOutlineRequestTest {
                 id = "fixture", displayName = "fixture", modelName = "fixture",
                 baseUrl = baseUrl, apiKey = "", createdAt = 0L
             )
-            val fork = StoryOutlineFork(
+            val baseFork = StoryOutlineFork(
                 model, main.take(boundary), cacheKey, true, emptyList(), "reply", 0L, "fixture-reply"
-            ).messages()
+            )
+            val rawTone = "\$username 和 {{user}} 联手\$botname\n逐步解开港口之谜"
+            val renderedTone = "玩家 和 玩家 联手角色\n逐步解开港口之谜"
+            val directed = baseFork.withCoreTone(rawTone, ::render)
+            val fork = directed.messages()
             assertEquals(main.take(boundary), fork.take(boundary))
             assertEquals(ChatApiMessage.text("assistant", "fixture-reply"), fork[boundary])
-            assertEquals(ChatApiMessage.text("user", PromptTemplates.storyOutlineDirectorUserPrompt(true)), fork.last())
-            val primary = decode(service.buildRequestBody(main, model, stream = true, experimentalApiMode = false))
+            assertEquals(baseFork.messages().dropLast(1), fork.dropLast(1))
+            assertEquals(renderedTone, directed.coreTone)
+            assertEquals(ChatApiMessage.text("user", PromptTemplates.storyOutlineDirectorUserPrompt(true, renderedTone)), fork.last())
+            assertEquals(cacheKey, directed.promptCacheKey)
+            assertEquals(cacheKey, PromptCacheKeyFactory.cacheKey(fork.take(stable.size)))
+            val primary = decode(service.buildRequestBody(
+                main, model, stream = true, promptCacheKey = cacheKey, experimentalApiMode = false
+            ))
             val director = decode(service.buildRequestBody(
-                fork, model, stream = true, experimentalApiMode = true, storyOutlineRequest = true
+                fork, model, stream = true, promptCacheKey = directed.promptCacheKey,
+                experimentalApiMode = true, storyOutlineRequest = true
             ))
             val primaryMessages = primary.getValue("messages").jsonArray
             val directorMessages = director.getValue("messages").jsonArray
@@ -79,6 +90,12 @@ class StoryOutlineRequestTest {
                 directorMessages.take(boundary).toString().toByteArray(Charsets.UTF_8)
             )
             assertEquals(primary["model"], director["model"])
+            assertEquals(primary["prompt_cache_key"], director["prompt_cache_key"])
+            assertFalse(primaryMessages.toString().contains("逐步解开港口之谜"))
+            assertFalse(directorMessages.dropLast(1).toString().contains("逐步解开港口之谜"))
+            val instruction = directorMessages.last().jsonObject
+            assertEquals("user", instruction.getValue("role").jsonPrimitive.content)
+            assertTrue(instruction.getValue("content").jsonPrimitive.content.contains(renderedTone))
             assertFalse("tools" in director)
             assertFalse("tool_choice" in director)
             for (tail in listOf("fixture-post", "fixture-strong", "fixture-mode-tail")) {

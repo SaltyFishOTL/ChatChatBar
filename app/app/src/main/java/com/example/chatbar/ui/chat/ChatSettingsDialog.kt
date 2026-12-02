@@ -29,12 +29,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,6 +110,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -169,6 +173,7 @@ fun ChatSettingsDialog(
 
     var fullscreenField by remember { mutableStateOf<Pair<String, String>?>(null) }
     var fullscreenOnChange by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    var fullscreenConfirmIcon by remember { mutableStateOf(AppIcons.Check) }
 
     val backgroundPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { viewModel.copyUriToLocalFile(it) { path -> background = path } }
@@ -268,6 +273,7 @@ fun ChatSettingsDialog(
     fun openFullscreen(title: String, text: String, onChange: (String) -> Unit) {
         fullscreenField = title to text
         fullscreenOnChange = onChange
+        fullscreenConfirmIcon = AppIcons.Check
     }
 
     fun closeFullscreen() {
@@ -416,6 +422,11 @@ fun ChatSettingsDialog(
                             storyOutlineError = storyOutlineError,
                             renderSessionText = ::renderSessionText,
                             onEnableOutline = viewModel::setStoryOutlineEnabled,
+                            onUpdateCoreTone = viewModel::setStoryOutlineCoreTone,
+                            onOpenCoreToneEditor = { draft, save ->
+                                openFullscreen("编辑核心基调", draft, save)
+                                fullscreenConfirmIcon = AppIcons.Save
+                            },
                             onRerunOutline = viewModel::rerunStoryOutline,
                             onCancelOutline = viewModel::cancelStoryOutline,
                             onEditOutline = viewModel::editStoryOutline,
@@ -515,7 +526,8 @@ fun ChatSettingsDialog(
                         fullscreenField = title to newValue
                     },
                     visible = true,
-                    onDismiss = ::closeFullscreen
+                    onDismiss = ::closeFullscreen,
+                    confirmIcon = fullscreenConfirmIcon
                 )
             }
             ragEditor?.let { editor ->
@@ -830,6 +842,8 @@ private fun LongTermMemoryContent(
     storyOutlineError: String?,
     renderSessionText: (String) -> String,
     onEnableOutline: (Boolean) -> Unit,
+    onUpdateCoreTone: (String, (Boolean) -> Unit) -> Unit,
+    onOpenCoreToneEditor: (String, (String) -> Unit) -> Unit,
     onRerunOutline: () -> Unit,
     onCancelOutline: () -> Unit,
     onEditOutline: (String) -> Unit,
@@ -1025,10 +1039,12 @@ private fun LongTermMemoryContent(
                     onEditHead
                 )
                 MemorySettingsPage.OUTLINE -> if (session != null) {
-                    StoryOutlinePage(
-                        session, storyOutlineError, onEnableOutline, onRerunOutline,
-                        onCancelOutline, onEditOutline, onClearOutline
-                    )
+                    key(session.id) {
+                        StoryOutlinePage(
+                            session, storyOutlineError, onEnableOutline, onUpdateCoreTone,
+                            onOpenCoreToneEditor, onRerunOutline, onCancelOutline, onEditOutline, onClearOutline
+                        )
+                    }
                 }
                 MemorySettingsPage.EPISODE, MemorySettingsPage.ARC, MemorySettingsPage.ERA -> {
                     val tier = checkNotNull(activePage.tier)
@@ -1080,6 +1096,8 @@ private fun StoryOutlinePage(
     session: ChatSession,
     actionError: String?,
     onEnabled: (Boolean) -> Unit,
+    onUpdateCoreTone: (String, (Boolean) -> Unit) -> Unit,
+    onOpenCoreToneEditor: (String, (String) -> Unit) -> Unit,
     onRerun: () -> Unit,
     onCancel: () -> Unit,
     onEdit: (String) -> Unit,
@@ -1090,6 +1108,44 @@ private fun StoryOutlinePage(
     val running = outline?.status == StoryOutlineStatus.UPDATING
     var draft by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
+    var coreToneDraft by remember { mutableStateOf(session.storyOutlineCoreTone) }
+    var savedCoreTone by remember { mutableStateOf(session.storyOutlineCoreTone) }
+    var pendingCoreToneSave by remember { mutableStateOf<Pair<String, Any>?>(null) }
+    val updateCoreTone by rememberUpdatedState(onUpdateCoreTone)
+
+    fun flushCoreTone(afterSave: (() -> Unit)? = null) {
+        val normalized = coreToneDraft.trim()
+        val pending = pendingCoreToneSave
+        if (normalized == (pending?.first ?: savedCoreTone) && (afterSave == null || pending == null)) {
+            afterSave?.invoke()
+            return
+        }
+        val request = normalized to Any()
+        pendingCoreToneSave = request
+        updateCoreTone(normalized) { saved ->
+            if (pendingCoreToneSave === request) {
+                if (saved) savedCoreTone = normalized
+                pendingCoreToneSave = null
+            }
+            if (saved) afterSave?.invoke()
+        }
+    }
+
+    LaunchedEffect(session.storyOutlineCoreTone) {
+        if (pendingCoreToneSave == null) {
+            val stored = session.storyOutlineCoreTone
+            if (stored != savedCoreTone && coreToneDraft.trim() == savedCoreTone) coreToneDraft = stored
+            savedCoreTone = stored
+        }
+    }
+    LaunchedEffect(coreToneDraft) {
+        delay(400)
+        flushCoreTone()
+    }
+    DisposableEffect(Unit) {
+        onDispose { flushCoreTone() }
+    }
+
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1110,18 +1166,43 @@ private fun StoryOutlinePage(
                 else "已进行 $turns/$STORY_OUTLINE_ROLL_INTERVAL 轮"
             CbText("$status · $progress", style = ChatBarTheme.typography.caption)
         }
-        (actionError ?: outline?.lastError)?.let { CbText(it, style = ChatBarTheme.typography.caption) }
+        (actionError ?: outline?.lastError)?.let {
+            CbText(it, color = ChatBarTheme.colors.destructive, style = ChatBarTheme.typography.caption)
+        }
+        CbField(
+            label = "核心基调",
+            description = "留空按剧情自然推演；填写后将围绕此主轴循序推进",
+            onFullscreenEdit = if (session.storyOutlineEnabled) {
+                {
+                    onOpenCoreToneEditor(coreToneDraft) { text ->
+                        coreToneDraft = text
+                        flushCoreTone()
+                    }
+                }
+            } else null
+        ) {
+            CbInput(
+                value = coreToneDraft,
+                onValueChange = { coreToneDraft = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = "例如：勇者之路逐个击败魔王爪牙，或逐步与众人升温关系…",
+                enabled = session.storyOutlineEnabled,
+                singleLine = false,
+                minLines = 2,
+                maxLines = 4
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CbButton(
                 if (running) "取消推演" else "立即重演",
-                if (running) onCancel else onRerun,
+                if (running) onCancel else ({ flushCoreTone(onRerun) }),
                 enabled = running || session.storyOutlineEnabled
             )
             CbButton("编辑", { draft = content }, variant = ButtonVariant.Outline)
             CbButton("清空", { confirmClear = true }, enabled = content.isNotBlank(), variant = ButtonVariant.Outline)
         }
         MemoryReadOnlyCard(
-            if (outline?.isUserEdited == true) "剧情大纲 · 手动编辑" else "剧情大纲",
+            if (outline?.isUserEdited == true) "当前大纲 · 手动编辑" else "当前大纲",
             content.ifBlank { "完整回复后自动推演。也可立即重演或手动编辑。" }
         )
     }
@@ -1148,7 +1229,7 @@ private fun StoryOutlinePage(
                 })
             }
         ) {
-            CbText("将删除已保存的大纲。启用时，下一次完整回复后会重新推演。")
+            CbText("仅清空当前推演大纲，保留核心基调。启用时，下一次完整回复后会重新推演。")
         }
     }
 }

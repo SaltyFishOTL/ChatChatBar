@@ -22,13 +22,19 @@ class StoryOutlineCoordinator(
 ) {
     private val jobs = SessionScopedJobRegistry(scope)
 
-    internal suspend fun onReply(sessionId: String, fork: StoryOutlineFork) {
+    internal suspend fun onReply(
+        sessionId: String,
+        fork: StoryOutlineFork,
+        renderSessionText: (String) -> String
+    ) {
         try {
             val outline = repository.mutateStoryOutline(sessionId, fork.historyRevision) {
                 (it ?: StoryOutlineState()).advanceCompletedReply()
             }
             if (outline?.shouldGenerate() == true) {
-                launch(sessionId, fork.historyRevision) { fork.model to { fork } }
+                launch(sessionId, fork.historyRevision) {
+                    fork.model to { coreTone -> fork.withCoreTone(coreTone, renderSessionText) }
+                }
             }
         } catch (error: CancellationException) {
             throw error
@@ -39,7 +45,7 @@ class StoryOutlineCoordinator(
 
     internal fun rerun(
         sessionId: String,
-        prepare: suspend (Long) -> Pair<ModelConfig, suspend () -> StoryOutlineFork>
+        prepare: suspend (Long) -> Pair<ModelConfig, suspend (String) -> StoryOutlineFork>
     ) {
         launch(sessionId, expectedHistoryRevision = null, prepare)
     }
@@ -53,10 +59,11 @@ class StoryOutlineCoordinator(
     private fun launch(
         sessionId: String,
         expectedHistoryRevision: Long?,
-        prepare: suspend (Long) -> Pair<ModelConfig, suspend () -> StoryOutlineFork>
+        prepare: suspend (Long) -> Pair<ModelConfig, suspend (String) -> StoryOutlineFork>
     ) {
         jobs.launch(sessionId, replaceRunning = true) {
             var updating: StoryOutlineState? = null
+            var requestCoreTone: String? = null
             try {
                 val revision = expectedHistoryRevision ?: repository.storyOutlineHistoryRevision(sessionId)
                 withContext(NonCancellable) {
@@ -68,7 +75,10 @@ class StoryOutlineCoordinator(
                 val (model, buildFork) = prepare(revision)
                 val requireValidatedInternet = !model.baseUrl.trim().startsWith("http://", ignoreCase = true)
                 val (fork, content) = AiBackgroundWorkManager.run(sessionId, requireValidatedInternet) {
-                    val fork = buildFork()
+                    val session = repository.getSession(sessionId) ?: error("会话已不存在")
+                    val coreTone = session.storyOutlineCoreTone
+                    requestCoreTone = coreTone
+                    val fork = buildFork(coreTone)
                     check(fork.historyRevision == repository.storyOutlineHistoryRevision(sessionId)) {
                         "推演期间聊天记录已变化"
                     }
@@ -82,7 +92,7 @@ class StoryOutlineCoordinator(
                     fork to content
                 }
                 currentCoroutineContext().ensureActive()
-                repository.mutateStoryOutline(sessionId, fork.historyRevision) { current ->
+                repository.mutateStoryOutline(sessionId, fork.historyRevision, expectedCoreTone = requestCoreTone) { current ->
                     if (!current.belongsTo(updating)) current else StoryOutlineState(
                         content = content,
                         updatedAt = System.currentTimeMillis(),
@@ -94,7 +104,7 @@ class StoryOutlineCoordinator(
             } catch (error: Exception) {
                 Log.w(TAG, "Story outline request failed", error)
                 try {
-                    repository.mutateStoryOutline(sessionId) { current ->
+                    repository.mutateStoryOutline(sessionId, expectedCoreTone = requestCoreTone) { current ->
                         if (current.belongsTo(updating)) current?.failed(error.message ?: "推演失败") else current
                     }
                 } catch (storageError: Exception) {
@@ -115,7 +125,8 @@ class StoryOutlineCoordinator(
     }
 
     private fun StoryOutlineState?.belongsTo(updating: StoryOutlineState?): Boolean =
-        this != null && updating != null && copy(turnsSinceUpdate = updating.turnsSinceUpdate) == updating
+        this != null && updating != null &&
+            copy(turnsSinceUpdate = updating.turnsSinceUpdate, stale = updating.stale) == updating
 
     private companion object {
         const val TAG = "StoryOutline"

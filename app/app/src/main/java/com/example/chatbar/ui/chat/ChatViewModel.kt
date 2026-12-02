@@ -2741,6 +2741,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     private val recentStoryOutlineFork = AtomicReference<RecentStoryOutlineFork?>()
     private val storyOutlineCoordinator get() = ChatBarApp.instance.storyOutlineCoordinator
+    private val storyOutlineCoreToneSaveMutex = Mutex()
 
     private fun rememberStoryOutlineFork(fork: StoryOutlineFork, outlineContent: String?) {
         val publishedAt = android.os.SystemClock.elapsedRealtime()
@@ -2756,7 +2757,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         storyOutlineCoordinator.rerun(sessionId) { revision ->
             val session = chatRepository.getSession(sessionId) ?: error("会话已不存在")
             val environment = chatRequestEnvironment(session)
-            val buildFork: suspend () -> StoryOutlineFork = {
+            val buildFork: suspend (String) -> StoryOutlineFork = { coreTone ->
                 val (latest, latestAssistant) = chatRepository.latestStoryOutlineMessages(sessionId)
                 val cached = recentStoryOutlineFork.get()?.let { recent ->
                     recent.fork.takeIf {
@@ -2767,7 +2768,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                             recent.outlineContent == session.storyOutline?.content
                     }
                 }
-                cached ?: buildManualStoryOutlineFork(environment, latest, latestAssistant, revision)
+                val fork = cached ?: buildManualStoryOutlineFork(environment, latest, latestAssistant, revision)
+                fork.withCoreTone(coreTone, environment.renderSessionText)
             }
             environment.modelConfig to buildFork
         }
@@ -2811,6 +2813,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         chatRepository.setStoryOutlineEnabled(sessionId, enabled)
     }
 
+    fun setStoryOutlineCoreTone(coreTone: String, onComplete: (Boolean) -> Unit) =
+        storyOutlineUiAction(persistAfterClose = true, onComplete = onComplete) {
+            storyOutlineCoreToneSaveMutex.withLock {
+                chatRepository.setStoryOutlineCoreTone(sessionId, coreTone)
+            }
+        }
+
     fun editStoryOutline(content: String) = storyOutlineUiAction {
         storyOutlineCoordinator.cancel(sessionId)
         val (_, assistant) = chatRepository.latestStoryOutlineMessages(sessionId)
@@ -2830,17 +2839,25 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         chatRepository.mutateStoryOutline(sessionId) { null }
     }
 
-    private fun storyOutlineUiAction(block: suspend () -> Unit) {
-        viewModelScope.launch {
+    private fun storyOutlineUiAction(
+        persistAfterClose: Boolean = false,
+        onComplete: (Boolean) -> Unit = {},
+        block: suspend () -> Unit
+    ) {
+        val scope = if (persistAfterClose) ChatBarApp.instance.applicationScope else viewModelScope
+        scope.launch(Dispatchers.Main.immediate) {
             _storyOutlineUiError.value = null
-            try {
+            val saved = try {
                 block()
+                true
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 Log.w(CHAT_VIEW_MODEL_TAG, "Story outline settings update failed", error)
                 _storyOutlineUiError.value = error.message ?: "剧情大纲保存失败"
+                false
             }
+            onComplete(saved)
         }
     }
 
@@ -3131,7 +3148,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                         revision, persistedAssistantMessage.displayContent
                                     )
                                     rememberStoryOutlineFork(fork, outlineSnapshot.content)
-                                    storyOutlineCoordinator.onReply(sessionId, fork)
+                                    storyOutlineCoordinator.onReply(sessionId, fork, renderSessionText)
                                 }
                                 if (!automaticImageHandled &&
                                     chatRepository.getSession(sessionId)?.automaticImageGenerationEnabled == true
@@ -4623,6 +4640,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         var committed = false
         try {
             narrativeModeSaveMutex.withLock { }
+            storyOutlineCoreToneSaveMutex.withLock { }
             val memorySnapshot = longTermMemoryService.snapshot(sessionId)
             val curSession = chatRepository.getSession(sessionId) ?: error("当前会话尚未加载")
             val voiceSnapshot = if (includeAudio) voiceMessageRepository.snapshotForSaveSlot(sessionId) else null
@@ -4647,6 +4665,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 narrativeMode = curSession.narrativeMode,
                 storyOutlineEnabled = curSession.storyOutlineEnabled,
                 storyOutline = curSession.storyOutline?.withoutRunningTask(),
+                storyOutlineCoreTone = curSession.storyOutlineCoreTone,
                 chatBackground = curSession.chatBackground,
                 characterParticipation = curSession.characterParticipation,
                 autoPauseAbsentPeople = curSession.autoPauseAbsentPeople,
@@ -4737,6 +4756,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 try {
                     _saveSlotOperation.value = SaveSlotOperationState(true, "正在读取存档…", true, restoring = true)
                     narrativeModeSaveMutex.withLock { }
+                    storyOutlineCoreToneSaveMutex.withLock { }
                     storyOutlineCoordinator.cancelAndJoin(sessionId)
                     recentStoryOutlineFork.set(null)
                     fishAudioCoordinator.cancelAndJoinForSession(sessionId)
@@ -4870,6 +4890,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             narrativeMode = slot.narrativeMode,
             storyOutlineEnabled = slot.storyOutlineEnabled,
             storyOutline = slot.storyOutline?.withoutRunningTask(),
+            storyOutlineCoreTone = slot.storyOutlineCoreTone,
             chatBackground = background,
             characterParticipation = slot.characterParticipation,
             autoPauseAbsentPeople = slot.autoPauseAbsentPeople,

@@ -132,6 +132,7 @@ fun CbInput(
     inputTransformation: InputTransformation? = null,
     outputTransformation: OutputTransformation? = null,
     secure: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
     onFocusChanged: ((Boolean) -> Unit)? = null
 ) {
     val state = rememberControlledTextFieldState(value, onValueChange, saveable = !secure)
@@ -142,13 +143,14 @@ fun CbInput(
         enabled = enabled,
         singleLine = singleLine,
         minLines = minLines,
+        maxLines = maxLines,
         expand = expand,
         isError = isError,
         keyboardOptions = keyboardOptions,
         inputTransformation = inputTransformation,
         outputTransformation = outputTransformation,
         secure = secure,
-        fixedMultilineHeight = 150.dp,
+        fixedMultilineHeight = if (maxLines == Int.MAX_VALUE) 150.dp else null,
         onFocusChanged = onFocusChanged
     )
 }
@@ -298,7 +300,8 @@ private fun StateBasedCbInput(
     fixedMultilineHeight: androidx.compose.ui.unit.Dp?,
     onFocusChanged: ((Boolean) -> Unit)?,
     textStyle: TextStyle? = null,
-    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int) -> Unit)? = null
+    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int) -> Unit)? = null,
+    maxLines: Int = Int.MAX_VALUE
 ) {
     val colors = ChatBarTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -371,7 +374,7 @@ private fun StateBasedCbInput(
                 lineLimits = if (singleLine) {
                     TextFieldLineLimits.SingleLine
                 } else {
-                    TextFieldLineLimits.MultiLine(minHeightInLines = minLines)
+                    TextFieldLineLimits.MultiLine(minHeightInLines = minLines, maxHeightInLines = maxLines)
                 },
                 decorator = decorator
             )

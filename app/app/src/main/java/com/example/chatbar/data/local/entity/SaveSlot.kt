@@ -32,6 +32,7 @@ data class SaveSlot(
     val narrativeMode: ChatNarrativeMode = ChatNarrativeMode.FOCUS,
     val storyOutlineEnabled: Boolean = true,
     val storyOutline: StoryOutlineState? = null,
+    val storyOutlineCoreTone: String = "",
     val chatBackground: String? = null,
     val audiobookModeEnabled: Boolean? = null,
     val voiceLanguage: String? = null,

@@ -59,6 +59,7 @@ class SaveSlotSerializationTest {
         assertEquals(300, slot.replyLength)
         assertTrue(slot.storyOutlineEnabled)
         assertNull(slot.storyOutline)
+        assertEquals("", slot.storyOutlineCoreTone)
     }
 
     @Test
@@ -70,19 +71,24 @@ class SaveSlotSerializationTest {
         val session = json.decodeFromString(ChatSession.serializer(), oldSession)
         assertTrue(session.storyOutlineEnabled)
         assertNull(session.storyOutline)
+        assertEquals("", session.storyOutlineCoreTone)
         val outline = StoryOutlineState("draft", 3, "reply", 2, StoryOutlineStatus.UPDATING, isUserEdited = true)
-        val source = session.copy(storyOutlineEnabled = false, storyOutline = outline)
+        val coreTone = "\$username 重访旧港\n和 {{user}} 寻找\$botname"
+        val source = session.copy(storyOutlineEnabled = false, storyOutline = outline, storyOutlineCoreTone = coreTone)
         assertEquals(source, json.decodeFromString(ChatSession.serializer(), json.encodeToString(ChatSession.serializer(), source)))
         val copyPolicy = SessionCopyPolicy("copy", setOf("reply"))
         val duplicate = copyPolicy.session(source, "copy", "copy", 4L)
         assertEquals(false, duplicate.storyOutlineEnabled)
+        assertEquals(coreTone, duplicate.storyOutlineCoreTone)
         assertEquals(outline.copy(status = StoryOutlineStatus.IDLE, basedOnMessageId = copyPolicy.messageId("reply")), duplicate.storyOutline)
         val saved = SaveSlot.create(session.id, "archive").copy(
-            storyOutlineEnabled = source.storyOutlineEnabled, storyOutline = outline.withoutRunningTask()
+            storyOutlineEnabled = source.storyOutlineEnabled, storyOutline = outline.withoutRunningTask(),
+            storyOutlineCoreTone = coreTone
         )
         val exported = ByteArrayOutputStream().also { SaveSlotJsonTransfer.write(saved, it) }
         val imported = SaveSlotJsonTransfer.read(exported.toByteArray().inputStream())
         assertEquals(false, imported.storyOutlineEnabled)
+        assertEquals(coreTone, imported.storyOutlineCoreTone)
         assertEquals(outline.withoutRunningTask(), imported.storyOutline)
     }
 

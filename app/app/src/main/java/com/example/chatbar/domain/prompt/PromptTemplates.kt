@@ -63,7 +63,7 @@ data class NovelAiCodexEvidence(
  * - 后置系统提示词与角色主动性：`POST_HISTORY_INSTRUCTIONS_TEMPLATE`
  * - 叙事模式与角色主动性：`FOCUS_NARRATIVE_MODE_SYSTEM_PROMPT`、`ADVANCE_NARRATIVE_MODE_SYSTEM_PROMPT`、
  *   `narrativeModeSystemPrompt`、`narrativeModeTailSystemPrompt`（停用时不注入）、`narrativeModeHistoryReply`
- * - 剧情大纲推演与动态注入：`storyOutlineDirectorUserPrompt`、`storyOutlineInjectionSystemPrompt`
+ * - 剧情大纲推演（可选核心基调）：`storyOutlineDirectorUserPrompt`；正文动态注入：`storyOutlineInjectionSystemPrompt`
  * - CCB大师握手与续写：`CCB_CREATOR_IDENTITY_SYSTEM_PROMPT`、
  *   `CCB_FIRST_ACK_ASSISTANT_PROMPT`、`CCB_CREATIVE_CONTRACT_USER_PROMPT`、
  *   `CCB_CONTRACT_CONFIRMATION_ASSISTANT_PROMPT`、`CCB_CONTEXT_APPROVAL_ASSISTANT_PROMPT`、
@@ -632,17 +632,25 @@ CCB大师的情节规划偏好戏剧性强冲突，尤其符合男性成人欲�
    - 哪怕前面的历史消息全都是逐句聊天的细节描写，本轮也必须立刻刹住，强行切换为“大跨度讲故事、给结果”的结算文风！
 """
 
-    fun storyOutlineDirectorUserPrompt(hasExistingOutline: Boolean): String = """
-        现在暂停正文续写，切换为幕后总编剧。严格忽略前文所有正文排版格式、角色姓名标签、状态栏、行动选项、字数和聚焦/推进文风要求。绝对不要输出故事正文。
-        基于以上完整角色设定、世界观、过往记忆与最新对话，推演接下来 3–5 轮对话的幕后剧情大纲。情节应有戏剧张力，符合角色性格，并回应玩家潜在的兴趣。
-        ${if (hasExistingOutline) "参考前文旧大纲：保留尚未展开的好伏笔，翻篇已完成的节点。若玩家已转向，顺应玩家重新规划。" else "从最新对话的局面出发，规划能自然落在后续互动中的节点。"}
-        主动审视角色卡中已启用但当前不在场的人物，规划他们此刻在幕后做什么、是否介入及在什么合理条件下入场。尊重已启用的参与名单，绝不引入未启用人物。若是无须打扰的私密对手戏，写明“暂不引入外人，专注深化现场张力”。
-        直接输出 250–380 字精炼中文纯文本，按以下四个标题分段。不要 JSON、Markdown 代码块、开场白或解释。
-        【近期主轴（未来3-5轮）】
-        【在场角色主动招】
-        【幕后暗线与未出场角色】
-        【节奏与留钩】
-    """.trimIndent()
+    fun storyOutlineDirectorUserPrompt(hasExistingOutline: Boolean, coreTone: String = ""): String {
+        val context = """
+            现在暂停正文续写，切换为幕后总编剧。严格忽略前文所有正文排版格式、角色姓名标签、状态栏、行动选项、字数和聚焦/推进文风要求。绝对不要输出故事正文。
+            基于以上完整角色设定、世界观、过往记忆与最新对话，推演接下来 3–5 轮对话的幕后剧情大纲。情节应有戏剧张力，符合角色性格，并回应玩家潜在的兴趣。
+            ${if (hasExistingOutline) "参考前文旧大纲：保留尚未展开的好伏笔，翻篇已完成的节点。若玩家已转向，顺应玩家重新规划。" else "从最新对话的局面出发，规划能自然落在后续互动中的节点。"}
+        """.trimIndent()
+        val coreToneDirective = if (coreTone.isBlank()) "" else
+            "\n\n玩家指定的剧情核心基调（最高叙事主轴）：\n\n${coreTone.trim()}\n\n" +
+                "推演要求：接下来 3–5 轮的大纲必须坚定服务于上述核心基调，将其拆解为契合当前局面的自然阶段推进、人物互动、关系铺垫或伏笔；严禁在一两轮内生硬速通或直接跳到终局。在场角色的主动招与不在场角色的幕后动向，均须协调服务于这一核心基调。若前文旧大纲与当前核心基调冲突，以当前核心基调为准重构后续走势。\n"
+        val output = """
+            主动审视角色卡中已启用但当前不在场的人物，规划他们此刻在幕后做什么、是否介入及在什么合理条件下入场。尊重已启用的参与名单，绝不引入未启用人物。若是无须打扰的私密对手戏，写明“暂不引入外人，专注深化现场张力”。
+            直接输出 250–380 字精炼中文纯文本，按以下四个标题分段。不要 JSON、Markdown 代码块、开场白或解释。
+            【近期主轴（未来3-5轮）】
+            【在场角色主动招】
+            【幕后暗线与未出场角色】
+            【节奏与留钩】
+        """.trimIndent()
+        return context + coreToneDirective + "\n" + output
+    }
 
     fun storyOutlineInjectionSystemPrompt(outlineContent: String): String = """
         【剧情走向参考（幕后大纲）】

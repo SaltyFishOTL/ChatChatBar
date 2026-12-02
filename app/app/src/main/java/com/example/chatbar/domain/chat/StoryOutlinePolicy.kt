@@ -27,12 +27,16 @@ internal data class StoryOutlineFork(
     val ragDebugLogs: List<String>,
     val basedOnMessageId: String?,
     val historyRevision: Long,
-    val finalAssistantReply: String? = null
+    val finalAssistantReply: String? = null,
+    val coreTone: String = ""
 ) {
+    fun withCoreTone(coreTone: String, renderSessionText: (String) -> String): StoryOutlineFork =
+        copy(coreTone = renderSessionText(coreTone))
+
     fun messages(): List<ChatApiMessage> = buildList {
         addAll(directorForkPrefix)
         finalAssistantReply?.let { add(ChatApiMessage.text("assistant", it)) }
-        add(ChatApiMessage.text("user", PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline)))
+        add(ChatApiMessage.text("user", PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline, coreTone)))
     }
 }
 

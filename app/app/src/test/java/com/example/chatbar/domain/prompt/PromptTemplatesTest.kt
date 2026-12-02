@@ -2,6 +2,8 @@ package com.example.chatbar.domain.prompt
 
 import com.example.chatbar.domain.image.NovelAiImageModel
 import java.io.File
+import java.security.MessageDigest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,6 +27,7 @@ class PromptTemplatesTest {
         val source = listOf(File(suffix), File("app/$suffix"), File("app/app/$suffix")).first(File::isFile)
         val directory = source.readText(Charsets.UTF_8).substringBefore("object PromptTemplates")
         assertTrue(directory.contains("AI 提示词目录"))
+        assertTrue(directory.lineSequence().any { "核心基调" in it && "`storyOutlineDirectorUserPrompt`" in it })
         for (symbol in listOf(
             "FOCUS_NARRATIVE_MODE_SYSTEM_PROMPT", "ADVANCE_NARRATIVE_MODE_SYSTEM_PROMPT",
             "POST_HISTORY_INSTRUCTIONS_TEMPLATE", "storyOutlineDirectorUserPrompt", "storyOutlineInjectionSystemPrompt"
@@ -37,6 +40,44 @@ class PromptTemplatesTest {
         assertTrue(director.contains("未启用人物"))
         assertTrue(director.contains("旧大纲"))
         assertFalse(PromptTemplates.storyOutlineDirectorUserPrompt(false).contains("旧大纲"))
+    }
+
+    @Test
+    fun blankCoreTonePreservesBothOriginalDirectorPromptsByteForByte() {
+        // SHA-256 of the UTF-8 director prompts before core tone was added.
+        val originals = mapOf(
+            true to "bd1fbd18e845260d8933316a2d1aee74b841e25336e07c2349135539d27f36c5",
+            false to "c02de48b0bdee4ef2ccf3af072a38d4a5cdbe2f46c29d2219a14590949cc287c"
+        )
+        for ((hasExistingOutline, expectedHash) in originals) {
+            val omitted = PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline)
+            for (prompt in listOf(
+                omitted,
+                PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline, ""),
+                PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline, " \t\n ")
+            )) {
+                val hash = MessageDigest.getInstance("SHA-256")
+                    .digest(prompt.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+                assertEquals(expectedHash, hash)
+            }
+        }
+    }
+
+    @Test
+    fun coreToneAddsAStagedDirectionBeforeTheOutputContract() {
+        val tone = "先修复旧港\n  再逐步争取盟友"
+        for (hasExistingOutline in listOf(true, false)) {
+            val original = PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline).lines()
+            val directed = PromptTemplates.storyOutlineDirectorUserPrompt(hasExistingOutline, " \n$tone\n ")
+            val inserted = directed.substringAfter(original[2]).substringBefore(original[3])
+            assertTrue(inserted.contains("\n\n$tone\n\n"))
+            assertTrue(inserted.contains("3–5 轮"))
+            assertTrue(inserted.contains("阶段推进"))
+            assertTrue(inserted.contains("严禁在一两轮内"))
+            assertTrue(inserted.contains("以当前核心基调为准"))
+            assertTrue(directed.endsWith(original.drop(3).joinToString("\n")))
+        }
     }
 
     @Test

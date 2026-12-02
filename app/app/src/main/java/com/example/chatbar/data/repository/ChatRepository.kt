@@ -145,6 +145,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
                     narrativeMode = latest.narrativeMode,
                     storyOutlineEnabled = latest.storyOutlineEnabled,
                     storyOutline = latest.storyOutline,
+                    storyOutlineCoreTone = latest.storyOutlineCoreTone,
                     characterParticipation = latest.characterParticipation,
                     autoPauseAbsentPeople = latest.autoPauseAbsentPeople,
                     sourceTurnTombstones = latest.sourceTurnTombstones,
@@ -168,6 +169,21 @@ class ChatRepository(private val storage: JsonFileStorage) {
             }
         }
 
+    suspend fun setStoryOutlineCoreTone(sessionId: String, coreTone: String) =
+        sessionSettingsMutex.withDataAccess {
+            val latest = getSession(sessionId) ?: error("会话已不存在")
+            val normalized = coreTone.trim()
+            if (normalized == latest.storyOutlineCoreTone) return@withDataAccess
+            val outline = latest.storyOutline
+            updateSessionLocked(
+                latest.copy(
+                    storyOutlineCoreTone = normalized,
+                    storyOutline = if (outline?.content?.isNotBlank() == true) outline.copy(stale = true) else outline
+                ),
+                refreshAll = false
+            )
+        }
+
     internal suspend fun storyOutlineHistoryRevision(sessionId: String): Long =
         messageAppendMutex.withDataAccess { storyOutlineHistoryRevisions[sessionId] ?: 0L }
 
@@ -182,19 +198,22 @@ class ChatRepository(private val storage: JsonFileStorage) {
     internal suspend fun mutateStoryOutline(
         sessionId: String,
         expectedHistoryRevision: Long? = null,
+        expectedCoreTone: String? = null,
         change: (StoryOutlineState?) -> StoryOutlineState?
     ): StoryOutlineState? = messageAppendMutex.withDataAccess {
         if (expectedHistoryRevision != null &&
             expectedHistoryRevision != (storyOutlineHistoryRevisions[sessionId] ?: 0L)
         ) return@withDataAccess null
-        updateStoryOutlineLocked(sessionId, change)
+        updateStoryOutlineLocked(sessionId, expectedCoreTone, change)
     }
 
     private suspend fun updateStoryOutlineLocked(
         sessionId: String,
+        expectedCoreTone: String? = null,
         change: suspend (StoryOutlineState?) -> StoryOutlineState?
     ): StoryOutlineState? = sessionSettingsMutex.withDataAccess {
         val session = getSession(sessionId) ?: return@withDataAccess null
+        if (expectedCoreTone != null && expectedCoreTone != session.storyOutlineCoreTone) return@withDataAccess null
         val updated = change(session.storyOutline)
         if (updated != session.storyOutline) {
             updateSessionLocked(session.copy(storyOutline = updated), refreshAll = false)

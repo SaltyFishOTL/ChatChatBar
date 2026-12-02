@@ -168,7 +168,9 @@ class BackupMergeEngineTest {
         message(local, "message", "session", "旧内容", originalImage.path)
         val source = temporary.newFolder()
         card(source, "card")
-        session(source, "session", "card")
+        val coreTone = "\$username 重建旧港\n再与盟友逐步和解"
+        val incomingSession = ChatSession.create("card", "会话").copy(id = "session", storyOutlineCoreTone = coreTone)
+        write(source, "entities/chat_sessions/session.json", backupJson.encodeToString(incomingSession))
         val image = asset(source, "images/generated/session/picture.png", 2)
         message(source, "message", "session", "新内容 ${image.path}", image.path)
         val audio = asset(source, "audio/generated/session/voice.mp3", 7)
@@ -202,6 +204,7 @@ class BackupMergeEngineTest {
         val copied = records<ChatSession>(staged, "chat_sessions").single { it.id != "session" }
         assertEquals(1, preview.counts["chat_sessions"]!!.copies)
         assertTrue(copied.displayTitleOverride!!.contains("副本"))
+        assertEquals(coreTone, copied.storyOutlineCoreTone)
         val copiedMessage = records<ChatMessage>(staged, "chat_messages").single { it.sessionId == copied.id }
         assertNotEquals("message", copiedMessage.id)
         assertEquals("source", copiedMessage.sourceTurnId)
@@ -668,6 +671,7 @@ class BackupMergeEngineTest {
         card(source, "card"); session(source, "session", "card")
         message(source, "message", "session", "正文")
         val slot = SaveSlot(schemaVersion = 8, id = "slot", sessionId = "session", name = "存档", createdAt = 12,
+            storyOutlineCoreTone = "{{user}} 重访旧港\n与\$botname 和解",
             packageRef = SaveSlotPackageRef("slot.cbsave", messageCount = 1, imageCount = 1, audioCount = 1))
         val archivedMessage = ChatMessage(id = "message", sessionId = "session", role = MessageRole.ASSISTANT,
             content = "<n=\"人物\"/>[正文]()", currentAlternativeVersionId = "stable-version",
@@ -695,6 +699,7 @@ class BackupMergeEngineTest {
         val copied = records<SaveSlot>(staged, "save_slots").single()
         assertNotEquals("slot", copied.id)
         assertNotEquals("session", copied.sessionId)
+        assertEquals(slot.storyOutlineCoreTone, copied.storyOutlineCoreTone)
         val packageCopy = File(staged, "save_slot_packages/${copied.packageRef!!.fileName}")
         assertEquals(packageCopy.length(), copied.packageRef!!.byteLength)
         ZipFile(packageCopy).use { zip ->
@@ -718,6 +723,7 @@ class BackupMergeEngineTest {
             val manifest = zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader().use { backupJson.decodeFromString<SaveSlot>(it.readText()) }
             assertEquals(copied.id, manifest.id)
             assertEquals(copied.sessionId, manifest.sessionId)
+            assertEquals(slot.storyOutlineCoreTone, manifest.storyOutlineCoreTone)
         }
     }
 

@@ -8,6 +8,7 @@ import com.example.chatbar.data.local.entity.ChatNarrativeMode
 import com.example.chatbar.data.local.entity.StoryOutlineState
 import com.example.chatbar.data.local.entity.StoryOutlineStatus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import com.example.chatbar.data.local.entity.MESSAGE_ORDER_STEP
 import com.example.chatbar.data.local.entity.MessageRole
@@ -55,6 +56,43 @@ class ChatRepositoryTest {
         chats.deleteMessagesForSession(session.id)
         assertNull(chats.getSession(session.id)?.storyOutline)
         assertFalse(checkNotNull(chats.getSession(session.id)).storyOutlineEnabled)
+    }
+
+    @Test fun storyOutlineCoreToneSurvivesConcurrentSessionWritesAndBothClears() = runTest {
+        val chats = repository("story-outline-core-tone")
+        val session = chats.createSession(ChatSession.create("card", "outline fixture"))
+        val outline = StoryOutlineState("outline", status = StoryOutlineStatus.UPDATING)
+        chats.mutateStoryOutline(session.id) { outline }
+        chats.setStoryOutlineCoreTone(session.id, " \n\t ")
+        assertEquals(outline, chats.getSession(session.id)?.storyOutline)
+
+        val tone = "\$username 寻找线索\n  逐步争取盟友"
+        coroutineScope {
+            launch { chats.setStoryOutlineCoreTone(session.id, " \n$tone\t") }
+            launch { chats.updateSession(session.copy(title = "renamed")) }
+        }
+        assertEquals("renamed", chats.getSession(session.id)?.title)
+        assertEquals(tone, chats.getSession(session.id)?.storyOutlineCoreTone)
+        assertEquals(outline.copy(stale = true), chats.getSession(session.id)?.storyOutline)
+
+        val revision = chats.storyOutlineHistoryRevision(session.id)
+        val replacement = StoryOutlineState("replacement")
+        assertNull(chats.mutateStoryOutline(session.id, revision, expectedCoreTone = "") { replacement })
+        assertEquals(outline.copy(stale = true), chats.getSession(session.id)?.storyOutline)
+        assertEquals(replacement, chats.mutateStoryOutline(session.id, revision, expectedCoreTone = tone) { replacement })
+        chats.setStoryOutlineCoreTone(session.id, " $tone ")
+        assertEquals(replacement, chats.getSession(session.id)?.storyOutline)
+
+        chats.mutateStoryOutline(session.id) { null }
+        assertNull(chats.getSession(session.id)?.storyOutline)
+        assertEquals(tone, chats.getSession(session.id)?.storyOutlineCoreTone)
+        chats.mutateStoryOutline(session.id) { outline }
+        chats.deleteMessagesForSession(session.id)
+        assertNull(chats.getSession(session.id)?.storyOutline)
+        assertEquals(tone, chats.getSession(session.id)?.storyOutlineCoreTone)
+
+        chats.updateSession(session.copy(storyOutlineCoreTone = "archive tone"), restoreNarrativeMode = true)
+        assertEquals("archive tone", chats.getSession(session.id)?.storyOutlineCoreTone)
     }
 
     @Test fun `last candidate deletion preserves final user message and persists no assistant`() = runTest {

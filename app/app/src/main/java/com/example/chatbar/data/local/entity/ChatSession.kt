@@ -57,6 +57,7 @@ data class ChatSession(
     val narrativeMode: ChatNarrativeMode = ChatNarrativeMode.FOCUS,
     val storyOutlineEnabled: Boolean = true,
     val storyOutline: StoryOutlineState? = null,
+    val storyOutlineCoreTone: String = "",
     val supplementarySetting: String? = null, // 补充设定
     val playerName: String? = null,           // 玩家名称覆盖
     val playerSetting: String? = null,        // 个人设定覆盖
