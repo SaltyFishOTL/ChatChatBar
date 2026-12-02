@@ -173,6 +173,18 @@ class BackupExportSelectionTest {
 
         write(root, "entities/model_configs/vision.json", backupJson.encodeToString(vision.copy(requiresExplicitApiKey = true)))
         assertTrue(BackupExportCatalog.read(root) {}.plan(selection).llmAccountIds.isEmpty())
+
+        write(root, "entities/model_configs/vision.json", backupJson.encodeToString(vision))
+        write(root, "entities/model_configs/text.json", backupJson.encodeToString(
+            owner.copy(baseUrl = endpoint, llmAccountId = portable.account.id)
+        ))
+        val colliding = BackupLlmApiAccount(portable.account, "independently-rotated-key")
+        val (accounts, bindings) = BackupExportCatalog.read(root) {}.plan(selection)
+            .projectInheritedAccounts(preferences.llmApiAccounts + colliding)
+        val inheritedId = backupJson.decodeFromString<String>(bindings.getValue("entities/model_configs/vision.json"))
+        assertNotEquals(portable.account.id, inheritedId)
+        assertEquals("fixture-key", accounts.single { it.account.id == inheritedId }.apiKey)
+        assertEquals("independently-rotated-key", accounts.single { it.account.id == portable.account.id }.apiKey)
     }
 
     @Test fun voiceAndArchiveBulkChoicesCoverAllSelectedAndFutureSessionsIndependently() {

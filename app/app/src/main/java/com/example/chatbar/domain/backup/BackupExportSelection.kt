@@ -393,10 +393,18 @@ internal class BackupExportPlan(
             it.account.id == inheritedAccountId && isSiliconFlowLlmEndpoint(it.account.baseUrl)
         } ?: return accounts to emptyMap()
         if (inheritedEndpoints.isEmpty()) return accounts to emptyMap()
+        val byId = accounts.associateBy { it.account.id }
         val endpoints = inheritedEndpoints.values.toSet().associateWith { endpoint ->
             if (endpoint == source.account.baseUrl) source else {
-                val id = UUID.nameUUIDFromBytes("chatbar-backup-siliconflow:${source.account.id}:$endpoint".encodeToByteArray())
-                BackupLlmApiAccount(source.account.copy(id = id.toString(), baseUrl = endpoint), source.apiKey)
+                val stableId = UUID.nameUUIDFromBytes(
+                    "chatbar-backup-siliconflow:${source.account.id}:$endpoint".encodeToByteArray()
+                ).toString()
+                val existing = byId[stableId]
+                // A previous import can own this ID with a separately rotated key.
+                val id = if (existing == null || existing.account.baseUrl == endpoint && existing.apiKey == source.apiKey) {
+                    stableId
+                } else UUID.randomUUID().toString()
+                BackupLlmApiAccount(source.account.copy(id = id, baseUrl = endpoint), source.apiKey)
             }
         }
         val portable = (accounts.filter { it.account.id != source.account.id || it.account.id in explicitAccountIds } +
