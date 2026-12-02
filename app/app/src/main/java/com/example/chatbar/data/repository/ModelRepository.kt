@@ -1,6 +1,7 @@
 package com.example.chatbar.data.repository
 
 import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.AppSettings
 import com.example.chatbar.data.local.entity.EmbeddingConfig
 import com.example.chatbar.data.local.entity.FormatPromptPosition
 import com.example.chatbar.data.local.entity.ModelConfig
@@ -10,6 +11,9 @@ import com.example.chatbar.data.local.entity.PresetEmbeddingModel
 import com.example.chatbar.data.local.entity.PresetModelCatalog
 import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.domain.card.NamePolicy
+import com.example.chatbar.domain.model.PresetModelPolicy
+import com.example.chatbar.domain.model.canonicalLlmApiEndpoint
+import com.example.chatbar.domain.model.isSiliconFlowLlmEndpoint
 import com.example.chatbar.domain.model.requireValidModelBinding
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +45,8 @@ class ModelRepository(
     val models: Flow<List<ModelConfig>> = _models.asStateFlow()
     private val _llmMigrationPending = MutableStateFlow(false)
     val llmMigrationPending = _llmMigrationPending.asStateFlow()
+    @Volatile internal var canMoveLegacyDefaultKey = false
+        private set
 
     private val _embeddings = MutableStateFlow<List<EmbeddingConfig>>(emptyList())
     val embeddings: Flow<List<EmbeddingConfig>> = _embeddings.asStateFlow()
@@ -136,32 +142,43 @@ class ModelRepository(
         if (llmAccounts == null) return
         llmAccounts.initialize()
         if (!canMigrateLlmKeys()) return
+        val legacyDefault = storage.loadSingleton("app_settings", AppSettings.serializer())?.siliconFlowApiKey.orEmpty()
         var pending = false
-        for (model in _models.value.filter { it.llmAccountId == null && it.apiKey.isNotBlank() }) {
+        var inheritedKeyPending = false
+        for (model in _models.value) {
+            if (model.llmAccountId != null) continue
+            val inherited = model.apiKey.isBlank() && !model.legacyLlmKeyMigrationComplete &&
+                legacyDefault.isNotBlank() && !isSiliconFlowLlmEndpoint(model.baseUrl) &&
+                canonicalLlmApiEndpoint(model.baseUrl)?.startsWith("https://") == true &&
+                PresetModelPolicy.isConfigured(model.modelName)
+            if (model.apiKey.isBlank() && !inherited) continue
             try {
                 LocalDataMaintenance.enter().use {
-                    val migrated = withProtectedLlmCredential(model)
+                    val migrated = withProtectedLlmCredential(if (inherited) model.copy(apiKey = legacyDefault) else model)
                     storage.saveEntity(MODEL_TYPE, migrated.id, migrated, ModelConfig.serializer())
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 pending = true
+                if (inherited) inheritedKeyPending = true
             }
         }
         refreshModelCache()
         _llmMigrationPending.value = pending
+        canMoveLegacyDefaultKey = !inheritedKeyPending
     }
 
     private suspend fun withProtectedLlmCredential(model: ModelConfig): ModelConfig {
         val accounts = llmAccounts ?: return model
-        if (model.llmAccountId != null) return accounts.requireValidModelBinding(model)
-        if (model.apiKey.isBlank()) return model
+        val scoped = model.copy(legacyLlmKeyMigrationComplete = true)
+        if (scoped.llmAccountId != null) return accounts.requireValidModelBinding(scoped)
+        if (scoped.apiKey.isBlank()) return scoped
         val account = accounts.adoptLegacy(
             "model:${model.id}", model.displayName.ifBlank { model.modelName }.ifBlank { "旧模型账户" },
             model.baseUrl, model.apiKey
         )
-        return model.copy(baseUrl = account.baseUrl, apiKey = "", llmAccountId = account.id)
+        return scoped.copy(baseUrl = account.baseUrl, apiKey = "", llmAccountId = account.id)
     }
 
     internal suspend fun removeLlmApiAccount(id: String) = mutate {
@@ -212,9 +229,7 @@ class ModelRepository(
             catalog.chatModels.forEach { preset ->
                 val stableId = PRESET_MODEL_ID_PREFIX + preset.modelKey
                 val existing = current.firstOrNull { it.sourcePresetKey == preset.modelKey || it.id == stableId }
-                val next = if (existing != null &&
-                    (!overwriteExisting || existing.llmAccountId != null || existing.apiKey.isNotBlank())
-                ) {
+                val next = if (existing != null && !overwriteExisting) {
                     existing
                 } else {
                     preset.toModelConfig(
@@ -242,8 +257,10 @@ class ModelRepository(
     ): ModelConfig = ModelConfig(
         id = existing?.id ?: PRESET_MODEL_ID_PREFIX + modelKey,
         displayName = displayName,
-        baseUrl = catalog.baseUrl,
-        apiKey = "",
+        baseUrl = existing?.takeIf { it.llmAccountId != null || it.apiKey.isNotBlank() }?.baseUrl ?: catalog.baseUrl,
+        apiKey = existing?.apiKey.orEmpty(),
+        llmAccountId = existing?.llmAccountId,
+        legacyLlmKeyMigrationComplete = existing?.legacyLlmKeyMigrationComplete ?: (llmAccounts != null),
         modelName = modelName,
         selectableForChat = selectableForChat,
         isMultimodal = isMultimodal,

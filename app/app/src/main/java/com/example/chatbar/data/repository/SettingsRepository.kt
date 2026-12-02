@@ -128,7 +128,16 @@ class SettingsRepository(
                     migrationPending = true
                     normalized
                 }
-            } else normalized
+            } else {
+                if (accounts != null && normalized.siliconFlowApiKey.isNotBlank()) {
+                    val old = storage.loadSingleton(APP_SETTINGS_TYPE, AppSettings.serializer())
+                    require(old?.siliconFlowApiKey == normalized.siliconFlowApiKey) {
+                        "请先完成旧模型 API Key 迁移，再更新硅基流动默认 Key"
+                    }
+                    migrationPending = true
+                }
+                normalized
+            }
             storage.saveSingleton(APP_SETTINGS_TYPE, persisted, AppSettings.serializer())
             _appSettings.value = persisted
             _siliconFlowMigrationPending.value = migrationPending

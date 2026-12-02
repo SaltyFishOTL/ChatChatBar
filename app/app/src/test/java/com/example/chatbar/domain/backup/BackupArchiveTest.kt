@@ -16,7 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class BackupArchiveTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder(File(System.getProperty("java.io.tmpdir")).canonicalFile)
     private val json = Json { encodeDefaults = true }
     private fun engine() = BackupArchive({}, { _, _, _ -> }, { File(it).inputStream() })
 

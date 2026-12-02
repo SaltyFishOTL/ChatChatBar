@@ -276,7 +276,9 @@ class ChatBarApp : Application() {
         formatCardRepository = FormatCardRepository(jsonFileStorage)
         saveSlotPackageStorage = SaveSlotPackageStorage(this)
         saveSlotRepository = SaveSlotRepository(jsonFileStorage, saveSlotPackageStorage)
-        settingsRepository = SettingsRepository(jsonFileStorage, llmApiAccountRepository) { !backupRestoreActive }
+        settingsRepository = SettingsRepository(jsonFileStorage, llmApiAccountRepository) {
+            !backupRestoreActive && modelRepository.canMoveLegacyDefaultKey
+        }
         momentRepository = MomentRepository(jsonFileStorage)
         voiceMessageRepository = VoiceMessageRepository(jsonFileStorage, chatRepository::getMessage)
         novelAiCredentialStore = NovelAiCredentialStore(this)
@@ -601,6 +603,7 @@ class ChatBarApp : Application() {
             worldBookRepository
         ).run()
         presetCatalogService.initialize()
+        modelRepository.initialize()
         ModelConfigurationMigration(
             jsonFileStorage,
             modelRepository,

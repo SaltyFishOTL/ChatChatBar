@@ -73,7 +73,7 @@ internal fun LlmApiAccountsContent(models: List<ModelConfig>, defaultAccountId: 
     )
     if (unavailable || modelMigrationPending || defaultMigrationPending) {
         CbText(
-            if (unavailable) "对话 API 密钥库暂时无法读取。" else "部分旧 Key 尚未迁移，原配置仍可用。",
+            if (unavailable) "对话 API 密钥库暂时无法读取。" else "部分旧模型尚未完成密钥迁移，请重试。",
             color = ChatBarTheme.colors.destructive
         )
         CbButton("重试加载和迁移", {

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Legacy records can retain credentials until device-local migration succeeds. -->
+    <!-- ChatBarAndroidBackupAgent includes a redacted copy of these records. -->
     <exclude domain="file" path="entities/app_settings.json" />
     <exclude domain="file" path="entities/.app-settings-staging" />
     <exclude domain="file" path="entities/model_configs" />
+    <exclude domain="file" path="entities/model_configs.json" />
     <exclude domain="file" path="entities/retrieval_model_config" />
+    <exclude domain="file" path="entities/retrieval_model_config.json" />
 </full-backup-content>

@@ -52,13 +52,38 @@ class LlmApiAccountsTest {
         assertEquals("synthetic-flash", first.resolver.auxiliaryChatModel("flash")?.apiKey)
         assertEquals("synthetic-silicon", first.resolver.auxiliaryChatModel("bundled")?.apiKey)
         assertEquals("synthetic-silicon", configuration.embeddingModel?.apiKey)
-        for (id in listOf("anonymous", "foreign")) {
-            assertEquals("", first.resolver.auxiliaryChatModel(id)?.apiKey)
-            assertNull(first.models.getModel(id)?.llmAccountId)
-        }
+        assertEquals("", first.resolver.auxiliaryChatModel(anonymous.id)?.apiKey)
+        assertNull(first.models.getModel(anonymous.id)?.llmAccountId)
+        assertEquals("synthetic-silicon", first.resolver.auxiliaryChatModel(foreign.id)?.apiKey)
+        val migratedForeign = first.models.getModel(foreign.id)!!
+        assertEquals(foreign.baseUrl, first.accounts.connection(migratedForeign.llmAccountId!!)?.account?.baseUrl)
+        assertNotEquals(data.readSettings()!!.siliconFlowLlmAccountId, migratedForeign.llmAccountId)
+        val newlySaved = model("new-provider", "https://new.example/v1", "")
+        first.models.saveModel(newlySaved)
+        assertEquals("", first.resolver.auxiliaryChatModel(newlySaved.id)?.apiKey)
         val reopened = data.open()
         assertEquals(first.accounts.accounts.value, reopened.accounts.accounts.value)
         assertEquals(storedPro, reopened.models.getModel("pro"))
+        assertEquals(migratedForeign, reopened.models.getModel(foreign.id))
+    }
+
+    @Test fun `failed inherited key migration keeps the source until it can be scoped`() = runTest {
+        val data = Fixture(temp.newFolder())
+        val legacy = model("old-provider", "https://old.example/v1", "")
+        data.writeModel(legacy)
+        data.writeSettings(AppSettings(siliconFlowApiKey = "synthetic-old-default"))
+        data.vault.readUnavailable = true
+        val instance = data.open()
+        assertTrue(instance.models.llmMigrationPending.value)
+        assertEquals("synthetic-old-default", data.readSettings()?.siliconFlowApiKey)
+        val added = model("new-provider", "https://new.example/v1", "")
+        instance.models.saveModel(added)
+        data.vault.readUnavailable = false
+        instance.models.retryLlmKeyMigration()
+        instance.settings.retrySiliconFlowKeyMigration()
+        assertEquals("synthetic-old-default", instance.resolver.auxiliaryChatModel(legacy.id)?.apiKey)
+        assertEquals("", instance.resolver.auxiliaryChatModel(added.id)?.apiKey)
+        assertEquals("", data.readSettings()?.siliconFlowApiKey)
     }
 
     @Test fun `readback failure leaves old plaintext source untouched and retry adopts the same account`() = runTest {
@@ -137,8 +162,13 @@ class LlmApiAccountsTest {
         )
         instance.models.saveModel(bound)
         val presets = PresetModelCatalog(chatModels = listOf(PresetChatModel("preset", "Default", "preset-model")))
-        assertEquals(listOf(bound), instance.models.restorePresetChatModels(presets, 1))
-        assertEquals(bound, data.readModel(bound.id))
+        val restored = instance.models.restorePresetChatModels(presets, 1).single()
+        assertEquals(bound.id, restored.id)
+        assertEquals(account.id, restored.llmAccountId)
+        assertEquals(account.baseUrl, restored.baseUrl)
+        assertEquals("preset-model", restored.modelName)
+        assertNull(restored.visionModelId)
+        assertEquals(restored, data.readModel(bound.id))
         assertEquals("synthetic-own", instance.resolver.auxiliaryChatModel(bound.id)?.apiKey)
     }
 
@@ -163,8 +193,12 @@ class LlmApiAccountsTest {
         val instance = data.open()
         val catalog = PresetModelCatalog(chatModels = listOf(PresetChatModel("preset", "Preset", "preset-model")))
         assertTrue(instance.models.llmMigrationPending.value)
-        assertEquals(listOf(legacy), instance.models.restorePresetChatModels(catalog, 1))
-        assertEquals(legacy, data.readModel(legacy.id))
+        val restored = instance.models.restorePresetChatModels(catalog, 1).single()
+        assertEquals(legacy.id, restored.id)
+        assertEquals(legacy.baseUrl, restored.baseUrl)
+        assertEquals(legacy.apiKey, restored.apiKey)
+        assertEquals("preset-model", restored.modelName)
+        assertEquals(restored, data.readModel(legacy.id))
         data.vault.readUnavailable = false
         instance.models.retryLlmKeyMigration()
         assertEquals("", data.readModel(legacy.id)?.apiKey)
@@ -232,7 +266,7 @@ class LlmApiAccountsTest {
         suspend fun open(): Instance {
             val accounts = LlmApiAccountRepository(vault)
             val models = ModelRepository(storage, accounts)
-            val settings = SettingsRepository(storage, accounts)
+            val settings = SettingsRepository(storage, accounts) { models.canMoveLegacyDefaultKey }
             models.initialize()
             models.saveEmbeddingModel(EmbeddingConfig(
                 id = "embedding", displayName = "Embedding", baseUrl = SILICON_FLOW_LLM_ENDPOINT,

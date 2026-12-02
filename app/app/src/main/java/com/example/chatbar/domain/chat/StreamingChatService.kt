@@ -297,7 +297,7 @@ class StreamingChatService(
                                 retainCompletePrefix = completed && !evidence.refused && evidence.finishReason == "length",
                             )
                             if (decoded.remainingText.isNotEmpty()) {
-                                if (captureProviderText) DebugLogManager.appendResponseChunk(mainLogId, "", decoded.remainingText)
+                                DebugLogManager.appendResponseChunk(mainLogId, "", decoded.remainingText)
                                 trySend(StreamEvent.Delta(decoded.remainingText, decoded.partLengths))
                             }
                             if (decoded.toolReplyCompleted || decoded.partLengths.isNotEmpty()) {
@@ -345,7 +345,7 @@ class StreamingChatService(
                         if (terminalDelivered.get()) return
                         if (data.trim() == "[DONE]") {
                             finishReasonCompletionJob?.cancel()
-                            if (captureProviderText) DebugLogManager.appendResponseChunk(mainLogId, data)
+                            DebugLogManager.appendResponseChunk(mainLogId, data)
                             deliverTerminal(eventSource, StreamEvent.Done, completed = true)
                             return
                         }
@@ -370,7 +370,7 @@ class StreamingChatService(
                                     refused = previous.refused || delta.refused
                                 )
                             }
-                            if (captureProviderText) DebugLogManager.appendResponseChunk(
+                            DebugLogManager.appendResponseChunk(
                                 sessionId = mainLogId,
                                 chunkData = data,
                                 deltaText = delta.content,
@@ -605,7 +605,7 @@ class StreamingChatService(
                         if (decoded.remainingText.isNotEmpty()) {
                             text.append(decoded.remainingText)
                             progress?.append(logId, null, decoded.remainingText)
-                            if (captureProviderText) DebugLogManager.appendResponseChunk(logId, "", decoded.remainingText)
+                            DebugLogManager.appendResponseChunk(logId, "", decoded.remainingText)
                             trySend(StreamEvent.Delta(decoded.remainingText, decoded.partLengths))
                         }
                         if (!toolDecoder.hasToolCalls) {
@@ -680,7 +680,7 @@ class StreamingChatService(
                         lastMeaningfulEvent = System.nanoTime()
                     }
                     progress?.append(logId, delta.reasoningContent, delta.content)
-                    if (captureProviderText) DebugLogManager.appendResponseChunk(logId, data, delta.content, delta.reasoningContent)
+                    DebugLogManager.appendResponseChunk(logId, data, delta.content, delta.reasoningContent)
                     DebugLogManager.recordCompletion(logId, finishReason.forModelLog(captureProviderText), refused)
                     parsePromptCacheUsage(data)?.let {
                         DebugLogManager.recordPromptCacheUsage(logId, it)
@@ -833,7 +833,7 @@ class StreamingChatService(
                     }
                 })
             }
-            if (captureProviderText) DebugLogManager.appendResponseChunk(logId, body)
+            DebugLogManager.appendResponseChunk(logId, body)
             val finishReason = parseFinishReason(body).forModelLog(captureProviderText)
             val refused = AiTaskRefusalPolicy.responseRefused(body)
             DebugLogManager.recordCompletion(logId, finishReason, refused)
@@ -848,7 +848,7 @@ class StreamingChatService(
                     DebugLogManager.appendResponseChunk(logId, "[实验模式] 模型返回普通文本，未调用 game_content")
                 }
             }
-            if (captureProviderText) DebugLogManager.appendResponseChunk(logId, "", content)
+            DebugLogManager.appendResponseChunk(logId, "", content)
             AiTaskRefusalPolicy.failure(content, finishReason, refused)?.let { throw it }
             if (content.isBlank()) throw AiTaskEmptyResponseException(false)
             DebugLogManager.completeRequest(logId)

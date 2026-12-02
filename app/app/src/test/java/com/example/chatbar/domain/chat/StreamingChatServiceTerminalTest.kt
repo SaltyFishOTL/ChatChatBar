@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -71,9 +72,37 @@ class StreamingChatServiceTerminalTest {
                 assertTrue(error.message.contains("格式"))
                 assertFalse(error.message.contains("provider-private"))
                 val log = DebugLogManager.logs.value.single { it.sessionId == session }
-                assertTrue(log.rawSseOutputText.isEmpty())
-                assertTrue(log.rawAiOutputText.isEmpty())
+                assertTrue(log.rawSseOutputText.contains("normal visible reply"))
+                assertFalse(log.rawSseOutputText.contains("provider-private"))
+                assertEquals("normal visible reply", log.rawAiOutputText)
                 assertFalse(log.error.orEmpty().contains("provider-private"))
+            }
+        } finally {
+            DebugLogManager.clearLogs(session)
+        }
+    }
+
+    @Test
+    fun `authenticated success keeps redacted response and output estimates without provider usage`() = runBlocking {
+        val session = "account-success-provider-chunk"
+        val key = "synthetic-echoed-key"
+        val encodedKey = key.map { "\\u%04x".format(it.code) }.joinToString("")
+        val payload = """{"choices":[{"delta":{"content":"Visible reply $encodedKey"},"finish_reason":"stop"}]}"""
+        try {
+            SseTestServer(listOf(payload, "[DONE]")).use { server ->
+                val model = model(server.baseUrl).copy(apiKey = key, llmAccountId = "named-account")
+                val events = withTimeout(5_000) {
+                    service().streamChat(session, listOf(ChatApiMessage.text("user", "hello")), model).toList()
+                }
+                assertTrue(events.any { it is StreamEvent.Done })
+                assertEquals("Visible reply $key", events.filterIsInstance<StreamEvent.Delta>().single().text)
+                val log = DebugLogManager.logs.value.single { it.sessionId == session }
+                assertEquals("Visible reply <redacted>", log.rawAiOutputText)
+                assertTrue(log.rawSseOutputText.contains("Visible reply <redacted>"))
+                assertFalse(log.rawSseOutputText.contains(encodedKey))
+                assertFalse(log.rawSseOutputText.contains(key))
+                assertNull(log.apiCompletionTokens)
+                assertTrue(log.estimatedCompletionTokens > 0)
             }
         } finally {
             DebugLogManager.clearLogs(session)

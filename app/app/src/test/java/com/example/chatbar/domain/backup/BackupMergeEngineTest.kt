@@ -20,7 +20,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class BackupMergeEngineTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder(File(System.getProperty("java.io.tmpdir")).canonicalFile)
 
     @Test
     fun actionChoiceSourceIdsRemapInsideStandaloneAndLegacySaveSlotChunks() {

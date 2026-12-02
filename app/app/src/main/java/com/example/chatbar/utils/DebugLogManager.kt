@@ -9,6 +9,8 @@ import com.example.chatbar.domain.prompt.PromptTemplates
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 
 data class DebugLogEntry(
@@ -96,6 +98,8 @@ object DebugLogManager {
         }
         val id = taskContext?.requestId ?: UUID.randomUUID().toString()
         requestSecrets[id] = secrets.filter(String::isNotBlank)
+            .flatMap { listOf(it, JsonPrimitive(it).toString().removeSurrounding("\"")) }
+            .distinct().sortedByDescending(String::length)
         val sanitized = scrub(id, requestBodyJson)
         val entry = DebugLogEntry(
             id = id,
@@ -125,7 +129,13 @@ object DebugLogManager {
     @Synchronized
     fun appendResponseChunk(sessionId: String, chunkData: String, deltaText: String? = null, reasoningText: String? = null) {
         update(sessionId) { entry ->
-            val sse = scrub(entry.id, entry.rawSseOutputText + chunkData + "\n")
+            val canonicalChunk = if ('\\' in chunkData && !requestSecrets[entry.id].isNullOrEmpty()) {
+                runCatching { Json.parseToJsonElement(chunkData).toString() }.getOrNull()
+            } else null
+            val safeChunk = canonicalChunk?.let { original ->
+                scrub(entry.id, original).takeIf { it != original }
+            } ?: chunkData
+            val sse = scrub(entry.id, entry.rawSseOutputText + safeChunk + "\n")
             val ai = scrub(entry.id, entry.rawAiOutputText + deltaText.orEmpty())
             val reasoning = scrub(entry.id, entry.rawReasoningOutputText + reasoningText.orEmpty())
             val outputWeight = entry.outputWeightedChars + tokenWeight(deltaText.orEmpty())

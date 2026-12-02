@@ -342,7 +342,7 @@ internal fun GlobalSettingsScreen(
         },
         SettingsEntry("connection-help", "models", "连接说明", "连接说明", searchable = false) {
             CbText(
-                "HTTPS 模型 API Key 留空时使用全局默认 API Key；允许明文 HTTP 后，HTTP 模型留空表示无需鉴权。",
+                "仅硅基流动官方接口可留空并使用硅基流动默认 Key。其他 HTTPS 接口需绑定账户或填写自己的 Key。启用明文 HTTP 后，本地 HTTP 接口留空表示无需鉴权。",
                 color = ChatBarTheme.colors.mutedForeground,
                 style = ChatBarTheme.typography.caption
             )
