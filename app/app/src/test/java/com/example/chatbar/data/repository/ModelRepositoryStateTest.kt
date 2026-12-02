@@ -104,18 +104,22 @@ class ModelRepositoryStateTest {
     }
 
     @Test
-    fun restoringAPresetDoesNotCarryACustomEndpointsKeyToThePresetEndpoint() = runTest {
+    fun restoringAPresetKeepsItsCredentialsAtTheConfiguredEndpoint() = runTest {
         val directory = temp.newFolder()
         val storage = JsonFileStorage(object : ContextWrapper(null) {
             override fun getFilesDir(): File = directory
         })
         val repository = ModelRepository(storage)
         val preset = PresetModelCatalog(chatModels = listOf(PresetChatModel("vision", "Vision", "visual", isMultimodal = true)))
-        val saved = repository.ensurePresetChatModels(preset, 1).single()
-        repository.saveModel(saved.copy(baseUrl = "https://elsewhere.test/v1", apiKey = "other-key"))
-        assertEquals("", repository.restorePresetChatModels(preset, 1).single().apiKey)
-        repository.saveModel(saved.copy(apiKey = "official-key"))
-        assertEquals("official-key", repository.restorePresetChatModels(preset, 1).single().apiKey)
+        val configured = ModelConfig.create("Edited", "https://elsewhere.test/v1", "other-key", "edited")
+            .copy(sourcePresetKey = "vision")
+        repository.saveModel(configured)
+        val restored = repository.restorePresetChatModels(preset, 1).single()
+        assertEquals(configured.id, restored.id)
+        assertEquals(configured.baseUrl, restored.baseUrl)
+        assertEquals(configured.apiKey, restored.apiKey)
+        assertEquals("visual", restored.modelName)
+        assertTrue(restored.isMultimodal)
     }
 
     @Test

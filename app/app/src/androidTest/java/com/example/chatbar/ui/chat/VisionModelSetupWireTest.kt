@@ -91,13 +91,21 @@ class VisionModelSetupWireTest {
         val settings = runBlocking { app.settingsRepository.getAppSettings() }
         val textServer = MockWebServer().apply { start() }
         val visionServer = if (separateEndpoint) MockWebServer().apply { start() } else textServer
+        val textKey = "synthetic-pro-key"
+        val visionKey = if (separateEndpoint) "synthetic-other-key" else textKey
+        val textAccount = runBlocking {
+            app.llmApiAccountRepository.create("Synthetic Pro account", textServer.url("/v1").toString(), textKey)
+        }
+        val visionAccount = if (separateEndpoint) runBlocking {
+            app.llmApiAccountRepository.create("Synthetic Flash account", visionServer.url("/v1").toString(), visionKey)
+        } else textAccount
         val text = ModelConfig.create(
-            "Synthetic Pro", textServer.url("/v1").toString(), "synthetic-pro-key", "deepseek-v4-pro"
-        )
-        val visionKey = if (separateEndpoint) "synthetic-other-key" else text.apiKey
+            "Synthetic Pro", textAccount.baseUrl, "", "deepseek-v4-pro"
+        ).copy(llmAccountId = textAccount.id, legacyLlmKeyMigrationComplete = true)
         val vision = ModelConfig.create(
-            "Synthetic Flash", visionServer.url("/v1").toString(), visionKey, "deepseek-flash", isMultimodal = true
-        ).copy(selectableForChat = false, requiresExplicitApiKey = true)
+            "Synthetic Flash", visionAccount.baseUrl, "", "deepseek-flash", isMultimodal = true
+        ).copy(selectableForChat = false, requiresExplicitApiKey = true,
+            llmAccountId = visionAccount.id, legacyLlmKeyMigrationComplete = true)
         val abandoned = vision.copy(id = UUID.randomUUID().toString(), modelName = "unconfirmed")
         val character = CharacterCard.create("Synthetic vision test")
         val session = ChatSession.create(character.id, "Synthetic vision request").copy(
@@ -111,7 +119,7 @@ class VisionModelSetupWireTest {
         try {
             runBlocking {
                 app.settingsRepository.saveAppSettings(settings.copy(
-                    allowCleartextModelApi = true, siliconFlowApiKey = "synthetic-global-must-not-be-used",
+                    allowCleartextModelApi = true,
                     defaultModelId = text.id, defaultEmbeddingId = null, defaultFormatCardId = null,
                     automaticFormatCheckEnabled = false, momentsEnabled = false, experimentalApiModeEnabled = false
                 ))
@@ -124,7 +132,8 @@ class VisionModelSetupWireTest {
                 {"id":"deepseek-flash","input_modalities":["text","image"]},
                 {"id":"deepseek-v4-pro","input_modalities":["text"]}
             ]}"""))
-            val models = runBlocking { ModelDiscoveryService().fetchModels(vision.baseUrl, vision.apiKey, true) }
+            val resolved = app.effectiveModelResolver.resolveChatConnection(vision, settings.copy(allowCleartextModelApi = true))
+            val models = runBlocking { ModelDiscoveryService().fetchModels(resolved.baseUrl, resolved.apiKey, true) }
             assertEquals(ModelImageInput.SUPPORTED, models.first { it.id == vision.modelName }.imageInput)
             assertEquals(ModelImageInput.NOT_SUPPORTED, models.first { it.id == text.modelName }.imageInput)
             val discovery = request(visionServer)
@@ -136,17 +145,14 @@ class VisionModelSetupWireTest {
             rule.runOnIdle {
                 editor = ViewModelProvider(viewModels, ModelEditViewModelFactory(text.id))[ModelEditViewModel::class.java]
             }
-            rule.waitUntil(20_000) { editor.modelConfig.value?.id == text.id && editor.apiKeyForCurrentVision.isNotEmpty() }
+            rule.waitUntil(20_000) { editor.modelConfig.value?.id == text.id && editor.llmAccountId == textAccount.id }
             val saved = AtomicBoolean(false)
             rule.runOnIdle {
                 if (separateEndpoint) {
-                    editor.baseUrl = vision.baseUrl
-                    assertEquals("", editor.apiKeyForCurrentVision)
-                    editor.saveModelConfig { error("Old endpoint credentials cannot be re-saved implicitly") }
-                    assertNotNull(editor.saveError)
-                    editor.baseUrl = text.baseUrl
+                    val mismatched = text.copy(baseUrl = vision.baseUrl)
+                    assertEquals("", app.effectiveModelResolver.resolveChatConnection(mismatched, settings).apiKey)
                 }
-                assertEquals(text.apiKey, editor.apiKeyForCurrentVision)
+                assertEquals("", editor.apiKey)
                 editor.stageVisionModel(abandoned)
                 editor.selectVisionModel(null)
                 editor.displayName = "Unsaved Pro alias"
@@ -185,7 +191,7 @@ class VisionModelSetupWireTest {
 
             val pro = request(textServer)
             assertEquals("/v1/chat/completions", pro.path)
-            assertEquals("Bearer ${text.apiKey}", pro.getHeader("Authorization"))
+            assertEquals("Bearer $textKey", pro.getHeader("Authorization"))
             val proBody = pro.body.readUtf8()
             assertEquals("deepseek-v4-pro", model(proBody))
             assertTrue(proBody.contains("A synthetic red bicycle"))
@@ -202,6 +208,9 @@ class VisionModelSetupWireTest {
                 app.chatRepository.deleteSessionRecord(session.id)
                 app.modelRepository.deleteModel(text.id)
                 app.modelRepository.deleteModel(vision.id)
+                for (accountId in setOf(textAccount.id, visionAccount.id)) {
+                    app.settingsRepository.removeLlmApiAccount(accountId, app.modelRepository)
+                }
             }
             file.delete()
             if (visionServer !== textServer) visionServer.shutdown()
