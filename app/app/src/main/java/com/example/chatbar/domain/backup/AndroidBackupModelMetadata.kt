@@ -24,22 +24,11 @@ internal object AndroidBackupModelMetadata {
         }
     }
 
-    fun capture(root: File): Map<String, JsonObject> = buildMap {
-        val entities = File(root, "entities")
-        val singletons = (collections + "app_settings").map { File(entities, "$it.json") }
-        val records = collections.flatMap { type ->
-            val directory = File(entities, type)
-            if (directory.exists()) {
-                requireNotNull(directory.listFiles()) { "无法读取模型配置备份目录" }.asList()
-            } else emptyList()
-        }
-        for (file in singletons + records) {
+    fun capture(root: File): Map<String, JsonObject> =
+        BackupDataRegistry.entityFiles(root, (collections + "app_settings").toSet()).associate { file ->
             val relative = file.relativeTo(root).invariantSeparatorsPath
-            if (!AndroidBackupModelMetadata.contains(relative) || !file.exists()) continue
-            val source = BackupDataRegistry.target(root, relative)
-            put(relative, redact(relative, Json.parseToJsonElement(source.readText()).jsonObject))
+            relative to redact(relative, Json.parseToJsonElement(file.readText()).jsonObject)
         }
-    }
 
     fun legacyPath(root: File, destination: File): String? {
         val base = root.canonicalFile.toPath()

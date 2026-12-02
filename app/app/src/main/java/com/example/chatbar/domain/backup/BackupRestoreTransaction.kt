@@ -15,7 +15,8 @@ internal class BackupRestoreTransaction(
     private val filesRoot: File,
     private val preferenceRoot: File,
     private val workspace: File,
-    private val syncDirectory: (File) -> Unit = {}
+    private val syncDirectory: (File) -> Unit = {},
+    private val llmVault: File? = null
 ) {
     @Serializable
     private data class Journal(
@@ -27,12 +28,14 @@ internal class BackupRestoreTransaction(
         val installedRoots: Set<String> = emptySet(),
         val rollbackMovingRoot: String? = null,
         val restoredRoots: Set<String> = emptySet(),
-        val stageDirectory: String = "prepared"
+        val stageDirectory: String = "prepared",
+        val hadLlmVault: Boolean? = null
     )
 
     private val journal = File(workspace, "restore.json")
     private val old = File(workspace, "rollback/files")
     private val oldPreferences = File(workspace, "rollback/preferences")
+    private val oldLlmVault = File(oldPreferences, "llm-api-vault")
     var recoveredRollback: Boolean = false
         private set
 
@@ -86,10 +89,19 @@ internal class BackupRestoreTransaction(
                 output.fd.sync()
             }
         }
+        val hadLlmVault = llmVault?.let { vault ->
+            val source = File(vault.path + ".bak").takeIf(File::isFile) ?: vault
+            source.exists().also { present ->
+                if (present) FileOutputStream(oldLlmVault).use { output ->
+                    source.inputStream().use { it.copyTo(output) }
+                    output.fd.sync()
+                }
+            }
+        }
         syncDirectory(oldPreferences)
         var state = Journal("APPLYING", originalRoots, originalPrefs,
             replacementRoots = BackupDataRegistry.roots.filterTo(linkedSetOf()) { File(staged, it).exists() },
-            stageDirectory = current.stageDirectory)
+            stageDirectory = current.stageDirectory, hadLlmVault = hadLlmVault)
         save(state)
         try {
             for (name in BackupDataRegistry.roots) {
@@ -169,6 +181,19 @@ internal class BackupRestoreTransaction(
                 File(preferenceRoot, name + ".xml.bak").delete()
             }
             syncDirectory(preferenceRoot)
+            state.hadLlmVault?.let { present ->
+                val vault = checkNotNull(llmVault)
+                if (present) {
+                    check(oldLlmVault.isFile) { "原对话 API 密钥库回滚文件丢失" }
+                    Files.copy(oldLlmVault.toPath(), vault.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    java.io.RandomAccessFile(vault, "rw").use { it.fd.sync() }
+                } else check(!vault.exists() || vault.delete()) { "无法回滚新对话 API 密钥库" }
+                for (suffix in listOf(".bak", ".new")) {
+                    val pending = File(vault.path + suffix)
+                    check(!pending.exists() || pending.delete()) { "无法清理对话 API 密钥库暂存文件" }
+                }
+                syncDirectory(vault.parentFile!!)
+            }
         }
         save(state.copy(state = "ROLLED_BACK", movingRoot = null, rollbackMovingRoot = null))
         cleanup()

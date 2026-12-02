@@ -1,26 +1,31 @@
 package com.example.chatbar.data.repository
 
+import android.util.Log
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.AppSettings
 import com.example.chatbar.data.local.entity.EmbeddingConfig
 import com.example.chatbar.data.local.entity.FormatPromptPosition
 import com.example.chatbar.data.local.entity.ModelConfig
+import com.example.chatbar.data.local.entity.PendingVisionModelLink
 import com.example.chatbar.data.local.entity.PRESET_MODEL_ID_PREFIX
 import com.example.chatbar.data.local.entity.PresetChatModel
 import com.example.chatbar.data.local.entity.PresetEmbeddingModel
 import com.example.chatbar.data.local.entity.PresetModelCatalog
+import com.example.chatbar.data.local.entity.VISION_LINK_TRANSACTION_TYPE
+import com.example.chatbar.data.local.entity.uncommittedVisionModels
 import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.domain.card.NamePolicy
 import com.example.chatbar.domain.model.PresetModelPolicy
 import com.example.chatbar.domain.model.canonicalLlmApiEndpoint
 import com.example.chatbar.domain.model.isSiliconFlowLlmEndpoint
+import com.example.chatbar.domain.model.matchesVisionConnection
 import com.example.chatbar.domain.model.requireValidModelBinding
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,9 +64,9 @@ class ModelRepository(
     suspend fun initialize() = stateMutex.withLock {
         if (initialized) return@withLock
         migrateLegacyPlanningModel()
-        refreshModelCache()
         refreshEmbeddingCache()
         refreshEmbeddingModelCache()
+        refreshModelCache()
         migrateLegacyLlmKeysLocked()
         initialized = true
     }
@@ -74,8 +79,33 @@ class ModelRepository(
     }
 
     private suspend fun refreshModelCache() {
-        _models.value = storage.loadAll(MODEL_TYPE, ModelConfig.serializer())
-            .sortedBy { it.displayName }
+        val durable = storage.loadAll(MODEL_TYPE, ModelConfig.serializer())
+        val transactions = storage.loadAll(VISION_LINK_TRANSACTION_TYPE, PendingVisionModelLink.serializer())
+        val uncommitted = uncommittedVisionModels(durable, transactions)
+        val retained = durable.filterNot { it.id in uncommitted }
+        for (transaction in transactions) {
+            try {
+                if (transaction.visionId in uncommitted) {
+                    storage.deleteEntity<ModelConfig>(MODEL_TYPE, transaction.visionId, requireSuccess = true)
+                }
+                val unused = transaction.newAccountIds - retained.mapNotNull { it.llmAccountId }.toSet() -
+                    _embeddings.value.mapNotNull { it.llmAccountId }.toSet() - setOfNotNull(_embeddingModel.value?.llmAccountId)
+                if (unused.isNotEmpty()) {
+                    val default = storage.loadSingleton("app_settings", AppSettings.serializer())?.siliconFlowLlmAccountId
+                    val removable = unused - setOfNotNull(default)
+                    if (removable.isNotEmpty()) checkNotNull(llmAccounts).removeAll(removable)
+                }
+                storage.deleteEntity<PendingVisionModelLink>(
+                    VISION_LINK_TRANSACTION_TYPE, transaction.visionId, requireSuccess = true
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Retain the marker for later recovery and keep an uncommitted child out of selectors.
+                Log.w("ModelRepository", "Pending vision model cleanup failed")
+            }
+        }
+        _models.value = retained.sortedBy { it.displayName }
     }
 
     private suspend fun refreshEmbeddingCache() {
@@ -128,7 +158,12 @@ class ModelRepository(
         return _models.value.firstOrNull { it.id == id }
     }
 
-    suspend fun saveModel(model: ModelConfig) = mutate {
+    suspend fun saveModel(model: ModelConfig, expectedVision: ModelConfig? = null) = mutate {
+        if (expectedVision != null) {
+            require(expectedVision.id == model.visionModelId && expectedVision.isMultimodal &&
+                _models.value.any { it == expectedVision }
+            ) { "所选视觉模型已变化，请重新选择" }
+        }
         LocalDataMaintenance.enter().use {
             val bound = withProtectedLlmCredential(model)
             storage.saveEntity(MODEL_TYPE, bound.id, bound, ModelConfig.serializer())
@@ -163,7 +198,7 @@ class ModelRepository(
 
         for (model in _models.value) {
             if (model.llmAccountId != null) continue
-            val inherited = model.apiKey.isBlank() && !model.legacyLlmKeyMigrationComplete &&
+            val inherited = model.apiKey.isBlank() && !model.requiresExplicitApiKey && !model.legacyLlmKeyMigrationComplete &&
                 inheritsLegacyKey(model.baseUrl, model.modelName)
             if (model.apiKey.isBlank() && !inherited) continue
             migrate(inherited) {
@@ -194,14 +229,14 @@ class ModelRepository(
         canMoveLegacyDefaultKey = !inheritedKeyPending
     }
 
-    private suspend fun withProtectedLlmCredential(model: ModelConfig): ModelConfig {
+    private suspend fun withProtectedLlmCredential(model: ModelConfig, reservedAccountId: String? = null): ModelConfig {
         val accounts = llmAccounts ?: return model
         val scoped = model.copy(legacyLlmKeyMigrationComplete = true)
         if (scoped.llmAccountId != null) return accounts.requireValidModelBinding(scoped)
         if (scoped.apiKey.isBlank()) return scoped
         val account = accounts.adoptLegacy(
             "model:${model.id}", model.displayName.ifBlank { model.modelName }.ifBlank { "旧模型账户" },
-            model.baseUrl, model.apiKey
+            model.baseUrl, model.apiKey, newId = reservedAccountId ?: UUID.randomUUID().toString()
         )
         return scoped.copy(baseUrl = account.baseUrl, apiKey = "", llmAccountId = account.id)
     }
@@ -211,6 +246,54 @@ class ModelRepository(
             _embeddingModel.value?.llmAccountId != id
         ) { "请先为使用此账户的模型更换凭据" }
         checkNotNull(llmAccounts).remove(id)
+    }
+
+    /** Commit a staged visual connection only when its owning text model is saved. */
+    suspend fun saveModelWithVision(model: ModelConfig, vision: ModelConfig) = mutate {
+        require(model.id != vision.id && model.visionModelId == vision.id && vision.isMultimodal)
+        val oldWithId = _models.value.firstOrNull { it.id == vision.id }
+        check(oldWithId == null || oldWithId == vision) { "视觉模型记录已变化，请重新选择" }
+        val existing = oldWithId ?: _models.value.firstOrNull {
+            it.id != model.id && reusableVisionModel(it, vision)
+        }
+        val linked = model.copy(visionModelId = existing?.id ?: vision.id)
+        val ownerAccountId = reserveAccountId(linked)
+        val childAccountId = if (existing == null) reserveAccountId(vision) else null
+        val newAccountIds = setOfNotNull(ownerAccountId, childAccountId)
+        LocalDataMaintenance.access {
+            try {
+                if (existing == null || newAccountIds.isNotEmpty()) {
+                    // Record ownership before saving either new credential or model.
+                    storage.saveEntity(
+                        VISION_LINK_TRANSACTION_TYPE, vision.id,
+                        PendingVisionModelLink(vision.id, vision.createdAt, existing == null, newAccountIds),
+                        PendingVisionModelLink.serializer()
+                    )
+                }
+                val owner = withProtectedLlmCredential(linked, ownerAccountId)
+                if (existing == null) {
+                    val child = withProtectedLlmCredential(vision, childAccountId)
+                    storage.saveEntity(MODEL_TYPE, child.id, child, ModelConfig.serializer())
+                }
+                storage.saveEntity(MODEL_TYPE, owner.id, owner, ModelConfig.serializer())
+            } finally {
+                refreshModelCache()
+            }
+        }
+    }
+
+    private fun reserveAccountId(model: ModelConfig): String? =
+        if (llmAccounts != null && model.llmAccountId == null && model.apiKey.isNotBlank()) UUID.randomUUID().toString()
+        else null
+
+    private fun reusableVisionModel(existing: ModelConfig, proposed: ModelConfig): Boolean {
+        if (existing.matchesVisionConnection(proposed)) return true
+        if (proposed.llmAccountId != null || proposed.apiKey.isBlank()) return false
+        val account = existing.llmAccountId?.let { llmAccounts?.connection(it) } ?: return false
+        if (account.legacySource != "model:${existing.id}" || account.account.baseUrl != canonicalLlmApiEndpoint(existing.baseUrl)) {
+            return false
+        }
+        return existing.copy(llmAccountId = null, apiKey = account.apiKey).matchesVisionConnection(proposed)
     }
 
     suspend fun duplicateModel(id: String): ModelConfig = mutate {
@@ -288,6 +371,7 @@ class ModelRepository(
         apiKey = existing?.apiKey.orEmpty(),
         llmAccountId = existing?.llmAccountId,
         legacyLlmKeyMigrationComplete = existing?.legacyLlmKeyMigrationComplete ?: (llmAccounts != null),
+        requiresExplicitApiKey = existing?.requiresExplicitApiKey ?: false,
         modelName = modelName,
         selectableForChat = selectableForChat,
         isMultimodal = isMultimodal,

@@ -178,16 +178,28 @@ class StreamingChatServiceTerminalTest {
     }
 
     @Test
-    fun `an explicit account refuses a same origin redirect to another route`() = runBlocking {
-        SseTestServer(emptyList(), "307 Temporary Redirect", "", "/other/v1/chat/completions").use { server ->
-            val model = model(server.baseUrl).copy(apiKey = "synthetic-route-key", llmAccountId = "test-account")
-            val error = withTimeout(5_000) {
-                runCatching {
-                    service().completeText(listOf(ChatApiMessage.text("user", "hello")), model)
-                }.exceptionOrNull() as ModelRequestException
+    fun `named accounts and explicit vision endpoints refuse redirects across all chat transports`() = runBlocking {
+        val variants = listOf("test-account" to false, null to true, "test-account" to true)
+        val messages = listOf(ChatApiMessage.text("user", "hello"))
+        for ((account, explicit) in variants) {
+            for (transport in listOf("chat", "text", "nonstream")) {
+                SseTestServer(emptyList(), "307 Temporary Redirect", "", "/other/v1/chat/completions").use { server ->
+                    val model = model(server.baseUrl).copy(
+                        apiKey = "synthetic-route-key", llmAccountId = account, requiresExplicitApiKey = explicit
+                    )
+                    val error = withTimeout(5_000) {
+                        when (transport) {
+                            "chat" -> service().streamChat("redirect", messages, model).toList()
+                                .filterIsInstance<StreamEvent.Error>().single().cause
+                            "text" -> service().streamText(messages, model).toList()
+                                .filterIsInstance<StreamEvent.Error>().single().cause
+                            else -> runCatching { service().completeText(messages, model) }.exceptionOrNull()
+                        }
+                    }
+                    assertEquals(307, (error as ModelRequestException).httpStatus)
+                    assertEquals("Bearer synthetic-route-key", server.authorization)
+                }
             }
-            assertEquals(307, error.httpStatus)
-            assertEquals("Bearer synthetic-route-key", server.authorization)
         }
     }
 

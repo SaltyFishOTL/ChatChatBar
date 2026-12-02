@@ -66,6 +66,55 @@ class BackupExportSelectionTest {
         assertThrows(IllegalArgumentException::class.java) { catalog.plan(choice.copy(sessions = choice.sessions + ("a" to BackupSessionChoice()))) }
     }
 
+    @Test fun selectedSessionCarriesItsVisionModelAndOnlyItsNamedAccountsInAnEncryptedArchive() {
+        val root = fixture()
+        val text = ModelConfig("text", "Text", "https://text.example/v1", "", "pro", createdAt = 1,
+            visionModelId = "vision", llmAccountId = "text-account")
+        val vision = ModelConfig("vision", "Vision", "https://vision.example/v1", "", "flash", createdAt = 1,
+            isMultimodal = true, selectableForChat = false, llmAccountId = "vision-account", requiresExplicitApiKey = true)
+        val unrelated = text.copy(id = "other", llmAccountId = "other-account")
+        val vectors = EmbeddingConfig("default", "Vectors", "https://vectors.example/v1", "", "vectors",
+            llmAccountId = "vector-account", legacyLlmKeyMigrationComplete = true)
+        for (model in listOf(text, vision, unrelated)) {
+            write(root, "entities/model_configs/${model.id}.json", backupJson.encodeToString(model))
+        }
+        write(root, "entities/embedding_model_config/default.json", backupJson.encodeToString(vectors))
+        val session = File(root, "entities/chat_sessions/a.json")
+        val original = backupJson.decodeFromString<ChatSession>(session.readText())
+        session.writeText(backupJson.encodeToString(original.copy(modelId = text.id)))
+        val selection = AppBackupSelection(characterIds = setOf("a"), sessions = mapOf("a" to BackupSessionChoice()))
+        val plan = BackupExportCatalog.read(root) {}.plan(selection)
+        assertEquals(setOf("text-account", "vision-account", "vector-account"), plan.llmAccountIds)
+        val local = listOf(text, vision, unrelated).map {
+            LlmApiConnection(LlmApiAccount(it.llmAccountId!!, it.displayName, it.baseUrl), "synthetic-${it.id}")
+        } + LlmApiConnection(LlmApiAccount(vectors.llmAccountId!!, vectors.displayName, vectors.baseUrl), "synthetic-vectors")
+        val preferences = BackupPreferences(llmApiAccounts = selectBackupLlmApiAccounts(local, plan.llmAccountIds))
+        val archive = temporary.newFile()
+        assertThrows(IllegalArgumentException::class.java) {
+            archive.outputStream().use { engine().create(root, temporary.newFolder(), it, null, 10, "fixture", preferences, plan) }
+        }
+        val password = "fixture-password".toCharArray()
+        archive.outputStream().use { engine().create(root, temporary.newFolder(), it, password, 10, "fixture", preferences, plan) }
+        val work = temporary.newFolder()
+        archive.inputStream().use { engine().extract(it, password, work, temporary.newFolder(), 10) }
+        val restoredModels = File(work, "files/entities/model_configs").listFiles()!!.map {
+            backupJson.decodeFromString<ModelConfig>(it.readText())
+        }.associateBy(ModelConfig::id)
+        assertEquals(mapOf(text.id to text, vision.id to vision), restoredModels)
+        val restored = backupJson.decodeFromString<BackupPreferences>(File(work, "preferences.json").readText())
+        val restoredVault = mergeBackupLlmApiAccounts(emptyList(), restored.llmApiAccounts).associateBy { it.account.id }
+        assertEquals(text.baseUrl, restoredVault.getValue(text.llmAccountId!!).account.baseUrl)
+        assertEquals("synthetic-vision", restoredVault.getValue(vision.llmAccountId!!).apiKey)
+        assertEquals("synthetic-vectors", restoredVault.getValue(vectors.llmAccountId!!).apiKey)
+        assertEquals(vectors, backupJson.decodeFromString<EmbeddingConfig>(
+            File(work, "files/entities/embedding_model_config/default.json").readText()
+        ))
+        assertFalse("other-account" in restoredVault)
+        val rotated = LlmApiConnection(restoredVault.getValue(vision.llmAccountId!!).account, "new-local-key")
+        val merged = mergeBackupLlmApiAccounts(listOf(rotated), restored.llmApiAccounts)
+        assertEquals("new-local-key", merged.single { it.account.id == vision.llmAccountId }.apiKey)
+    }
+
     @Test fun globalImageChoiceCoversHiddenAndFutureSessionsWithoutChangingVoiceArchivesOrSelection() {
         val catalog = BackupExportCatalog.read(fixture()) {}
         val original = catalog.allSelection().copy(sessions = mapOf(
@@ -85,6 +134,45 @@ class BackupExportSelectionTest {
         assertTrue(allEnabled.newSessionChoice().images)
         assertFalse(AppBackupSelection().withAllSessionImages(false).withAllSessions(catalog).sessions.getValue("a").images)
         assertFalse(catalog.lightSelection().newSessionChoice().images)
+    }
+
+    @Test fun sessionOnlyBackupBindsInheritedSiliconFlowAccountAtTheOriginalVisionEndpoint() {
+        val root = fixture()
+        val source = LlmApiAccount("default-account", "Default", "https://api.siliconflow.cn/v1")
+        val endpoint = "https://api.siliconflow.com/v1"
+        val owner = ModelConfig("text", "Text", "https://text.example/v1", "", "text", createdAt = 1, visionModelId = "vision")
+        val vision = ModelConfig("vision", "Vision", endpoint, "", "vision", createdAt = 1, isMultimodal = true)
+        write(root, "entities/app_settings.json", backupJson.encodeToString(AppSettings(defaultModelId = owner.id,
+            siliconFlowLlmAccountId = source.id)))
+        for (model in listOf(owner, vision)) {
+            write(root, "entities/model_configs/${model.id}.json", backupJson.encodeToString(model))
+        }
+        val selection = AppBackupSelection(characterIds = setOf("a"), sessions = mapOf("a" to BackupSessionChoice()))
+        val plan = BackupExportCatalog.read(root) {}.plan(selection)
+        assertEquals(setOf(source.id), plan.llmAccountIds)
+
+        val (plain, _) = roundTrip(root, selection)
+        assertNull(backupJson.decodeFromString<ModelConfig>(File(plain, "entities/model_configs/vision.json").readText()).llmAccountId)
+
+        val archive = temporary.newFile()
+        val password = "fixture-password".toCharArray()
+        val preferences = BackupPreferences(llmApiAccounts = listOf(BackupLlmApiAccount(source, "fixture-key")))
+        archive.outputStream().use { engine().create(root, temporary.newFolder(), it, password, 10, "fixture", preferences, plan) }
+        val work = temporary.newFolder()
+        archive.inputStream().use { engine().extract(it, password, work, temporary.newFolder(), 10) }
+        val models = File(work, "files/entities/model_configs")
+        val stagedVision = backupJson.decodeFromString<ModelConfig>(File(models, "vision.json").readText())
+        val stagedPreferences = backupJson.decodeFromString<BackupPreferences>(File(work, "preferences.json").readText())
+        val portable = stagedPreferences.llmApiAccounts.single()
+        assertEquals(portable.account.id, stagedVision.llmAccountId)
+        assertEquals(endpoint, portable.account.baseUrl)
+        assertEquals("fixture-key", portable.apiKey)
+        assertEquals(owner, backupJson.decodeFromString<ModelConfig>(File(models, "text.json").readText()))
+        assertNull(backupJson.decodeFromString<AppSettings>(File(work, "files/entities/app_settings.json").readText()).siliconFlowLlmAccountId)
+        assertNull(backupJson.decodeFromString<ModelConfig>(File(root, "entities/model_configs/vision.json").readText()).llmAccountId)
+
+        write(root, "entities/model_configs/vision.json", backupJson.encodeToString(vision.copy(requiresExplicitApiKey = true)))
+        assertTrue(BackupExportCatalog.read(root) {}.plan(selection).llmAccountIds.isEmpty())
     }
 
     @Test fun voiceAndArchiveBulkChoicesCoverAllSelectedAndFutureSessionsIndependently() {

@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.chatbar.data.local.entity.LlmApiAccount
+import com.example.chatbar.domain.model.hasChatVisibilityControl
+import com.example.chatbar.domain.model.visionProviderLabel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.chatbar.data.local.entity.FormatPromptPosition
 import com.example.chatbar.data.local.entity.ModelTemplate
@@ -62,13 +64,16 @@ fun ModelEditScreen(
 ) {
     val multimodalModels by viewModel.availableMultimodalModels.collectAsState()
     val apiAccounts by viewModel.apiAccounts.collectAsState()
+    val originalModel by viewModel.modelConfig.collectAsState()
     var showAddParam by remember { mutableStateOf(false) }
-    val canSave = !viewModel.savingModel && viewModel.displayName.isNotBlank() && viewModel.baseUrl.isNotBlank() &&
+    var visionSetup by remember { mutableStateOf<VisionSetup?>(null) }
+    val canSave = !viewModel.isSaving && viewModel.displayName.isNotBlank() && viewModel.baseUrl.isNotBlank() &&
         viewModel.modelName.isNotBlank()
     val context = LocalContext.current
     var lastBackPressAt by remember { mutableStateOf(0L) }
 
     BackHandler {
+        if (viewModel.isSaving) return@BackHandler
         val now = System.currentTimeMillis()
         if (now - lastBackPressAt <= 2000L) {
             onBack()
@@ -84,7 +89,7 @@ fun ModelEditScreen(
             CbTopBar(
                 title = if (modelId == null) "添加模型" else "编辑模型",
                 statusBarInset = true,
-                navigation = { CbIconButton(AppIcons.ArrowBack, "返回", onBack) },
+                navigation = { CbIconButton(AppIcons.ArrowBack, "返回", onBack, enabled = !viewModel.isSaving) },
                 actions = {
                     CbIconButton(
                         AppIcons.Save,
@@ -127,7 +132,7 @@ fun ModelEditScreen(
                     optionLabel = { it.account?.let { account -> "${account.displayName} · ${account.baseUrl}" } ?: "未绑定账户" },
                     onValueChange = { viewModel.selectLlmAccount(it.account) },
                     placeholder = if (viewModel.llmAccountId == null) "选择账户" else "当前账户不可用，请重新选择",
-                    enabled = !viewModel.savingModel
+                    enabled = !viewModel.isSaving
                 )
             }
             if (viewModel.llmAccountId != null) {
@@ -136,11 +141,15 @@ fun ModelEditScreen(
                 CbField("Base URL") {
                     CbInput(viewModel.baseUrl, { viewModel.baseUrl = it }, placeholder = "https://api.openai.com/v1")
                 }
-                CbField("API Key", description = "保存后会创建对应的命名账户。硅基流动接口可留空以使用其默认 Key。") {
+                val keyHelp = if (originalModel?.requiresExplicitApiKey == true) {
+                    "请绑定账户或填写此接口的 Key。"
+                } else {
+                    "硅基流动官方接口可留空使用默认 Key。启用明文 HTTP 后，本地 HTTP 留空表示无需鉴权。"
+                }
+                CbField("API Key", description = keyHelp) {
                     CbInput(viewModel.apiKey, { viewModel.apiKey = it }, placeholder = "填写此接口的 Key", secure = true)
                 }
             }
-            viewModel.accountSaveError?.let { CbText(it, color = ChatBarTheme.colors.destructive) }
             CbField("模型标识") {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     CbInput(
@@ -184,6 +193,14 @@ fun ModelEditScreen(
 
             CbDivider()
             SectionTitle("多模态")
+            if (viewModel.isMultimodal || originalModel?.hasChatVisibilityControl() == true) {
+                SettingRow(
+                    title = "加入对话模型列表",
+                    description = "开启后可在对话列表中选择。已经绑定此模型的会话和默认设置继续使用它。",
+                    checked = viewModel.selectableForChat,
+                    onCheckedChange = { viewModel.selectableForChat = it }
+                )
+            }
             SettingRow(
                 title = "多模态模型",
                 description = "开启后，模型可以直接接收并识别用户图片。",
@@ -191,18 +208,32 @@ fun ModelEditScreen(
                 onCheckedChange = { viewModel.isMultimodal = it }
             )
             if (!viewModel.isMultimodal) {
-                val options = listOf(VisionOption(null, "不关联视觉模型")) +
-                    multimodalModels.map { VisionOption(it.id, it.displayName) }
+                val configured = (listOfNotNull(viewModel.stagedVisionModel) + multimodalModels)
+                    .groupBy { "${it.displayName} · ${visionProviderLabel(it.baseUrl)}" }
+                    .flatMap { (label, models) ->
+                        models.mapIndexed { index, model ->
+                            VisionOption(model.id, if (models.size == 1) label else "$label · 连接 ${index + 1}")
+                        }
+                    }
+                val options = listOf(
+                    VisionOption(null, "不关联视觉模型"),
+                    VisionOption(null, "从当前接口添加…", VisionSetup.Current),
+                    VisionOption(null, "新增其他接口…", VisionSetup.Other)
+                ) + configured
                 CbField("图片解析视觉模型", description = "文本模型收到图片时，先由此模型生成描述。") {
                     CbSelect(
-                        value = options.firstOrNull { it.id == viewModel.visionModelId },
+                        value = options.firstOrNull { it.setup == null && it.id == viewModel.visionModelId },
                         options = options,
                         optionLabel = { it.label },
-                        onValueChange = { viewModel.visionModelId = it.id },
-                        placeholder = "选择视觉模型"
+                        onValueChange = { option ->
+                            if (option.setup != null) visionSetup = option.setup else viewModel.selectVisionModel(option.id)
+                        },
+                        placeholder = "选择视觉模型",
+                        enabled = !viewModel.isSaving
                     )
                 }
             }
+            viewModel.saveError?.let { error -> CbText(error, color = ChatBarTheme.colors.destructive) }
 
             CbDivider()
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -222,6 +253,20 @@ fun ModelEditScreen(
             }
             Spacer(Modifier.height(bottomInset))
         }
+    }
+
+    visionSetup?.let { setup ->
+        VisionModelSetupDialog(
+            currentBaseUrl = viewModel.baseUrl.takeIf { setup == VisionSetup.Current },
+            currentApiKey = viewModel.apiKey.takeIf { setup == VisionSetup.Current }.orEmpty(),
+            currentAccountId = viewModel.llmAccountId.takeIf { setup == VisionSetup.Current },
+            apiAccounts = apiAccounts,
+            onDismiss = { visionSetup = null },
+            onSelect = { model ->
+                viewModel.stageVisionModel(model)
+                visionSetup = null
+            }
+        )
     }
 
     if (viewModel.showModelPicker) {
@@ -377,7 +422,8 @@ private fun PresetGrid(existingKeys: Set<String>, onAdd: (CommonParamPreset) -> 
     }
 }
 
-private data class VisionOption(val id: String?, val label: String)
+private enum class VisionSetup { Current, Other }
+private data class VisionOption(val id: String?, val label: String, val setup: VisionSetup? = null)
 private data class LlmAccountOption(val account: LlmApiAccount?)
 private enum class ParamType(val label: String) { Number("数字"), Boolean("布尔"), String("文本") }
 private data class CommonParamPreset(

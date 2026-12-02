@@ -57,8 +57,10 @@ class LlmApiAccountRepository internal constructor(private val vault: LlmApiAcco
         commit(connections + (id to LlmApiConnection(account, apiKey?.let(::credential) ?: old.apiKey, old.legacySource)))
     }
 
-    internal suspend fun remove(id: String) = mutate {
-        if (id in connections) commit(connections - id)
+    internal suspend fun remove(id: String) = removeAll(setOf(id))
+
+    internal suspend fun removeAll(ids: Set<String>) = mutate {
+        if (ids.any { it in connections }) commit(connections - ids)
     }
 
     /** Idempotent across app restarts, including a failure after the secret is written. */
@@ -66,14 +68,16 @@ class LlmApiAccountRepository internal constructor(private val vault: LlmApiAcco
         source: String,
         displayName: String,
         baseUrl: String,
-        apiKey: String
+        apiKey: String,
+        newId: String = UUID.randomUUID().toString()
     ): LlmApiAccount = mutate {
         val endpoint = endpoint(baseUrl)
         val key = credential(apiKey)
         val prior = connections.values.firstOrNull {
             it.legacySource == source && it.account.baseUrl == endpoint && it.apiKey == key
         }
-        prior?.account ?: LlmApiAccount(UUID.randomUUID().toString(), name(displayName), endpoint).also { account ->
+        prior?.account ?: LlmApiAccount(newId, name(displayName), endpoint).also { account ->
+            check(newId !in connections) { "对话 API 账户记录已变化，请重试" }
             commit(connections + (account.id to LlmApiConnection(account, key, source)))
         }
     }
