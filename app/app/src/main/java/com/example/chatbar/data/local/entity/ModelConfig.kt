@@ -79,7 +79,9 @@ data class ModelConfig(
     val supportsDisableThinking: Boolean = false,
     val sourcePresetKey: String? = null,
     val sourcePresetVersion: Int? = null,
-    val createdAt: Long
+    val createdAt: Long,
+    val llmAccountId: String? = null,
+    val legacyLlmKeyMigrationComplete: Boolean = false
 ) {
     companion object {
         @OptIn(ExperimentalUuidApi::class)
@@ -113,7 +115,9 @@ data class EmbeddingConfig(
     val baseUrl: String,
     val apiKey: String,
     val modelName: String,
-    val dimensions: Int = 1536
+    val dimensions: Int = 1536,
+    val llmAccountId: String? = null,
+    val legacyLlmKeyMigrationComplete: Boolean = false
 ) {
     companion object {
         @OptIn(ExperimentalUuidApi::class)

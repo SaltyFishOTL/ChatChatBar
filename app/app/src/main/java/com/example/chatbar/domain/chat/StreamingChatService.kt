@@ -9,9 +9,11 @@ import com.example.chatbar.domain.prompt.AiTaskFailureKind
 import com.example.chatbar.domain.prompt.AiTaskMessageAssembler
 import com.example.chatbar.domain.prompt.AiTaskRefusalPolicy
 import com.example.chatbar.domain.prompt.AiTaskEmptyResponseException
+import com.example.chatbar.domain.prompt.AiTaskRefusalException
 import com.example.chatbar.domain.prompt.aiTaskFailureKind
 import com.example.chatbar.utils.DebugLogManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.Channel
@@ -189,6 +191,12 @@ class StreamingChatService(
         .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
         .build()
+    private val accountClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+
+    private fun requestClient(model: ModelConfig, readTimeoutSeconds: Long? = null): OkHttpClient {
+        val selected = if (model.llmAccountId != null) accountClient else client
+        return readTimeoutSeconds?.let { selected.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: selected
+    }
 
     /**
      * 流式聊天补全
@@ -213,6 +221,7 @@ class StreamingChatService(
         storyOutlineRequest: Boolean = false
     ): Flow<StreamEvent> = callbackFlow {
         val maxRetries = 2
+        val captureProviderText = modelConfig.apiKey.isBlank()
         var retryCount = 0
         var shouldStop = false
 
@@ -302,18 +311,24 @@ class StreamingChatService(
                                 DebugLogManager.appendResponseChunk(mainLogId, "[实验模式] 模型返回普通文本，未调用 game_content")
                             }
                         } catch (error: Exception) {
-                            finalEvent = StreamEvent.Error(error.message ?: "实验模式工具回复解析失败", cause = error)
+                            finalEvent = if (captureProviderText) {
+                                StreamEvent.Error(error.message ?: "实验模式工具回复解析失败", cause = error)
+                            } else {
+                                StreamEvent.Error("实验模式工具回复解析失败", AiTaskFailureKind.FORMAT)
+                            }
                             finalCompleted = false
                             replyCompletion.updateAndGet { it.copy(transportFailed = true) }
                         }
                     }
                     shouldStop = true
                     onReplyCompletion(replyCompletion.get())
-                    DebugLogManager.recordCompletion(mainLogId, replyCompletion.get().finishReason, replyCompletion.get().refused)
+                    DebugLogManager.recordCompletion(
+                        mainLogId, replyCompletion.get().finishReason.forModelLog(captureProviderText), replyCompletion.get().refused
+                    )
                     if (finalCompleted) {
                         com.example.chatbar.utils.DebugLogManager.completeRequest(mainLogId)
                     } else if (finalEvent is StreamEvent.Error) {
-                        com.example.chatbar.utils.DebugLogManager.logError(mainLogId, finalEvent.message)
+                        DebugLogManager.logError(mainLogId, finalEvent.message, finalEvent.failureKind)
                     }
                     trySend(finalEvent)
                     resumeAttempt()
@@ -330,7 +345,7 @@ class StreamingChatService(
                         if (terminalDelivered.get()) return
                         if (data.trim() == "[DONE]") {
                             finishReasonCompletionJob?.cancel()
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(mainLogId, data)
+                            DebugLogManager.appendResponseChunk(mainLogId, data)
                             deliverTerminal(eventSource, StreamEvent.Done, completed = true)
                             return
                         }
@@ -355,7 +370,7 @@ class StreamingChatService(
                                     refused = previous.refused || delta.refused
                                 )
                             }
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
+                            DebugLogManager.appendResponseChunk(
                                 sessionId = mainLogId,
                                 chunkData = data,
                                 deltaText = delta.content,
@@ -382,10 +397,13 @@ class StreamingChatService(
                                 }
                             }
                         } catch (e: Exception) {
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(mainLogId, data)
+                            if (captureProviderText) DebugLogManager.appendResponseChunk(mainLogId, data)
                             deliverTerminal(
                                 eventSource,
-                                StreamEvent.Error("解析 SSE 数据失败: ${e.message}"),
+                                StreamEvent.Error(
+                                    if (captureProviderText) "解析 SSE 数据失败: ${e.message}" else "模型返回的流式数据格式不兼容",
+                                    AiTaskFailureKind.FORMAT
+                                ),
                                 completed = false
                             )
                         }
@@ -406,7 +424,9 @@ class StreamingChatService(
                             deliverTerminal(eventSource, StreamEvent.Done, completed = true)
                             return
                         }
-                        val body = try { response?.body?.string() } catch (_: Exception) { null }
+                        val body = if (captureProviderText || response?.code == 400) {
+                            runCatching { response?.body?.string() }.getOrNull()
+                        } else null
 
                         if (retryCount < maxRetries && response?.code == 400 && body?.contains("20015") == true) {
                             retrying = true
@@ -419,20 +439,11 @@ class StreamingChatService(
                             return
                         }
 
-                        val errorMsg = buildString {
-                            append("流式请求失败")
-                            if (response != null) {
-                                append(" (${response.code})")
-                                if (!body.isNullOrBlank()) append(": $body")
-                            }
-                            if (t != null) {
-                                append(" - ${t.message}")
-                            }
-                            if (retryCount > 0) append(" (已重试${retryCount}次)")
-                        }
+                        val error = modelConfig.providerFailure("流式请求失败", response, body, t)
+                        val suffix = if (retryCount > 0) " (已重试${retryCount}次)" else ""
                         deliverTerminal(
                             eventSource,
-                            StreamEvent.Error(errorMsg),
+                            StreamEvent.Error(error.message.orEmpty() + suffix, error.aiTaskFailureKind(), error),
                             completed = false
                         )
                     }
@@ -455,7 +466,7 @@ class StreamingChatService(
                     }
                 }
 
-                val eventSource = EventSources.createFactory(client)
+                val eventSource = EventSources.createFactory(requestClient(modelConfig))
                     .newEventSource(request, listener)
 
                 continuation.invokeOnCancellation {
@@ -519,6 +530,7 @@ class StreamingChatService(
         emitOrdinaryPreview: Boolean = false,
         onToolReplyPrefixReader: ((() -> List<String>) -> Unit)? = null,
     ): Flow<StreamEvent> = callbackFlow {
+        val captureProviderText = modelConfig.apiKey.isBlank()
         val context = taskContext?.forRequest()
         val actualMessages = context?.let { AiTaskMessageAssembler.assemble(messages, it) } ?: messages
         val experimentalApiMode = experimentalApiModeEnabled()
@@ -600,12 +612,12 @@ class StreamingChatService(
                             DebugLogManager.appendResponseChunk(logId, "[实验模式] 模型返回普通文本，未调用 game_content")
                         }
                     } catch (error: Exception) {
-                        fail(eventSource, error)
+                        fail(eventSource, if (captureProviderText) error else IllegalArgumentException("实验模式工具回复解析失败"))
                         return
                     }
                 }
                 val content = text.toString()
-                val rejection = AiTaskRefusalPolicy.failure(content, finishReason, refused)
+                val rejection = AiTaskRefusalPolicy.failure(content, finishReason.forModelLog(captureProviderText), refused)
                 if (rejection != null) {
                     fail(eventSource, rejection)
                     return
@@ -654,11 +666,11 @@ class StreamingChatService(
                             rawDelta.copy(content = decodedContent)
                         }
                     } catch (error: Exception) {
-                        DebugLogManager.appendResponseChunk(logId, data)
-                        fail(eventSource, IllegalArgumentException(
-                            "解析 SSE 数据失败: ${error.message}\n原始数据: ${data.take(2000)}",
-                            error
-                        ))
+                        if (captureProviderText) DebugLogManager.appendResponseChunk(logId, data)
+                        val failure = if (captureProviderText) IllegalArgumentException(
+                            "解析 SSE 数据失败: ${error.message}\n原始数据: ${data.take(2000)}", error
+                        ) else IllegalArgumentException("模型返回的流式数据格式不兼容")
+                        fail(eventSource, failure)
                         return
                     }
                     finishReason = delta.finishReason ?: finishReason
@@ -669,7 +681,7 @@ class StreamingChatService(
                     }
                     progress?.append(logId, delta.reasoningContent, delta.content)
                     DebugLogManager.appendResponseChunk(logId, data, delta.content, delta.reasoningContent)
-                    DebugLogManager.recordCompletion(logId, finishReason, refused)
+                    DebugLogManager.recordCompletion(logId, finishReason.forModelLog(captureProviderText), refused)
                     parsePromptCacheUsage(data)?.let {
                         DebugLogManager.recordPromptCacheUsage(logId, it)
                         trySend(StreamEvent.Usage(it))
@@ -697,15 +709,9 @@ class StreamingChatService(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 synchronized(lock) {
                     if (closed.get()) return
-                    val body = runCatching { response?.body?.string() }.getOrNull()
-                    val rejection = AiTaskRefusalPolicy.failure(text.toString(), finishReason, refused)
-                    fail(eventSource, rejection ?: ModelRequestException(
-                        message = "流式文本补全失败${response?.code?.let { " ($it)" }.orEmpty()}: ${body?.take(2000) ?: t?.message.orEmpty()}",
-                        httpStatus = response?.code,
-                        traceId = response?.header("x-request-id") ?: response?.header("x-trace-id"),
-                        retryAfterMillis = response?.header("Retry-After")?.toRetryAfterMillis(),
-                        cause = t
-                    ))
+                    val body = if (captureProviderText) runCatching { response?.body?.string() }.getOrNull() else null
+                    val rejection = AiTaskRefusalPolicy.failure(text.toString(), finishReason.forModelLog(captureProviderText), refused)
+                    fail(eventSource, rejection ?: modelConfig.providerFailure("流式文本补全失败", response, body, t))
                 }
             }
 
@@ -717,7 +723,7 @@ class StreamingChatService(
                 }
             }
         }
-        val requestClient = readTimeoutSeconds?.let { client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: client
+        val requestClient = requestClient(modelConfig, readTimeoutSeconds)
         val eventSource = EventSources.createFactory(requestClient).newEventSource(request, listener)
         // Heartbeats/comments keep socket reads alive without advancing the model output.
         val inactivitySeconds = readTimeoutSeconds ?: READ_TIMEOUT
@@ -778,6 +784,7 @@ class StreamingChatService(
         readTimeoutSeconds: Long? = null,
         taskContext: AiTaskContext? = null
     ): String {
+        val captureProviderText = modelConfig.apiKey.isBlank()
         val context = taskContext?.forRequest()
         val actualMessages = context?.let { AiTaskMessageAssembler.assemble(messages, it) } ?: messages
         val experimentalApiMode = experimentalApiModeEnabled()
@@ -800,29 +807,26 @@ class StreamingChatService(
                 val request = Request.Builder().url(url).addModelApiAuthorization(modelConfig.apiKey)
                     .addHeader("Content-Type", "application/json")
                     .post(requestBody.toRequestBody(JSON_MEDIA_TYPE)).build()
-                val requestClient = readTimeoutSeconds?.let { client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: client
+                val requestClient = requestClient(modelConfig, readTimeoutSeconds)
                 val call = requestClient.newCall(request)
                 continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
                         if (continuation.isActive) continuation.resumeWithException(
-                            ModelRequestException("文本补全请求失败: ${e.message}", cause = e)
+                            modelConfig.providerFailure("文本补全请求失败", cause = e)
                         )
                     }
                     override fun onResponse(call: Call, response: Response) {
                         response.use {
                             try {
-                                val raw = response.body?.string().orEmpty()
                                 if (!continuation.isActive) return
-                                if (!response.isSuccessful) continuation.resumeWithException(ModelRequestException(
-                                    "文本补全失败 (${response.code}): ${raw.take(2000)}",
-                                    httpStatus = response.code,
-                                    traceId = response.header("x-request-id") ?: response.header("x-trace-id"),
-                                    retryAfterMillis = response.header("Retry-After")?.toRetryAfterMillis()
-                                )) else continuation.resume(raw)
+                                if (!response.isSuccessful) {
+                                    val raw = if (captureProviderText) response.body?.string() else null
+                                    continuation.resumeWithException(modelConfig.providerFailure("文本补全失败", response, raw))
+                                } else continuation.resume(response.body?.string().orEmpty())
                             } catch (error: IOException) {
                                 if (continuation.isActive) continuation.resumeWithException(
-                                    ModelRequestException("读取文本补全响应失败: ${error.message}", cause = error)
+                                    modelConfig.providerFailure("读取文本补全响应失败", cause = error)
                                 )
                             }
                         }
@@ -830,7 +834,7 @@ class StreamingChatService(
                 })
             }
             DebugLogManager.appendResponseChunk(logId, body)
-            val finishReason = parseFinishReason(body)
+            val finishReason = parseFinishReason(body).forModelLog(captureProviderText)
             val refused = AiTaskRefusalPolicy.responseRefused(body)
             DebugLogManager.recordCompletion(logId, finishReason, refused)
             parsePromptCacheUsage(body)?.let { DebugLogManager.recordPromptCacheUsage(logId, it) }
@@ -850,8 +854,14 @@ class StreamingChatService(
             DebugLogManager.completeRequest(logId)
             return content
         } catch (error: Throwable) {
-            DebugLogManager.logError(logId, error.message ?: error::class.java.simpleName, error.aiTaskFailureKind())
-            throw error
+            val safeError = when {
+                captureProviderText -> error
+                error is CancellationException || error is ModelRequestException || error is ModelResponseTruncatedException ||
+                    error is AiTaskRefusalException || error is AiTaskEmptyResponseException -> error
+                else -> IllegalArgumentException("模型返回的数据格式不兼容")
+            }
+            DebugLogManager.logError(logId, safeError.message ?: safeError::class.java.simpleName, error.aiTaskFailureKind())
+            throw safeError
         }
     }
 
@@ -1082,7 +1092,7 @@ class StreamingChatService(
     }
 
     /** 从非流式响应解析完整回复内容 */
-    private fun parseNonStreamResponse(body: String, experimentalApiMode: Boolean = false): String {
+    private fun parseNonStreamResponse(body: String, experimentalApiMode: Boolean): String {
         val obj = json.decodeFromString<JsonObject>(body)
         val message = obj["choices"]?.jsonArray?.firstOrNull()
             ?.jsonObject?.get("message")
@@ -1158,6 +1168,35 @@ class ModelRequestException(
     val isRetryable: Boolean get() = httpStatus == null || httpStatus in setOf(408, 425, 429) ||
         (httpStatus != null && httpStatus in 500..599)
 }
+
+private fun ModelConfig.providerFailure(
+    summary: String,
+    response: Response? = null,
+    body: String? = null,
+    cause: Throwable? = null
+): ModelRequestException {
+    val captureProviderText = apiKey.isBlank()
+    val status = response?.code
+    val detail = if (captureProviderText) {
+        (body?.takeIf { it.isNotBlank() } ?: cause?.message)?.take(2000)
+    } else when (status) {
+        401, 403 -> "请检查模型使用的 API Key 和访问权限"
+        404 -> "请检查模型的 API 地址和模型标识"
+        429 -> "服务限制了请求频率，请稍后再试"
+        null -> "请检查网络、代理及模型的 API 地址"
+        else -> if (status in 300..399) "请填写服务商最终使用的 API 地址" else null
+    }
+    return ModelRequestException(
+        message = summary + status?.let { " (HTTP $it)" }.orEmpty() + detail?.let { "：$it" }.orEmpty(),
+        httpStatus = status,
+        traceId = if (captureProviderText) response?.header("x-request-id") ?: response?.header("x-trace-id") else null,
+        retryAfterMillis = response?.header("Retry-After")?.toRetryAfterMillis(),
+        cause = cause.takeIf { captureProviderText }
+    )
+}
+
+private fun String?.forModelLog(captureProviderText: Boolean): String? =
+    takeIf { captureProviderText || it in setOf("stop", "length", "content_filter", "tool_calls", "function_call") }
 
 internal const val MODEL_OUTPUT_TRUNCATED_MESSAGE =
     "模型服务返回输出截断（finish_reason=length），本次内容未完整生成"

@@ -78,7 +78,8 @@ internal class BackupArchive(
                                 converted.bufferedWriter().use { writer ->
                                     BackupJsonStream(reader, writer, checkActive = checkActive,
                                         editorDraft = relative.startsWith("entities/edit_drafts/"),
-                                        replaceValue = { fields -> selection?.replacement(source, fields) },
+                                        replaceValue = { fields -> llmCredentialRedaction(relative, fields)
+                                            ?: selection?.replacement(source, fields) },
                                         extraRootFields = selection?.extraFields(source).orEmpty()
                                     ) { path, fields ->
                                         portablePath(selection?.resourcePath(source, path, fields) ?: path,

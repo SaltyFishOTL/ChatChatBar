@@ -1,8 +1,10 @@
 package com.example.chatbar.domain.backup
 
 import com.example.chatbar.data.local.entity.ChatMessage
+import com.example.chatbar.data.local.entity.AppSettings
 import com.example.chatbar.data.local.entity.MessageRole
 import com.example.chatbar.data.local.entity.MomentPost
+import com.example.chatbar.data.local.entity.ModelConfig
 import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -14,7 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class BackupArchiveTest {
-    @get:Rule val temporary = TemporaryFolder()
+    @get:Rule val temporary = TemporaryFolder(File(System.getProperty("java.io.tmpdir")).canonicalFile)
     private val json = Json { encodeDefaults = true }
     private fun engine() = BackupArchive({}, { _, _, _ -> }, { File(it).inputStream() })
 
@@ -77,6 +79,44 @@ class BackupArchiveTest {
             archive.inputStream().use { engine().extract(it, password, temporary.newFolder("truncated"), target, 5) }
         }
         assertEquals("original", original.readText())
+    }
+
+    @Test fun fullAndSelectedArchivesKeepModelReferencesWithoutLegacyInlineLlmKeys() {
+        val source = temporary.newFolder("llm-source")
+        val model = ModelConfig(
+            id = "pro", displayName = "Pro", baseUrl = "https://llm.example/v1",
+            apiKey = "synthetic-old-inline-key", modelName = "pro",
+            visionModelId = "flash", llmAccountId = "account-id", createdAt = 1
+        )
+        val settings = AppSettings(defaultModelId = "pro", siliconFlowApiKey = "synthetic-old-default-key",
+            siliconFlowLlmAccountId = "default-account-id")
+        File(source, "entities/model_configs/pro.json").apply {
+            parentFile!!.mkdirs()
+            writeText(json.encodeToString(model))
+        }
+        File(source, "entities/app_settings.json").writeText(json.encodeToString(settings))
+        val plan = BackupExportCatalog.read(source) {}.plan(
+            AppBackupSelection(globalOptions = setOf("models", "siliconFlowApiKey"))
+        )
+        for (selection in listOf(null, plan)) {
+            val archive = temporary.newFile()
+            archive.outputStream().use {
+                engine().create(source, temporary.newFolder(), it, null, 10, "fixture", BackupPreferences(), selection)
+            }
+            val work = temporary.newFolder()
+            archive.inputStream().use {
+                engine().extract(it, null, work, temporary.newFolder(), 10)
+            }
+            val modelJson = File(work, "files/entities/model_configs/pro.json").readText()
+            val settingsJson = File(work, "files/entities/app_settings.json").readText()
+            assertEquals(model.copy(apiKey = ""), json.decodeFromString<ModelConfig>(modelJson))
+            val archivedSettings = json.decodeFromString<AppSettings>(settingsJson)
+            assertEquals("", archivedSettings.siliconFlowApiKey)
+            assertEquals(settings.siliconFlowLlmAccountId, archivedSettings.siliconFlowLlmAccountId)
+            if (selection == null) assertEquals(settings.copy(siliconFlowApiKey = ""), archivedSettings)
+        }
+        assertEquals(model, json.decodeFromString<ModelConfig>(File(source, "entities/model_configs/pro.json").readText()))
+        assertEquals(settings, json.decodeFromString<AppSettings>(File(source, "entities/app_settings.json").readText()))
     }
 
     @Test fun unrelatedRuntimeAndUnknownStoresAreExcludedWithoutChangingUserFiles() {
