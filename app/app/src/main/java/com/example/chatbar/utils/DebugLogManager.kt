@@ -77,6 +77,7 @@ object DebugLogManager {
     val logs: StateFlow<List<DebugLogEntry>> = _logs.asStateFlow()
     private val activeLogs = mutableMapOf<String, String>()
     private val requestSecrets = mutableMapOf<String, List<String>>()
+    private val responseRedactors = mutableMapOf<String, ResponseLogRedactor>()
 
     @Synchronized
     fun startRequest(
@@ -88,7 +89,8 @@ object DebugLogManager {
         ragChunks: List<String>,
         taskContext: AiTaskContext? = null,
         confirmationText: String = "",
-        secrets: List<String> = emptyList()
+        secrets: List<String> = emptyList(),
+        streamingResponse: Boolean = false
     ): String {
         if (taskContext?.stage == AiTaskStage.REPAIR) {
             val previous = _logs.value.lastOrNull { it.taskId == taskContext.taskId && it.taskKind == taskContext.kind.name }
@@ -97,9 +99,11 @@ object DebugLogManager {
             }
         }
         val id = taskContext?.requestId ?: UUID.randomUUID().toString()
-        requestSecrets[id] = secrets.filter(String::isNotBlank)
+        val logSecrets = secrets.filter(String::isNotBlank)
             .flatMap { listOf(it, JsonPrimitive(it).toString().removeSurrounding("\"")) }
             .distinct().sortedByDescending(String::length)
+        requestSecrets[id] = logSecrets
+        if (logSecrets.isNotEmpty()) responseRedactors[id] = ResponseLogRedactor(logSecrets, MAX_TEXT_CHARS, streamingResponse)
         val sanitized = scrub(id, requestBodyJson)
         val entry = DebugLogEntry(
             id = id,
@@ -129,15 +133,17 @@ object DebugLogManager {
     @Synchronized
     fun appendResponseChunk(sessionId: String, chunkData: String, deltaText: String? = null, reasoningText: String? = null) {
         update(sessionId) { entry ->
-            val canonicalChunk = if ('\\' in chunkData && !requestSecrets[entry.id].isNullOrEmpty()) {
-                runCatching { Json.parseToJsonElement(chunkData).toString() }.getOrNull()
-            } else null
-            val safeChunk = canonicalChunk?.let { original ->
-                scrub(entry.id, original).takeIf { it != original }
-            } ?: chunkData
-            val sse = scrub(entry.id, entry.rawSseOutputText + safeChunk + "\n")
-            val ai = scrub(entry.id, entry.rawAiOutputText + deltaText.orEmpty())
-            val reasoning = scrub(entry.id, entry.rawReasoningOutputText + reasoningText.orEmpty())
+            val redactor = responseRedactors[entry.id]
+            val sse = if (redactor?.buffersSse == true) {
+                redactor.appendSse(chunkData)
+                entry.rawSseOutputText
+            } else {
+                entry.rawSseOutputText + scrubFrame(entry.id, chunkData) + "\n"
+            }
+            val aiDelta = redactor?.content?.append(deltaText.orEmpty()) ?: deltaText.orEmpty()
+            val reasoningDelta = redactor?.reasoning?.append(reasoningText.orEmpty()) ?: reasoningText.orEmpty()
+            val ai = scrub(entry.id, entry.rawAiOutputText + aiDelta)
+            val reasoning = scrub(entry.id, entry.rawReasoningOutputText + reasoningDelta)
             val outputWeight = entry.outputWeightedChars + tokenWeight(deltaText.orEmpty())
             entry.copy(
                 rawSseOutput = StringBuilder(bounded(sse)),
@@ -145,14 +151,18 @@ object DebugLogManager {
                 rawReasoningOutput = StringBuilder(bounded(reasoning)),
                 estimatedCompletionTokens = (outputWeight * 0.4).toInt(),
                 outputWeightedChars = outputWeight,
-                logTruncated = entry.logTruncated || maxOf(sse.length, ai.length, reasoning.length) > MAX_TEXT_CHARS
+                logTruncated = entry.logTruncated || redactor?.sseTruncated == true ||
+                    maxOf(sse.length, ai.length, reasoning.length) > MAX_TEXT_CHARS
             )
         }
     }
 
     @Synchronized
     fun completeRequest(sessionId: String) {
-        update(sessionId) { it.copy(isCompleted = true, completedAt = System.currentTimeMillis()) }
+        update(sessionId) { entry ->
+            finalizeResponse(entry, complete = entry.finishReason != "length")
+                .copy(isCompleted = true, completedAt = System.currentTimeMillis())
+        }
         removeActive(sessionId)
     }
 
@@ -174,8 +184,8 @@ object DebugLogManager {
 
     @Synchronized
     fun logError(sessionId: String, errorMsg: String, failureKind: AiTaskFailureKind? = null) {
-        update(sessionId) { it.copy(
-            error = bounded(scrub(it.id, errorMsg)),
+        update(sessionId) { entry -> finalizeResponse(entry, complete = false).copy(
+            error = bounded(scrub(entry.id, errorMsg)),
             failureKind = failureKind,
             isCompleted = true,
             completedAt = System.currentTimeMillis()
@@ -225,6 +235,31 @@ object DebugLogManager {
         val retained = _logs.value.mapTo(mutableSetOf()) { it.id }
         activeLogs.entries.removeAll { it.value !in retained }
         requestSecrets.keys.retainAll(retained)
+        responseRedactors.keys.retainAll(retained)
+    }
+
+    private fun finalizeResponse(entry: DebugLogEntry, complete: Boolean): DebugLogEntry {
+        val redactor = responseRedactors.remove(entry.id) ?: return entry
+        val sse = entry.rawSseOutputText + redactor.renderSse(complete) { scrubFrame(entry.id, it) }
+        val ai = scrub(entry.id, entry.rawAiOutputText + redactor.content.pending.takeIf { complete }.orEmpty())
+        val reasoning = scrub(entry.id, entry.rawReasoningOutputText + redactor.reasoning.pending.takeIf { complete }.orEmpty())
+        return entry.copy(
+            rawSseOutput = StringBuilder(bounded(sse, truncated = redactor.sseTruncated)),
+            rawAiOutput = StringBuilder(bounded(ai)),
+            rawReasoningOutput = StringBuilder(bounded(reasoning)),
+            logTruncated = entry.logTruncated || maxOf(sse.length, ai.length, reasoning.length) > MAX_TEXT_CHARS
+        )
+    }
+
+    private fun scrubFrame(id: String, frame: String): String {
+        if ('\\' in frame && !requestSecrets[id].isNullOrEmpty()) {
+            val canonical = runCatching { Json.parseToJsonElement(frame).toString() }.getOrNull()
+            if (canonical != null) {
+                val redacted = scrub(id, canonical)
+                if (redacted != canonical) return redacted
+            }
+        }
+        return scrub(id, frame)
     }
 
     private fun scrub(id: String, text: String): String =
@@ -235,7 +270,7 @@ object DebugLogManager {
 
     private fun tokenWeight(text: String): Long = text.sumOf { if (it.code in 0x4E00..0x9FA5) 2L else 1L }
 
-    private fun bounded(text: String): String = if (text.length <= MAX_TEXT_CHARS) text else
+    private fun bounded(text: String, truncated: Boolean = false): String = if (!truncated && text.length <= MAX_TEXT_CHARS) text else
         text.take(MAX_TEXT_CHARS - TRUNCATED.length) + TRUNCATED
 
     internal fun sanitizeForDisplay(text: String): String = text

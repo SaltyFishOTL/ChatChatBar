@@ -248,7 +248,8 @@ class StreamingChatService(
             systemPrompt = systemPrompt,
             ragChunks = ragChunks,
             taskContext = if (storyOutlineRequest) AiTaskContext(AiTaskKind.STORY_OUTLINE).forRequest() else null,
-            secrets = listOf(modelConfig.apiKey)
+            secrets = listOf(modelConfig.apiKey),
+            streamingResponse = true
         )
 
         while (!shouldStop && retryCount <= maxRetries) {
@@ -556,7 +557,8 @@ class StreamingChatService(
             modelName = modelConfig.displayName, apiUrl = url, requestBodyJson = requestBody,
             systemPrompt = "", ragChunks = emptyList(), taskContext = context,
             confirmationText = context?.let { AiTaskMessageAssembler.addedText(messages, it) }.orEmpty(),
-            secrets = listOf(modelConfig.apiKey)
+            secrets = listOf(modelConfig.apiKey),
+            streamingResponse = true
         )
         val request = Request.Builder().url(url).addModelApiAuthorization(modelConfig.apiKey)
             .addHeader("Content-Type", "application/json").addHeader("Accept", "text/event-stream")
