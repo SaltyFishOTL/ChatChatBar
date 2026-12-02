@@ -111,7 +111,7 @@ object NarrativeHistoryEcho {
         "[ \\t]*(?:（[ \\t]*标签是固定输出的一部分[ \\t]*）|\\([ \\t]*标签是固定输出的一部分[ \\t]*\\))[ \\t]*[。.]?[ \\t]*",
     )
     private const val keepTemplateTags =
-        "(?:(?:必须|务必|请)(?:逐字|原样|完整)保留(?:以下)?首尾标签|" +
+        "(?:(?:必须|务必|请)(?:逐字|原样|完整)?保留(?:以下)?首尾标签|" +
             "(?:keep|preserve)[ \\t]+(?:both|the)[ \\t]+(?:opening and closing[ \\t]+)?tags[ \\t]+" +
             "(?:verbatim|exactly as (?:written|shown)))"
     private const val templateSlotName = "[\\p{L}][\\p{L}\\p{N}_ -]{0,31}"

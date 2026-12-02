@@ -43,6 +43,8 @@ Do not move behavior between these owners without tracing every caller and test.
 
 ## Layer Invariants
 
+- Explicit Chinese tag-retention commands beginning with `必须`, `务必`, or `请` accept optional emphasis (`逐字`/`原样`/`完整`) and the existing `以下` qualifier. `ChineseTemplateTagRetentionTest` covers their shared fenced-template paths, actual format dispatch position, preview/Stop/completion, and unchanged example/prohibition boundaries.
+
 - Core contains the resolved character-card system prompt plus CCB creator identity. `systemPromptTemplate(overrideContent)` always retains `SYSTEM_PROMPT_PREFIX` and `SYSTEM_PROMPT_SUFFIX`; cards replace only `SYSTEM_PROMPT_REPLACEABLE_CONTENT`, and `{{original}}` inserts only that default middle content. Blank overrides use the default middle. Character, supplementary and player settings are separate logical system messages; reply constraints belong only to positioned requirements.
 - Chat request uses separate character, setting-reference (World Book + non-CHAT_MEMORY RAG), supplementary, player, narrative-mode, reply-constraint, and memory-RAG fields. Legacy `dynamicSystemPrompt` remains an aggregate for compatibility; never inject it alongside these request fields.
 - Final logical order: core + creator identity → CCB first ack / contract / confirmation → optional START requirements → character → World Book + setting RAG → supplementary → player → narrative mode → CCB context approval → Archive → earlier history → memory RAG → HEAD/timeline → optional story outline → previous turn → CCB continuation → current user → character post-history + optional END requirements → optional format-card strong suffix → narrative-mode strong tail → CCB assistant acknowledgement tail.
