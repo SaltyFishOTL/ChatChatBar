@@ -262,25 +262,28 @@ internal fun selectFormatRepairModel(
 internal fun selectChatModel(
     requestedId: String?,
     appSettings: AppSettings,
-    available: List<ModelConfig>
-): ModelConfig? = available.firstOrNull { it.id == requestedId }
-    ?: selectDefaultChatModel(appSettings, available)
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
+): ModelConfig? = resolvable.firstOrNull { it.id == requestedId }
+    ?: selectDefaultChatModel(appSettings, available, resolvable)
 
 internal fun selectDefaultChatModel(
     appSettings: AppSettings,
-    available: List<ModelConfig>
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
 ): ModelConfig? {
     val id = appSettings.defaultModelId
         ?: appSettings.presetDefaultModelKey?.let { PresetModelCatalogService.PRESET_REF_PREFIX + it }
-    return available.firstOrNull { it.id == id } ?: available.firstOrNull()
+    return resolvable.firstOrNull { it.id == id } ?: available.firstOrNull()
 }
 
 internal fun selectDefaultImageModel(
     appSettings: AppSettings,
-    available: List<ModelConfig>
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
 ): ModelConfig? {
     val id = appSettings.defaultImageModelId
-    return available.firstOrNull { it.id == id } ?: selectDefaultChatModel(appSettings, available)
+    return resolvable.firstOrNull { it.id == id } ?: selectDefaultChatModel(appSettings, available, resolvable)
 }
 
 internal fun modelConfigurationStatus(

@@ -1,5 +1,6 @@
 package com.example.chatbar.data.repository
 
+import android.util.Log
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.AppSettings
 import com.example.chatbar.data.local.entity.EmbeddingConfig
@@ -63,9 +64,9 @@ class ModelRepository(
     suspend fun initialize() = stateMutex.withLock {
         if (initialized) return@withLock
         migrateLegacyPlanningModel()
-        refreshModelCache()
         refreshEmbeddingCache()
         refreshEmbeddingModelCache()
+        refreshModelCache()
         migrateLegacyLlmKeysLocked()
         initialized = true
     }
@@ -81,10 +82,18 @@ class ModelRepository(
         val durable = storage.loadAll(MODEL_TYPE, ModelConfig.serializer())
         val transactions = storage.loadAll(VISION_LINK_TRANSACTION_TYPE, PendingVisionModelLink.serializer())
         val uncommitted = uncommittedVisionModels(durable, transactions)
+        val retained = durable.filterNot { it.id in uncommitted }
         for (transaction in transactions) {
             try {
                 if (transaction.visionId in uncommitted) {
                     storage.deleteEntity<ModelConfig>(MODEL_TYPE, transaction.visionId, requireSuccess = true)
+                }
+                val unused = transaction.newAccountIds - retained.mapNotNull { it.llmAccountId }.toSet() -
+                    _embeddings.value.mapNotNull { it.llmAccountId }.toSet() - setOfNotNull(_embeddingModel.value?.llmAccountId)
+                if (unused.isNotEmpty()) {
+                    val default = storage.loadSingleton("app_settings", AppSettings.serializer())?.siliconFlowLlmAccountId
+                    val removable = unused - setOfNotNull(default)
+                    if (removable.isNotEmpty()) checkNotNull(llmAccounts).removeAll(removable)
                 }
                 storage.deleteEntity<PendingVisionModelLink>(
                     VISION_LINK_TRANSACTION_TYPE, transaction.visionId, requireSuccess = true
@@ -93,9 +102,10 @@ class ModelRepository(
                 throw error
             } catch (_: Exception) {
                 // Retain the marker for later recovery and keep an uncommitted child out of selectors.
+                Log.w("ModelRepository", "Pending vision model cleanup failed")
             }
         }
-        _models.value = durable.filterNot { it.id in uncommitted }.sortedBy { it.displayName }
+        _models.value = retained.sortedBy { it.displayName }
     }
 
     private suspend fun refreshEmbeddingCache() {
@@ -219,14 +229,14 @@ class ModelRepository(
         canMoveLegacyDefaultKey = !inheritedKeyPending
     }
 
-    private suspend fun withProtectedLlmCredential(model: ModelConfig): ModelConfig {
+    private suspend fun withProtectedLlmCredential(model: ModelConfig, reservedAccountId: String? = null): ModelConfig {
         val accounts = llmAccounts ?: return model
         val scoped = model.copy(legacyLlmKeyMigrationComplete = true)
         if (scoped.llmAccountId != null) return accounts.requireValidModelBinding(scoped)
         if (scoped.apiKey.isBlank()) return scoped
         val account = accounts.adoptLegacy(
             "model:${model.id}", model.displayName.ifBlank { model.modelName }.ifBlank { "旧模型账户" },
-            model.baseUrl, model.apiKey
+            model.baseUrl, model.apiKey, newId = reservedAccountId ?: UUID.randomUUID().toString()
         )
         return scoped.copy(baseUrl = account.baseUrl, apiKey = "", llmAccountId = account.id)
     }
@@ -247,16 +257,22 @@ class ModelRepository(
             it.id != model.id && reusableVisionModel(it, vision)
         }
         val linked = model.copy(visionModelId = existing?.id ?: vision.id)
+        val ownerAccountId = reserveAccountId(linked)
+        val childAccountId = if (existing == null) reserveAccountId(vision) else null
+        val newAccountIds = setOfNotNull(ownerAccountId, childAccountId)
         LocalDataMaintenance.access {
             try {
-                val owner = withProtectedLlmCredential(linked)
-                if (existing == null) {
-                    // Keep the old owner intact until the new vision record is durable.
+                if (existing == null || newAccountIds.isNotEmpty()) {
+                    // Record ownership before saving either new credential or model.
                     storage.saveEntity(
-                        VISION_LINK_TRANSACTION_TYPE, vision.id, PendingVisionModelLink(vision.id, vision.createdAt),
+                        VISION_LINK_TRANSACTION_TYPE, vision.id,
+                        PendingVisionModelLink(vision.id, vision.createdAt, existing == null, newAccountIds),
                         PendingVisionModelLink.serializer()
                     )
-                    val child = withProtectedLlmCredential(vision)
+                }
+                val owner = withProtectedLlmCredential(linked, ownerAccountId)
+                if (existing == null) {
+                    val child = withProtectedLlmCredential(vision, childAccountId)
                     storage.saveEntity(MODEL_TYPE, child.id, child, ModelConfig.serializer())
                 }
                 storage.saveEntity(MODEL_TYPE, owner.id, owner, ModelConfig.serializer())
@@ -265,6 +281,10 @@ class ModelRepository(
             }
         }
     }
+
+    private fun reserveAccountId(model: ModelConfig): String? =
+        if (llmAccounts != null && model.llmAccountId == null && model.apiKey.isNotBlank()) UUID.randomUUID().toString()
+        else null
 
     private fun reusableVisionModel(existing: ModelConfig, proposed: ModelConfig): Boolean {
         if (existing.matchesVisionConnection(proposed)) return true

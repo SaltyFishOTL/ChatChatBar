@@ -40,6 +40,8 @@ internal class BackupArchive(
         val referencedFiles = linkedMapOf<String, File>()
         val appended = hashSetOf<String>()
         validateBackupLlmApiAccounts(preferences.llmApiAccounts, encrypted = password != null)
+        val (portableAccounts, scopedBindings) = selection?.projectInheritedAccounts(preferences.llmApiAccounts)
+            ?: (preferences.llmApiAccounts to emptyMap())
         val payload = AppBackupCodec.encrypting(output, password, if (selection == null) 1 else 2)
         ZipOutputStream(payload).use { zip ->
             zip.setLevel(Deflater.BEST_SPEED)
@@ -77,11 +79,14 @@ internal class BackupArchive(
                         try {
                             source.strictUtf8Reader().use { reader ->
                                 converted.bufferedWriter().use { writer ->
+                                    val binding = scopedBindings[relative]
                                     BackupJsonStream(reader, writer, checkActive = checkActive,
                                         editorDraft = relative.startsWith("entities/edit_drafts/"),
                                         replaceValue = { fields -> llmCredentialRedaction(relative, fields)
+                                            ?: binding?.takeIf { fields == listOf("llmAccountId") }
                                             ?: selection?.replacement(source, fields) },
-                                        extraRootFields = selection?.extraFields(source).orEmpty()
+                                        extraRootFields = selection?.extraFields(source).orEmpty() +
+                                            if (binding == null) emptyMap() else mapOf("llmAccountId" to binding)
                                     ) { path, fields ->
                                         portablePath(selection?.resourcePath(source, path, fields) ?: path,
                                             fields, relative, filesRoot, external, referencedFiles)
@@ -114,7 +119,7 @@ internal class BackupArchive(
                     } finally { temporary.delete() }
                 }
             }
-            val preferenceBytes = backupJson.encodeToString(preferences).toByteArray(Charsets.UTF_8)
+            val preferenceBytes = backupJson.encodeToString(preferences.copy(llmApiAccounts = portableAccounts)).toByteArray(Charsets.UTF_8)
             zip.putNextEntry(ZipEntry("preferences.json"))
             zip.write(preferenceBytes)
             zip.closeEntry()

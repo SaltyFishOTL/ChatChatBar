@@ -549,6 +549,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
     // 各种配置项列表（用于设置面板）
     private val _availableModels = MutableStateFlow<List<ModelConfig>>(emptyList())
     val availableModels: StateFlow<List<ModelConfig>> = _availableModels.asStateFlow()
+    private val _hiddenModelNames = MutableStateFlow<Map<String, String>>(emptyMap())
+    val hiddenModelNames: StateFlow<Map<String, String>> = _hiddenModelNames.asStateFlow()
 
     private val _availableFormats = MutableStateFlow<List<FormatCard>>(emptyList())
     val availableFormats: StateFlow<List<FormatCard>> = _availableFormats.asStateFlow()
@@ -833,6 +835,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             modelResolver.observeConfiguration().collect { configuration ->
                 val settings = configuration.settings
                 _availableModels.value = configuration.chatModels
+                _hiddenModelNames.value = configuration.auxiliaryTextModels.filterNot { it.selectableForChat }
+                    .associate { it.id to it.displayName }
                 _effectiveDefaultModelId.value = configuration.defaultChatModel?.id
                 _effectiveDefaultImageModelId.value = configuration.defaultImageModel?.id
                 _effectiveDefaultFormatCardId.value = settings.defaultFormatCardId

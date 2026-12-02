@@ -3,6 +3,10 @@ package com.example.chatbar.data.repository
 import android.content.ContextWrapper
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.ModelConfig
+import com.example.chatbar.data.local.entity.LlmApiConnection
+import com.example.chatbar.data.local.entity.PendingVisionModelLink
+import com.example.chatbar.data.local.entity.VISION_LINK_TRANSACTION_TYPE
+import com.example.chatbar.data.security.LlmApiAccountVault
 import com.example.chatbar.data.local.entity.PresetChatModel
 import com.example.chatbar.data.local.entity.PresetModelCatalog
 import com.example.chatbar.domain.backup.BackupDataRegistry
@@ -62,7 +66,14 @@ class ModelRepositoryStateTest {
         val storage = JsonFileStorage(object : ContextWrapper(null) {
             override fun getFilesDir(): File = directory
         })
-        val repository = ModelRepository(storage)
+        var saved = emptyList<LlmApiConnection>()
+        val vault = object : LlmApiAccountVault {
+            override fun read() = saved
+            override fun write(connections: List<LlmApiConnection>) { saved = connections }
+        }
+        val accounts = LlmApiAccountRepository(vault)
+        val kept = accounts.create("Existing", "https://b.test/v1", "existing-key")
+        val repository = ModelRepository(storage, accounts)
         val blocked = File(directory, "entities/model_configs/blocked.json").apply { mkdirs() }
         File(blocked, "keep").writeText("synthetic")
         val vision = ModelConfig.create("Visual", "https://b.test/v1", "vision-key", "flash", isMultimodal = true)
@@ -70,8 +81,19 @@ class ModelRepositoryStateTest {
             .copy(id = "blocked", visionModelId = vision.id)
         assertTrue(runCatching { repository.saveModelWithVision(text, vision) }.isFailure)
         assertNull(repository.getModel(vision.id))
-        assertNull(ModelRepository(storage).getModel(vision.id))
+        assertNull(ModelRepository(storage, LlmApiAccountRepository(vault)).getModel(vision.id))
+        assertEquals(listOf(kept), saved.map { it.account })
         assertTrue(File(blocked, "keep").isFile)
+
+        // Simulate a process exit after vault persistence and before either model write.
+        val pending = accounts.create("Pending", "https://b.test/v1", "pending-key")
+        storage.saveEntity(
+            VISION_LINK_TRANSACTION_TYPE, vision.id,
+            PendingVisionModelLink(vision.id, vision.createdAt, newAccountIds = setOf(pending.id)),
+            PendingVisionModelLink.serializer()
+        )
+        ModelRepository(storage, LlmApiAccountRepository(vault)).initialize()
+        assertEquals(listOf(kept), saved.map { it.account })
     }
 
     @Test

@@ -196,7 +196,7 @@ fun ModelEditScreen(
             if (viewModel.isMultimodal || originalModel?.hasChatVisibilityControl() == true) {
                 SettingRow(
                     title = "加入对话模型列表",
-                    description = "开启后可以把此模型选作对话模型。",
+                    description = "开启后可在对话列表中选择。已经绑定此模型的会话和默认设置继续使用它。",
                     checked = viewModel.selectableForChat,
                     onCheckedChange = { viewModel.selectableForChat = it }
                 )

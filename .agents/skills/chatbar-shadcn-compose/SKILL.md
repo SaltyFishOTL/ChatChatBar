@@ -52,7 +52,7 @@ Read [references/shadcn-compose.md](references/shadcn-compose.md) before creatin
 
 ## API Rules
 
-- ModelEditScreen keeps the chat-list visibility control available for vision models after saving and reopening. VisionModelSetupDialog uses the same named account selector and secure input conventions as the model editor.
+- ModelEditScreen keeps the chat-list visibility control available for vision models after saving and reopening. Session and global settings label a saved hidden model in its current selection while filtering hidden models from new choices. VisionModelSetupDialog reuses the named account selector and secure input conventions.
 
 - World-book list rows use `WorldBookEntryListItem`; their enable switch updates the existing editor draft through `WorldBookEditViewModel.toggleEntry`, while formal persistence still uses Save. The switch owns its touch target independently of the row's edit action.
 

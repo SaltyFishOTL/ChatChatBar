@@ -2,9 +2,13 @@ package com.example.chatbar.domain.backup
 
 import com.example.chatbar.data.local.entity.AppSettings
 import com.example.chatbar.domain.chat.OMITTED_SAVE_SLOT_IMAGE_PREFIX
+import com.example.chatbar.domain.model.canonicalLlmApiEndpoint
+import com.example.chatbar.domain.model.isSiliconFlowLlmEndpoint
 import java.io.File
+import java.io.StringWriter
 import java.io.Writer
 import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -285,8 +289,11 @@ class BackupExportCatalog internal constructor(
                 BackupDataRegistry.target(root, "save_slot_packages/$name") to "save_slot_packages/$name"
             }
         }
+        val inheritedDefault = sourceSettings?.takeIf {
+            "siliconFlowApiKey" !in selection.globalOptions && it.string("siliconFlowApiKey") == null
+        }?.string("siliconFlowLlmAccountId")
         return BackupExportPlan(root, selection, selectedRecords, catalogFiles + packages, replacements,
-            chats.associate { it.file.path to sessionFallbacks(it) })
+            chats.associate { it.file.path to sessionFallbacks(it) }, inheritedDefault)
     }
 
     companion object {
@@ -295,17 +302,32 @@ class BackupExportCatalog internal constructor(
                 "sourceId", "sourceType", "targetId", "modelId", "imageModelId", "defaultModelId", "defaultImageModelId",
                 "defaultFormatCardId", "formatCardId", "worldBookIds", "boundWorldBookId", "extraWorldBookIds",
                 "formatRepairModelId", "voiceTagModelId", "aiDesignModelId", "designModelId", "visionModelId",
-                "defaultEmbeddingId", "llmAccountId", "siliconFlowLlmAccountId", "importedCharacterCardId", "fileName")
+                "defaultEmbeddingId", "llmAccountId", "siliconFlowLlmAccountId", "importedCharacterCardId", "fileName",
+                "apiKey", "baseUrl", "siliconFlowApiKey")
             val records = BackupDataRegistry.entityFiles(root).map { file ->
                 checkActive()
                 val relative = file.relativeTo(root).invariantSeparatorsPath
                 val values = linkedMapOf<String, MutableSet<String>>()
                 val resources = mutableListOf<BackupResourceReference>()
+                val type = relative.removePrefix("entities/").substringBefore('/').removeSuffix(".json")
+                val model = type in BACKUP_LLM_MODEL_TYPES
+                val explicitKey = if (model) StringWriter() else null
+                val captured = if (model || type == "app_settings") fields else fields - LLM_CONNECTION_FIELDS
                 try {
                     file.strictUtf8Reader().use { reader ->
-                        BackupJsonStream(reader, discardWriter, capturedFields = fields,
+                        BackupJsonStream(reader, discardWriter, capturedFields = captured,
                             editorDraft = relative.startsWith("entities/edit_drafts/"),
-                            observeField = { path, text -> values.getOrPut(path.joinToString(".")) { linkedSetOf() }.add(text) },
+                            observeValue = { path -> explicitKey.takeIf { path == listOf("requiresExplicitApiKey") } },
+                            observeField = { path, text ->
+                                val value = when (path.last()) {
+                                    "apiKey", "siliconFlowApiKey" -> "present".takeIf { path.size == 1 && text.isNotBlank() }
+                                    "baseUrl" -> canonicalLlmApiEndpoint(text).takeIf {
+                                        model && path.size == 1 && isSiliconFlowLlmEndpoint(text)
+                                    }
+                                    else -> text
+                                }
+                                if (value != null) values.getOrPut(path.joinToString(".")) { linkedSetOf() }.add(value)
+                            },
                             checkActive = checkActive
                         ) { path, ancestors -> resources.add(BackupResourceReference(path, ancestors)); path }.copy()
                     }
@@ -316,7 +338,7 @@ class BackupExportCatalog internal constructor(
                         }
                         return counter.bytes
                     }
-                    val type = relative.removePrefix("entities/").substringBefore('/').removeSuffix(".json")
+                    if (explicitKey?.toString() == "true") values["requiresExplicitApiKey"] = linkedSetOf("true")
                     val withoutChatImages = if (type == "chat_messages") sizeWithout { path ->
                         "[]".takeIf { path.size == 1 && path.single() in setOf("images", "generatedImageMetadata") }
                     } else file.length()
@@ -346,17 +368,40 @@ internal class BackupExportPlan(
     val root: File, val selection: AppBackupSelection, val records: List<BackupExportRecord>,
     val additionalFiles: List<Pair<File, String>>,
     private val replacements: (BackupExportRecord, List<String>) -> String?,
-    private val additions: Map<String, Map<String, String>> = emptyMap()
+    private val additions: Map<String, Map<String, String>> = emptyMap(),
+    private val inheritedAccountId: String? = null
 ) {
     fun replacement(file: File, fields: List<String>): String? = replacements(recordsByPath.getValue(file.path), fields)
     private val recordsByPath = records.associateBy { it.file.path }
-    val llmAccountIds: Set<String> = records.mapNotNullTo(linkedSetOf()) { record ->
+    private val explicitAccountIds: Set<String> = records.mapNotNullTo(linkedSetOf()) { record ->
         when (record.type) {
-            "model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config" ->
-                record.string("llmAccountId")
+            in BACKUP_LLM_MODEL_TYPES -> record.string("llmAccountId")
             "app_settings" -> record.string("siliconFlowLlmAccountId").takeIf { "siliconFlowApiKey" in selection.globalOptions }
             else -> null
         }
+    }
+    private val inheritedEndpoints = records.mapNotNull { record ->
+        record.string("baseUrl")?.takeIf {
+            inheritedAccountId != null && record.type in BACKUP_LLM_MODEL_TYPES && record.string("llmAccountId") == null &&
+                record.string("apiKey") == null && record.string("requiresExplicitApiKey") == null
+        }?.let { record.relative to it }
+    }.toMap()
+    val llmAccountIds: Set<String> = explicitAccountIds + setOfNotNull(inheritedAccountId.takeIf { inheritedEndpoints.isNotEmpty() })
+
+    fun projectInheritedAccounts(accounts: List<BackupLlmApiAccount>): Pair<List<BackupLlmApiAccount>, Map<String, String>> {
+        val source = accounts.firstOrNull {
+            it.account.id == inheritedAccountId && isSiliconFlowLlmEndpoint(it.account.baseUrl)
+        } ?: return accounts to emptyMap()
+        if (inheritedEndpoints.isEmpty()) return accounts to emptyMap()
+        val endpoints = inheritedEndpoints.values.toSet().associateWith { endpoint ->
+            if (endpoint == source.account.baseUrl) source else {
+                val id = UUID.nameUUIDFromBytes("chatbar-backup-siliconflow:${source.account.id}:$endpoint".encodeToByteArray())
+                BackupLlmApiAccount(source.account.copy(id = id.toString(), baseUrl = endpoint), source.apiKey)
+            }
+        }
+        val portable = (accounts.filter { it.account.id != source.account.id || it.account.id in explicitAccountIds } +
+            endpoints.values).distinctBy { it.account.id }
+        return portable to inheritedEndpoints.mapValues { (_, endpoint) -> backupJson.encodeToString(endpoints.getValue(endpoint).account.id) }
     }
     fun extraFields(file: File): Map<String, String> = additions[file.path].orEmpty()
     fun resourcePath(file: File, path: String, fields: List<String>): String {
@@ -400,6 +445,9 @@ internal class BackupExportPlan(
         return BackupSizeEstimate(Math.addExact(bytes, 4096L + paths.size * 256L), paths.size, unknown)
     }
 }
+
+private val BACKUP_LLM_MODEL_TYPES = setOf("model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config")
+private val LLM_CONNECTION_FIELDS = setOf("apiKey", "baseUrl", "siliconFlowApiKey")
 
 /** UTF-8 byte count without allocating whole JSON strings; handles surrogate pairs across writes. */
 internal class ByteCountingWriter : Writer() {
