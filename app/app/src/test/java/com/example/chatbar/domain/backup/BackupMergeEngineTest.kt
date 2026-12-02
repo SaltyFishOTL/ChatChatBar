@@ -71,6 +71,41 @@ class BackupMergeEngineTest {
     private inline fun <reified T> records(root: File, type: String): List<T> = File(root, "entities/$type").listFiles()
         .orEmpty().filter { it.extension == "json" }.map { backupJson.decodeFromString<T>(it.readText()) }
 
+    @Test fun aLegacyDefaultKeyCanOnlyMigrateModelsFromItsOwnSideOfAnIncrementalRestore() {
+        for (includeDefault in listOf(false, true)) {
+            val local = temporary.newFolder()
+            val source = temporary.newFolder()
+            val localSettings = AppSettings(siliconFlowApiKey = "synthetic-local-default")
+            val incomingSettings = AppSettings(siliconFlowApiKey = "synthetic-archive-default")
+            write(local, "entities/app_settings.json", backupJson.encodeToString(localSettings))
+            write(source, "entities/app_settings.json", backupJson.encodeToString(incomingSettings))
+            val localModel = ModelConfig("local", "Local", "https://local.example/v1", "", "chat", createdAt = 1)
+            val importedModel = ModelConfig("incoming", "Incoming", "https://archive.example/v1", "", "chat", createdAt = 1)
+            val localEmbedding = EmbeddingConfig("old-local", "Local vectors", "https://local.example/v1", "", "vectors")
+            val importedEmbedding = EmbeddingConfig("old-import", "Incoming vectors", "https://archive.example/v1", "", "vectors")
+            write(local, "entities/model_configs/local.json", backupJson.encodeToString(localModel))
+            write(source, "entities/model_configs/incoming.json", backupJson.encodeToString(importedModel))
+            write(local, "entities/embedding_configs/old-local.json", backupJson.encodeToString(localEmbedding))
+            write(source, "entities/embedding_configs/old-import.json", backupJson.encodeToString(importedEmbedding))
+            val options = setOf("models", "embedding") + if (includeDefault) setOf("siliconFlowApiKey") else emptySet()
+            val archive = incoming(source, local, AppBackupSelection(globalOptions = options))
+            if (includeDefault) {
+                // Old encrypted or plaintext archives could still have the included inline default.
+                write(archive.first, "files/entities/app_settings.json", backupJson.encodeToString(incomingSettings))
+            }
+            val (staged, _) = merge(local, archive, AppBackupRestoreMode.UPDATE_EXISTING)
+            val settings = backupJson.decodeFromString<AppSettings>(File(staged, "entities/app_settings.json").readText())
+            assertEquals(if (includeDefault) incomingSettings.siliconFlowApiKey else localSettings.siliconFlowApiKey,
+                settings.siliconFlowApiKey)
+            val models = records<ModelConfig>(staged, "model_configs").associateBy(ModelConfig::id)
+            assertEquals(includeDefault, models.getValue("local").legacyLlmKeyMigrationComplete)
+            assertEquals(!includeDefault, models.getValue("incoming").legacyLlmKeyMigrationComplete)
+            val embeddings = records<EmbeddingConfig>(staged, "embedding_configs").associateBy(EmbeddingConfig::id)
+            assertEquals(includeDefault, embeddings.getValue("old-local").legacyLlmKeyMigrationComplete)
+            assertEquals(!includeDefault, embeddings.getValue("old-import").legacyLlmKeyMigrationComplete)
+            assertEquals(localModel, records<ModelConfig>(local, "model_configs").single())
+        }
+    }
     @Test fun legacyInlineSaveSlotsRetainMatchingMediaKeysAcrossWholeAppRestores() {
         for (version in 5..7) {
             val local = temporary.newFolder()

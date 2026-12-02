@@ -1789,12 +1789,20 @@ private fun EmbeddingDialog(original: EmbeddingConfig?, onDismiss: () -> Unit, o
     var name by remember { mutableStateOf(original?.displayName ?: "") }; var url by remember { mutableStateOf(original?.baseUrl ?: "") }
     var key by remember { mutableStateOf(original?.apiKey ?: "") }; var model by remember { mutableStateOf(original?.modelName ?: "") }
     var dimensions by remember { mutableStateOf((original?.dimensions ?: 1536).toString()) }
+    val retainsAccount = original?.llmAccountId != null && key.isBlank() &&
+        com.example.chatbar.domain.model.canonicalLlmApiEndpoint(url) ==
+        com.example.chatbar.domain.model.canonicalLlmApiEndpoint(original.baseUrl)
     CbDialog(onDismiss, if (original == null) "添加向量模型" else "编辑向量模型", modifier = Modifier.heightIn(max = 760.dp), dismiss = { CbButton("取消", onDismiss, variant = ButtonVariant.Ghost) }, confirm = {
-        CbButton("保存", { onSave(EmbeddingConfig(original?.id ?: UUID.randomUUID().toString(), name, url, key, model, dimensions.toIntOrNull() ?: 1536)) }, enabled = name.isNotBlank() && url.isNotBlank() && model.isNotBlank())
+        CbButton("保存", {
+            onSave(EmbeddingConfig(original?.id ?: UUID.randomUUID().toString(), name, url, key, model,
+                dimensions.toIntOrNull() ?: 1536, llmAccountId = original?.llmAccountId.takeIf { retainsAccount }))
+        }, enabled = name.isNotBlank() && url.isNotBlank() && model.isNotBlank())
     }) {
         Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             CbField("显示名称") { CbInput(name, { name = it }) }; CbField("Base URL") { CbInput(url, { url = it }) }
-            CbField("API Key") { CbInput(key, { key = it }, secure = true) }
+            CbField("API Key", description = if (retainsAccount) "留空保留此接口的已迁移 Key。" else null) {
+                CbInput(key, { key = it }, secure = true)
+            }
             CbField("模型名称") { CbInput(model, { model = it }) }; CbField("向量维度") { CbNumberInput(dimensions, { dimensions = it }) }
         }
     }

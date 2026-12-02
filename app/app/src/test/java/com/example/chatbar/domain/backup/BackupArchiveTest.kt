@@ -81,7 +81,7 @@ class BackupArchiveTest {
         assertEquals("original", original.readText())
     }
 
-    @Test fun ordinaryArchiveKeepsModelReferencesWithoutLegacyInlineLlmKeys() {
+    @Test fun fullAndSelectedArchivesKeepModelReferencesWithoutLegacyInlineLlmKeys() {
         val source = temporary.newFolder("llm-source")
         val model = ModelConfig(
             id = "pro", displayName = "Pro", baseUrl = "https://llm.example/v1",
@@ -95,18 +95,26 @@ class BackupArchiveTest {
             writeText(json.encodeToString(model))
         }
         File(source, "entities/app_settings.json").writeText(json.encodeToString(settings))
-        val archive = temporary.newFile("llm-archive")
-        archive.outputStream().use {
-            engine().create(source, temporary.newFolder("llm-encode"), it, null, 10, "fixture", BackupPreferences())
+        val plan = BackupExportCatalog.read(source) {}.plan(
+            AppBackupSelection(globalOptions = setOf("models", "siliconFlowApiKey"))
+        )
+        for (selection in listOf(null, plan)) {
+            val archive = temporary.newFile()
+            archive.outputStream().use {
+                engine().create(source, temporary.newFolder(), it, null, 10, "fixture", BackupPreferences(), selection)
+            }
+            val work = temporary.newFolder()
+            archive.inputStream().use {
+                engine().extract(it, null, work, temporary.newFolder(), 10)
+            }
+            val modelJson = File(work, "files/entities/model_configs/pro.json").readText()
+            val settingsJson = File(work, "files/entities/app_settings.json").readText()
+            assertEquals(model.copy(apiKey = ""), json.decodeFromString<ModelConfig>(modelJson))
+            val archivedSettings = json.decodeFromString<AppSettings>(settingsJson)
+            assertEquals("", archivedSettings.siliconFlowApiKey)
+            assertEquals(settings.siliconFlowLlmAccountId, archivedSettings.siliconFlowLlmAccountId)
+            if (selection == null) assertEquals(settings.copy(siliconFlowApiKey = ""), archivedSettings)
         }
-        val work = temporary.newFolder("llm-decode")
-        archive.inputStream().use {
-            engine().extract(it, null, work, temporary.newFolder("llm-target"), 10)
-        }
-        val modelJson = File(work, "files/entities/model_configs/pro.json").readText()
-        val settingsJson = File(work, "files/entities/app_settings.json").readText()
-        assertEquals(model.copy(apiKey = ""), json.decodeFromString<ModelConfig>(modelJson))
-        assertEquals(settings.copy(siliconFlowApiKey = ""), json.decodeFromString<AppSettings>(settingsJson))
         assertEquals(model, json.decodeFromString<ModelConfig>(File(source, "entities/model_configs/pro.json").readText()))
         assertEquals(settings, json.decodeFromString<AppSettings>(File(source, "entities/app_settings.json").readText()))
     }

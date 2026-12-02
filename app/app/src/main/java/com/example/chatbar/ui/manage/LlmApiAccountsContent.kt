@@ -36,6 +36,7 @@ internal fun LlmApiAccountsContent(models: List<ModelConfig>, defaultAccountId: 
     val app = ChatBarApp.instance
     val repository = app.llmApiAccountRepository
     val accounts by repository.accounts.collectAsState()
+    val embedding by app.modelRepository.embeddingModel.collectAsState(initial = null)
     val unavailable by repository.loadError.collectAsState()
     val modelMigrationPending by app.modelRepository.llmMigrationPending.collectAsState()
     val defaultMigrationPending by app.settingsRepository.siliconFlowMigrationPending.collectAsState()
@@ -93,7 +94,8 @@ internal fun LlmApiAccountsContent(models: List<ModelConfig>, defaultAccountId: 
     }, enabled = !busy && !unavailable)
 
     accounts.forEach { account ->
-        val references = models.filter { it.llmAccountId == account.id }.map { it.displayName }
+        val references = models.filter { it.llmAccountId == account.id }.map { it.displayName } +
+            listOfNotNull(embedding?.takeIf { it.llmAccountId == account.id }?.displayName)
         val usedByGlobal = defaultAccountId == account.id
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             CbText(account.displayName, style = ChatBarTheme.typography.heading)

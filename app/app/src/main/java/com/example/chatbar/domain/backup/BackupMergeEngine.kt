@@ -18,6 +18,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.int
@@ -54,6 +55,7 @@ internal class BackupMergeEngine(
     private lateinit var currentById: Map<Pair<String, String>, BackupMergeRecord>
     private lateinit var importedByType: Map<String, List<BackupMergeRecord>>
     private lateinit var memory: BackupMergeMemory
+    private var legacyDefaultFromImport: Boolean? = null
 
     fun build(): BackupRestorePreview {
         require(mode != AppBackupRestoreMode.REPLACE_ALL || summary.scope != null) { "旧版全量存档没有选择范围" }
@@ -66,6 +68,13 @@ internal class BackupMergeEngine(
             .sortedBy { it.type != identity.space(it.type) }.groupBy { identity.space(it.type) to it.id }.values.map { it.first() }.toSet()
         imported = imported.filter { it.type !in setOf("model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config") || it in normalized }
         importedByType = imported.groupBy { it.type }
+        val incomingSettings = importedByType["app_settings"]?.firstOrNull()
+        val useIncomingDefault = selected("siliconFlowApiKey") && (summary.scope != null || incomingSettings != null)
+        val settingsOwner = if (useIncomingDefault) incomingSettings else current.firstOrNull { it.type == "app_settings" }
+        legacyDefaultFromImport = useIncomingDefault.takeIf {
+            val raw = settingsOwner?.file?.readText()?.let(backupJson::parseToJsonElement)?.jsonObject
+            !raw?.get("siliconFlowApiKey")?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+        }
         verifyChoices()
         plan()
         memory = BackupMergeMemory(imported, identity, checkActive, File(work, "memory-merge")) { id ->
@@ -80,7 +89,13 @@ internal class BackupMergeEngine(
         BackupArchive.ensureSpace(work, Math.multiplyExact(needed, 2L))
         target.mkdirs()
         localFiles.filterNot { it.canonicalPath in removed }.forEach { file ->
-            copyFile(file, BackupDataRegistry.target(target, file.relativeTo(local).invariantSeparatorsPath))
+            val relative = file.relativeTo(local).invariantSeparatorsPath
+            val destination = BackupDataRegistry.target(target, relative)
+            copyFile(file, destination)
+            if (legacyDefaultFromImport == true && isLlmCredentialModel(relative)) {
+                val json = backupJson.parseToJsonElement(destination.readText()).jsonObject
+                destination.writeText(JsonObject(json + ("legacyLlmKeyMigrationComplete" to JsonPrimitive(true))).toString())
+            }
         }
         incomingFiles.filterNot { it.relativeTo(source).invariantSeparatorsPath.startsWith("entities/") }.forEach { file ->
             val relative = file.relativeTo(source).invariantSeparatorsPath
@@ -482,6 +497,9 @@ internal class BackupMergeEngine(
         retained: Map<String, (Writer) -> Unit> = emptyMap(), sequence: Boolean = false) {
         val added = renamed[record.relative]?.let { mapOf((if (record.type == "chat_sessions") "displayTitleOverride" else
             if (record.type in setOf("model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config")) "displayName" else "name") to backupJson.encodeToString(it)) }.orEmpty()
+        val modelFields = if (legacyDefaultFromImport == false && isLlmCredentialModel(record.relative)) {
+            added + ("legacyLlmKeyMigrationComplete" to "true")
+        } else added
         val proof = memory.rewriter(record)
         val preservedInlineOwners = identity.preservedInlineMemoryOwnerPaths(record)
         BackupMessageVersionIdentity(record.type, writer, File(work, "message-versions"), checkActive).use { versions ->
@@ -497,12 +515,12 @@ internal class BackupMergeEngine(
                 },
                 mapKey = identity::key,
                 replaceValueStream = { fields, output -> retained[fields.singleOrNull()]?.let { it(output); true } ?: false },
-                replaceValue = { fields -> added[fields.singleOrNull()] ?: proof.replacement(fields) ?: when {
+                replaceValue = { fields -> modelFields[fields.singleOrNull()] ?: proof.replacement(fields) ?: when {
                     fields == listOf("packageRef", "fileName") -> (packages[record.relative]?.first ?: record.text("__packageName"))?.let { backupJson.encodeToString(it) }
                     fields == listOf("packageRef", "byteLength") -> packages[record.relative]?.second?.toString() ?: "0".takeIf { record.text("__packageName") != null }
                     record.type == "chat_message_indexes" && fields == listOf("fileFingerprint") -> "0"
                     else -> null
-                } }, extraRootFields = added, extraRootStreams = retained
+                } }, extraRootFields = modelFields, extraRootStreams = retained
             ) { path, fields ->
                 // Inline archive IDs address bytes in this JSON, rather than files in the device directory.
                 if (!sequence && record.hasInlineMediaReference(path, fields)) path else resource(path)
@@ -510,6 +528,11 @@ internal class BackupMergeEngine(
             if (sequence) stream.copySequence() else stream.copy()
         }
     }
+
+    private fun isLlmCredentialModel(relative: String): Boolean =
+        relative.startsWith("entities/") &&
+            identity.space(relative.removePrefix("entities/").substringBefore('/').removeSuffix(".json")) in
+            setOf("model_configs", "embedding_configs")
 
     private fun mergeSettings(destination: File) {
         val options = summary.scope?.globalOptions ?: return

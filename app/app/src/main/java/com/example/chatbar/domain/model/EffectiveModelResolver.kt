@@ -214,8 +214,14 @@ class EffectiveModelResolver(
         else copy(baseUrl = "", apiKey = "")
     }
 
-    private fun EmbeddingConfig.withEffectiveApiKey(appSettings: AppSettings): EmbeddingConfig =
-        copy(apiKey = unboundLlmApiKey(apiKey, baseUrl, appSettings))
+    private fun EmbeddingConfig.withEffectiveApiKey(appSettings: AppSettings): EmbeddingConfig {
+        val accountId = llmAccountId ?: return copy(apiKey = unboundLlmApiKey(apiKey, baseUrl, appSettings))
+        val account = llmAccounts?.connection(accountId)?.takeIf {
+            canonicalLlmApiEndpoint(baseUrl) == it.account.baseUrl
+        }
+        return if (account != null) copy(baseUrl = account.account.baseUrl, apiKey = account.apiKey)
+        else copy(baseUrl = "", apiKey = "")
+    }
 
     private fun EmbeddingConfig.hasConfiguredAuthentication(appSettings: AppSettings): Boolean =
         isModelAuthenticationConfigured(baseUrl, apiKey, appSettings.allowCleartextModelApi)

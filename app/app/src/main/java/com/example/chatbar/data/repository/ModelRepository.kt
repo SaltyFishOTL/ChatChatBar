@@ -60,9 +60,9 @@ class ModelRepository(
         if (initialized) return@withLock
         migrateLegacyPlanningModel()
         refreshModelCache()
-        migrateLegacyLlmKeysLocked()
         refreshEmbeddingCache()
         refreshEmbeddingModelCache()
+        migrateLegacyLlmKeysLocked()
         initialized = true
     }
 
@@ -145,18 +145,14 @@ class ModelRepository(
         val legacyDefault = storage.loadSingleton("app_settings", AppSettings.serializer())?.siliconFlowApiKey.orEmpty()
         var pending = false
         var inheritedKeyPending = false
-        for (model in _models.value) {
-            if (model.llmAccountId != null) continue
-            val inherited = model.apiKey.isBlank() && !model.legacyLlmKeyMigrationComplete &&
-                legacyDefault.isNotBlank() && !isSiliconFlowLlmEndpoint(model.baseUrl) &&
-                canonicalLlmApiEndpoint(model.baseUrl)?.startsWith("https://") == true &&
-                PresetModelPolicy.isConfigured(model.modelName)
-            if (model.apiKey.isBlank() && !inherited) continue
+        fun inheritsLegacyKey(baseUrl: String, modelName: String): Boolean =
+            legacyDefault.isNotBlank() && !isSiliconFlowLlmEndpoint(baseUrl) &&
+                canonicalLlmApiEndpoint(baseUrl)?.startsWith("https://") == true &&
+                PresetModelPolicy.isConfigured(modelName)
+
+        suspend fun migrate(inherited: Boolean, save: suspend () -> Unit) {
             try {
-                LocalDataMaintenance.enter().use {
-                    val migrated = withProtectedLlmCredential(if (inherited) model.copy(apiKey = legacyDefault) else model)
-                    storage.saveEntity(MODEL_TYPE, migrated.id, migrated, ModelConfig.serializer())
-                }
+                LocalDataMaintenance.enter().use { save() }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -164,7 +160,36 @@ class ModelRepository(
                 if (inherited) inheritedKeyPending = true
             }
         }
+
+        for (model in _models.value) {
+            if (model.llmAccountId != null) continue
+            val inherited = model.apiKey.isBlank() && !model.legacyLlmKeyMigrationComplete &&
+                inheritsLegacyKey(model.baseUrl, model.modelName)
+            if (model.apiKey.isBlank() && !inherited) continue
+            migrate(inherited) {
+                val migrated = withProtectedLlmCredential(if (inherited) model.copy(apiKey = legacyDefault) else model)
+                storage.saveEntity(MODEL_TYPE, migrated.id, migrated, ModelConfig.serializer())
+            }
+        }
+        val embeddings = _embeddings.value.map { EMBEDDING_TYPE to it } +
+            listOfNotNull(_embeddingModel.value?.let { EMBEDDING_SINGLETON_TYPE to it })
+        for ((type, model) in embeddings) {
+            if (model.llmAccountId != null || model.apiKey.isNotBlank() || model.legacyLlmKeyMigrationComplete ||
+                !inheritsLegacyKey(model.baseUrl, model.modelName)
+            ) continue
+            migrate(inherited = true) {
+                val account = llmAccounts.adoptLegacy(
+                    "$type:${model.id}", model.displayName.ifBlank { model.modelName }, model.baseUrl, legacyDefault
+                )
+                val migrated = model.copy(
+                    baseUrl = account.baseUrl, llmAccountId = account.id, legacyLlmKeyMigrationComplete = true
+                )
+                storage.saveEntity(type, model.id, migrated, EmbeddingConfig.serializer())
+            }
+        }
         refreshModelCache()
+        refreshEmbeddingCache()
+        refreshEmbeddingModelCache()
         _llmMigrationPending.value = pending
         canMoveLegacyDefaultKey = !inheritedKeyPending
     }
@@ -182,7 +207,9 @@ class ModelRepository(
     }
 
     internal suspend fun removeLlmApiAccount(id: String) = mutate {
-        check(_models.value.none { it.llmAccountId == id }) { "请先为使用此账户的模型更换账户" }
+        check(_models.value.none { it.llmAccountId == id } && _embeddings.value.none { it.llmAccountId == id } &&
+            _embeddingModel.value?.llmAccountId != id
+        ) { "请先为使用此账户的模型更换凭据" }
         checkNotNull(llmAccounts).remove(id)
     }
 
@@ -301,10 +328,12 @@ class ModelRepository(
     ): EmbeddingConfig = EmbeddingConfig(
         id = existing?.id ?: EMBEDDING_SINGLETON_ID,
         displayName = displayName,
-        baseUrl = catalog.baseUrl,
+        baseUrl = existing?.takeIf { it.llmAccountId != null }?.baseUrl ?: catalog.baseUrl,
         apiKey = existing?.apiKey.orEmpty(),
         modelName = modelName,
-        dimensions = dimensions
+        dimensions = dimensions,
+        llmAccountId = existing?.llmAccountId,
+        legacyLlmKeyMigrationComplete = existing?.legacyLlmKeyMigrationComplete ?: (llmAccounts != null)
     )
 
     suspend fun deleteModel(id: String) = mutate {
@@ -325,7 +354,7 @@ class ModelRepository(
     }
 
     suspend fun saveEmbedding(config: EmbeddingConfig) = mutate {
-        storage.saveEntity(EMBEDDING_TYPE, config.id, config, EmbeddingConfig.serializer())
+        storage.saveEntity(EMBEDDING_TYPE, config.id, config.completeLegacyMigration(), EmbeddingConfig.serializer())
         refreshEmbeddingCache()
     }
 
@@ -339,7 +368,9 @@ class ModelRepository(
         return _embeddingModel.value
     }
 
-    suspend fun saveEmbeddingModel(config: EmbeddingConfig) = mutate {
+    suspend fun saveEmbeddingModel(config: EmbeddingConfig) = writeEmbeddingModel(config.completeLegacyMigration())
+
+    private suspend fun writeEmbeddingModel(config: EmbeddingConfig) = mutate {
         storage.saveEntity(
             EMBEDDING_SINGLETON_TYPE,
             EMBEDDING_SINGLETON_ID,
@@ -358,9 +389,12 @@ class ModelRepository(
         val legacy = getAllEmbeddings()
         if (getEmbeddingModel() == null) {
             val selected = legacy.firstOrNull { it.id == preferredId } ?: legacy.firstOrNull()
-            if (selected != null) saveEmbeddingModel(selected)
+            if (selected != null) writeEmbeddingModel(selected)
         }
         legacy.forEach { deleteEmbedding(it.id) }
     }
+
+    private fun EmbeddingConfig.completeLegacyMigration(): EmbeddingConfig =
+        if (llmAccounts == null) this else copy(legacyLlmKeyMigrationComplete = true)
 
 }

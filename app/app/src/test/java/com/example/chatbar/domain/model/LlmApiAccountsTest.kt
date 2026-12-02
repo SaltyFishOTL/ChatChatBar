@@ -185,6 +185,36 @@ class LlmApiAccountsTest {
         assertEquals("", instance.resolver.embeddingModel()?.apiKey)
     }
 
+    @Test fun `a preexisting vector endpoint keeps its inherited key scoped through migration and restart`() = runTest {
+        val data = Fixture(temp.newFolder())
+        val old = EmbeddingConfig("default", "Vectors", "https://vectors.example/v1", "", "legacy-embedding", 16)
+        data.writeEmbedding(old)
+        data.writeSettings(AppSettings(siliconFlowApiKey = "synthetic-old-vector-default"))
+        data.vault.readUnavailable = true
+        val instance = data.open()
+        assertEquals(old, instance.models.getEmbeddingModel())
+        assertTrue(instance.models.llmMigrationPending.value)
+        assertEquals("synthetic-old-vector-default", data.readSettings()?.siliconFlowApiKey)
+
+        data.vault.readUnavailable = false
+        instance.models.retryLlmKeyMigration()
+        instance.settings.retrySiliconFlowKeyMigration()
+        val stored = instance.models.getEmbeddingModel()!!
+        val id = stored.llmAccountId!!
+        assertEquals("", stored.apiKey)
+        assertEquals("", data.readSettings()?.siliconFlowApiKey)
+        assertNotEquals(data.readSettings()?.siliconFlowLlmAccountId, id)
+        assertEquals(old.baseUrl, instance.accounts.connection(id)?.account?.baseUrl)
+        val reopened = data.open()
+        val resolved = reopened.resolver.embeddingModel()!!
+        assertEquals(old.id, resolved.id)
+        assertEquals(old.baseUrl, resolved.baseUrl)
+        assertEquals("synthetic-old-vector-default", resolved.apiKey)
+        assertTrue(runCatching { reopened.settings.removeLlmApiAccount(id, reopened.models) }.isFailure)
+        reopened.models.saveEmbeddingModel(stored.copy(baseUrl = "https://new-vectors.example/v1"))
+        assertNull(reopened.resolver.embeddingModel())
+    }
+
     @Test fun `restoring presets keeps the legacy endpoint and only key when migration cannot start`() = runTest {
         val data = Fixture(temp.newFolder())
         val legacy = model("existing", "https://custom.example/v1", "synthetic-only-key").copy(sourcePresetKey = "preset")
@@ -262,16 +292,20 @@ class LlmApiAccountsTest {
         suspend fun writeSettings(settings: AppSettings) =
             storage.saveSingleton("app_settings", settings, AppSettings.serializer())
         suspend fun readSettings() = storage.loadSingleton("app_settings", AppSettings.serializer())
+        suspend fun writeEmbedding(config: EmbeddingConfig) =
+            storage.saveEntity("embedding_model_config", "default", config, EmbeddingConfig.serializer())
 
         suspend fun open(): Instance {
             val accounts = LlmApiAccountRepository(vault)
             val models = ModelRepository(storage, accounts)
             val settings = SettingsRepository(storage, accounts) { models.canMoveLegacyDefaultKey }
             models.initialize()
-            models.saveEmbeddingModel(EmbeddingConfig(
-                id = "embedding", displayName = "Embedding", baseUrl = SILICON_FLOW_LLM_ENDPOINT,
-                apiKey = "", modelName = "embedding-model", dimensions = 8
-            ))
+            if (models.getEmbeddingModel() == null) {
+                models.saveEmbeddingModel(EmbeddingConfig(
+                    id = "embedding", displayName = "Embedding", baseUrl = SILICON_FLOW_LLM_ENDPOINT,
+                    apiKey = "", modelName = "embedding-model", dimensions = 8
+                ))
+            }
             settings.initialize()
             val resolver = EffectiveModelResolver(models, settings, PresetModelCatalogService(
                 context, Json { ignoreUnknownKeys = true }

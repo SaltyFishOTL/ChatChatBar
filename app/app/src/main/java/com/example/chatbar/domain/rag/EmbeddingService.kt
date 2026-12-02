@@ -56,6 +56,7 @@ class EmbeddingService(
         .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
+    private val accountClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     /**
      * 批量获取文本嵌入向量
@@ -90,7 +91,8 @@ class EmbeddingService(
             .build()
 
         suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
+            val requestClient = if (config.llmAccountId != null) accountClient else client
+            val call = requestClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
