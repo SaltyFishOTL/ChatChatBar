@@ -69,7 +69,7 @@ internal fun LlmApiAccountsContent(models: List<ModelConfig>, defaultAccountId: 
     }
 
     CbText(
-        "密钥保存在当前设备。导入到其他设备后，请重新配置账户并关联模型。",
+        "密钥保存在当前设备。加密 ChatBar 存档可迁移所选模型关联的账户。导入未加密存档后，需重新配置缺失的账户。",
         style = ChatBarTheme.typography.caption, color = ChatBarTheme.colors.mutedForeground
     )
     if (unavailable || modelMigrationPending || defaultMigrationPending) {

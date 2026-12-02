@@ -7,4 +7,5 @@
     <exclude domain="file" path="entities/model_configs.json" />
     <exclude domain="file" path="entities/retrieval_model_config" />
     <exclude domain="file" path="entities/retrieval_model_config.json" />
+    <exclude domain="file" path="entities/model_vision_links_pending" />
 </full-backup-content>

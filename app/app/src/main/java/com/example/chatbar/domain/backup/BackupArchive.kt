@@ -39,6 +39,9 @@ internal class BackupArchive(
         val counts = linkedMapOf<String, Int>()
         val referencedFiles = linkedMapOf<String, File>()
         val appended = hashSetOf<String>()
+        validateBackupLlmApiAccounts(preferences.llmApiAccounts, encrypted = password != null)
+        val (portableAccounts, scopedBindings) = selection?.projectInheritedAccounts(preferences.llmApiAccounts)
+            ?: (preferences.llmApiAccounts to emptyMap())
         val payload = AppBackupCodec.encrypting(output, password, if (selection == null) 1 else 2)
         ZipOutputStream(payload).use { zip ->
             zip.setLevel(Deflater.BEST_SPEED)
@@ -76,11 +79,14 @@ internal class BackupArchive(
                         try {
                             source.strictUtf8Reader().use { reader ->
                                 converted.bufferedWriter().use { writer ->
+                                    val binding = scopedBindings[relative]
                                     BackupJsonStream(reader, writer, checkActive = checkActive,
                                         editorDraft = relative.startsWith("entities/edit_drafts/"),
                                         replaceValue = { fields -> llmCredentialRedaction(relative, fields)
+                                            ?: binding?.takeIf { fields == listOf("llmAccountId") }
                                             ?: selection?.replacement(source, fields) },
-                                        extraRootFields = selection?.extraFields(source).orEmpty()
+                                        extraRootFields = selection?.extraFields(source).orEmpty() +
+                                            if (binding == null) emptyMap() else mapOf("llmAccountId" to binding)
                                     ) { path, fields ->
                                         portablePath(selection?.resourcePath(source, path, fields) ?: path,
                                             fields, relative, filesRoot, external, referencedFiles)
@@ -113,7 +119,7 @@ internal class BackupArchive(
                     } finally { temporary.delete() }
                 }
             }
-            val preferenceBytes = backupJson.encodeToString(preferences).toByteArray(Charsets.UTF_8)
+            val preferenceBytes = backupJson.encodeToString(preferences.copy(llmApiAccounts = portableAccounts)).toByteArray(Charsets.UTF_8)
             zip.putNextEntry(ZipEntry("preferences.json"))
             zip.write(preferenceBytes)
             zip.closeEntry()
@@ -147,7 +153,8 @@ internal class BackupArchive(
     ): AppBackupSummary {
         workspace.mkdirs()
         val archive = File(workspace, "payload.zip")
-        AppBackupCodec.decrypting(input, password).use { plain ->
+        var encrypted = false
+        AppBackupCodec.decrypting(input, password) { encrypted = it }.use { plain ->
             archive.outputStream().buffered().use { output ->
                 copy(plain, output, null, "读取存档", workspace.usableSpace - 32L * 1024 * 1024)
             }
@@ -194,6 +201,7 @@ internal class BackupArchive(
             require(hex(MessageDigest.getInstance("SHA-256").digest(preferenceText.toByteArray(Charsets.UTF_8))) ==
                 manifest.preferencesSha256) { "存档偏好与密钥校验失败" }
             val preferences = backupJson.decodeFromString<BackupPreferences>(preferenceText)
+            validateBackupLlmApiAccounts(preferences.llmApiAccounts, encrypted)
             require(preferences.retainedPreferences.isEmpty()) { "存档包含无效的本机偏好指令" }
             preferences.communitySession?.let {
                 kotlinx.serialization.json.Json { ignoreUnknownKeys = true }

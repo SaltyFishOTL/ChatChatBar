@@ -57,6 +57,21 @@ class BackupRestoreTransactionTest {
         assertEquals("old-preferences", File(fixture.preferences, "image_mask_preferences.xml").readText())
     }
 
+    @Test fun interruptedRestoreRollsBackTheDeviceLocalLlmVault() {
+        for (existing in listOf(false, true)) {
+            val fixture = fixture("vault-$existing")
+            val vault = File(fixture.files.parentFile, "llm-vault")
+            if (existing) vault.writeText("old-device-ciphertext")
+            fun transaction() = BackupRestoreTransaction(fixture.files, fixture.preferences, fixture.work, llmVault = vault)
+            transaction().apply {
+                schedule()
+                assertTrue(bootstrap({ vault.writeText("new-device-ciphertext") }))
+            }
+            assertFalse(transaction().bootstrap({ error("must recover before restoring again") }))
+            if (existing) assertEquals("old-device-ciphertext", vault.readText()) else assertFalse(vault.exists())
+        }
+    }
+
     @Test fun validationFailureNeverMovesCurrentDataAndAllowsNewImport() {
         val fixture = fixture("fixture")
         val transaction = fixture.transaction()

@@ -1,6 +1,7 @@
 package com.example.chatbar.domain.backup
 
 import android.content.Context
+import com.example.chatbar.data.security.LlmApiAccountStore
 import java.io.File
 
 object AppBackupBootstrap {
@@ -17,7 +18,8 @@ object AppBackupBootstrap {
     internal fun transaction(context: Context): BackupRestoreTransaction =
         BackupRestoreTransaction(
             context.filesDir, File(context.applicationInfo.dataDir, "shared_prefs"), workspace(context),
-            syncDirectory = ::syncDirectory
+            syncDirectory = ::syncDirectory,
+            llmVault = File(context.noBackupFilesDir, LlmApiAccountStore.FILE_NAME)
         )
 
     /** Call before constructing any repository or reading any SharedPreferences. */
