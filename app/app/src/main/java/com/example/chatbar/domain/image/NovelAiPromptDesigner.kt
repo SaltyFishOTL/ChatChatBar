@@ -165,10 +165,12 @@ class NovelAiPromptDesigner(
             botName = botName,
             onProgress = progress::updatePrelude
         )
-        val identityMessages = if (playerIdentity == null) requestMessages else requestMessages.toMutableList().apply {
+        val identitySystem = playerIdentity?.let {
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
+        }
+        val identityMessages = if (identitySystem == null) requestMessages else requestMessages.toMutableList().apply {
             add(indexOfLast { it.role == "user" }.coerceAtLeast(0), ChatApiMessage.text("system",
-                PromptTemplates.playerImageIdentitySystem(playerIdentity.playerName,
-                    playerIdentity.playerCharacterName, playerIdentity.characters)))
+                identitySystem))
         }
         val finalRequestMessages = withResearchEvidence(
             identityMessages,
@@ -189,11 +191,11 @@ class NovelAiPromptDesigner(
             model = model,
             onContentDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
             onReasoningDelta = {},
-            repairSystemPrompt = if (naturalLanguageMode) {
+            repairSystemPrompt = (if (naturalLanguageMode) {
                 PromptTemplates.NOVELAI_IMAGE_NATURAL_LANGUAGE_PROMPT_REPAIR_SYSTEM_V5
             } else {
                 PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
-            }
+            }) + identitySystem?.let { "\n\n$it" }.orEmpty()
         )
         val processed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt
         return@withAiTaskRun convert(card, if (playerIdentity == null) processed else

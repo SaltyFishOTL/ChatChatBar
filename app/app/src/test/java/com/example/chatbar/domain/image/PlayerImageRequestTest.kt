@@ -98,4 +98,16 @@ class PlayerImageRequestTest {
         val edited = draft.copy(characterPrompts = draft.characterPrompts.map { it.copy(prompt = "user edited") }).toPromptPlan()
         assertEquals(listOf("user edited", "user edited"), edited.characterCaptions.map { it.prompt })
     }
+
+    @Test fun decodedDesignAndRealPostprocessingKeepIdentityWhileRejectingModelNegativeOverrides() {
+        val raw = """{"baseCaption":"outdoors","playerInScene":true,"characters":[
+            {"caption":"standing","sourceId":"character:other","negativePrompt":"model_negative"},
+            {"caption":"walking","sourceId":"player","negativePrompt":"model_negative"}]}"""
+        val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<DesignedImagePrompt>(raw)
+        val processed = NovelAiPromptPostProcessor(emptyList()).process(decoded).prompt
+        val wire = request(processed)
+        assertEquals("silver_hair, blue_eyes, walking", captions(wire, "v4_prompt")[1])
+        assertEquals(listOf("", "red_eyes"), captions(wire, "v4_negative_prompt"))
+        assertFalse(wire.toString().contains("model_negative"))
+    }
 }
