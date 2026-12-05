@@ -126,7 +126,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
 
     suspend fun createSession(session: ChatSession): ChatSession {
         val old = storage.loadEntity(SESSION_TYPE, session.id, ChatSession.serializer(), requireReadable = true)
-        return storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, session.playerAvatar?.imagePath) {
+        return storage.playerAvatarMedia.changing(old?.playerAvatar, session.playerAvatar) {
             storage.saveEntity(SESSION_TYPE, session.id, session, ChatSession.serializer())
             refreshSessionCache()
             session
@@ -308,7 +308,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
     ) {
         val updated = session.copy(updatedAt = System.currentTimeMillis())
         val old = storage.loadEntity(SESSION_TYPE, updated.id, ChatSession.serializer(), requireReadable = true)
-        storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, updated.playerAvatar?.imagePath) {
+        storage.playerAvatarMedia.changing(old?.playerAvatar, updated.playerAvatar) {
             storage.saveEntity(SESSION_TYPE, updated.id, updated, ChatSession.serializer())
             onPersisted(updated) // Resource ownership transfers at durable write, before fallible cache refresh.
             if (refreshAll) refreshSessionCache()
@@ -374,7 +374,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
 
     internal suspend fun deleteSessionRecordWhen(id: String, matches: (ChatSession) -> Boolean): Boolean {
         val old = storage.loadEntity(SESSION_TYPE, id, ChatSession.serializer(), requireReadable = true)
-        return storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, null) {
+        return storage.playerAvatarMedia.changing(old?.playerAvatar, null) {
             if (!storage.deleteEntityWhen(SESSION_TYPE, id, ChatSession.serializer(), matches)) return@changing false
             unpersistedTombstones.remove(id)
             _sessions.value = _sessions.value.filterNot { it.id == id }

@@ -85,7 +85,7 @@ class SaveSlotRepository(
     suspend fun save(slot: SaveSlot) = LocalDataMaintenance.access { mutations.withLock {
         check(pendingDeletion(slot.id) == null) { "该存档正在删除" }
         try {
-            storage.playerAvatarMedia.changing(null, slot.playerAvatar?.imagePath) {
+            storage.playerAvatarMedia.changing(null, slot.playerAvatar) {
                 storage.saveEntityUncached(ENTITY_TYPE, slot.id, slot, SaveSlot.serializer())
                 _saveSlots.value = (_saveSlots.value.filterNot { it.id == slot.id } + slot.toSummary())
                     .sortedByDescending { it.createdAt }

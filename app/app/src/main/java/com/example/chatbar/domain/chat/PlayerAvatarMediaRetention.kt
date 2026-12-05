@@ -1,6 +1,8 @@
 package com.example.chatbar.domain.chat
 
 import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.PlayerAvatar
+import com.example.chatbar.data.local.entity.PlayerAvatarSource
 import com.example.chatbar.domain.backup.BackupDataRegistry
 import com.example.chatbar.domain.backup.LocalDataMaintenance
 import java.io.File
@@ -19,8 +21,12 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     private var deferred = false
     init { synchronized(pins) { collectors[images.canonicalPath] = { scope.launch { collectSafely() }; Unit } } }
 
-    suspend fun <T> changing(oldPath: String?, newPath: String?, write: suspend () -> T): T {
-        if (oldPath == newPath) return write()
+    suspend fun <T> changing(oldAvatar: PlayerAvatar?, newAvatar: PlayerAvatar?, write: suspend () -> T): T {
+        val oldPath = oldAvatar?.imagePath
+        val newPath = newAvatar?.imagePath
+        val reactivatingImage = newAvatar?.source == PlayerAvatarSource.IMAGE && oldAvatar?.source != PlayerAvatarSource.IMAGE
+        // Preserve unrelated writes of legacy broken references, but validate explicit reactivation.
+        if (oldPath == newPath && !reactivatingImage) return write()
         val paths = listOfNotNull(oldPath, newPath).mapNotNull(::managedPath).toSet()
         if (paths.isEmpty()) return write()
         val held = paths.map { hold(images, it, notify = false) }

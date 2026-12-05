@@ -178,7 +178,7 @@ class SettingsRepository(
     private suspend fun savePlayerSettingLocked(setting: PlayerSetting) {
         val updated = setting.copy(updatedAt = System.currentTimeMillis())
         val old = storage.loadSingleton(PLAYER_SETTING_TYPE, PlayerSetting.serializer())
-        storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, updated.playerAvatar?.imagePath) {
+        storage.playerAvatarMedia.changing(old?.playerAvatar, updated.playerAvatar) {
             storage.saveSingleton(PLAYER_SETTING_TYPE, updated, PlayerSetting.serializer())
             _playerSetting.value = updated
         }
