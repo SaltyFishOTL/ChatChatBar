@@ -47,7 +47,7 @@ class ChineseTemplateTagRetentionTest {
     }
 
     @Test fun previewStopAndCompletionHonorTheSameChineseDeclaration() {
-        for (mode in ChatNarrativeMode.entries) for (command in commands) for (card in formats(mode, command, "\n")) {
+        for (mode in ChatNarrativeMode.entries) for (command in commands) for (card in formats(mode, command, "\n") + "$command：${pair(mode,"[正文]")}") {
             val reply = pair(mode, story)
             for ((streaming, interrupted) in listOf(true to false, false to true, false to false)) {
                 assertEquals(reply, requestWithNarrativeHistory(mode, card).completedBody(reply,
@@ -79,7 +79,7 @@ class ChineseTemplateTagRetentionTest {
     }
 
     @Test fun formatRepairRetainsTheDeclaredPairInAllReplyStates() {
-        for (mode in ChatNarrativeMode.entries) for (command in commands) for (card in formats(mode, command, "\n")) {
+        for (mode in ChatNarrativeMode.entries) for (command in commands) for (card in formats(mode, command, "\n") + "$command：${pair(mode,"[正文]")}") {
             val reply = pair(mode, story)
             val prohibited = "以下是禁止输出的反例。\n${sample(mode)}"
             val declared = MessageFormatRepairService.PreparedRequest(story, "$prohibited\n\n$card", null)
