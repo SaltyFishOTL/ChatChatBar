@@ -9,15 +9,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.chatbar.data.local.entity.*
-import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.domain.chat.PlayerConfigurationPolicy
+import com.example.chatbar.domain.chat.PlayerAvatarDraftResources
 import com.example.chatbar.ui.kit.*
 import java.io.File
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Uses the host page's draft and Save/Discard behavior; never edits a character card. */
 @Composable
@@ -26,6 +24,7 @@ fun PlayerConfigurationFields(
     imageProfile: PlayerImageProfile?, onImageProfile: (PlayerImageProfile?) -> Unit,
     cards: List<CharacterCard>, allowInherit: Boolean,
     ownerKey: String,
+    avatarResources: PlayerAvatarDraftResources,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -39,43 +38,24 @@ fun PlayerConfigurationFields(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val expectedOwner = pickerOwner.also { pickerOwner = null }
         val expectedAvatar = pickerBaseline
-        if (uri != null) scope.launch {
+        if (uri != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
             importing = true
             importError = null
             try {
-                val path = withContext(Dispatchers.IO) {
-                    LocalDataMaintenance.access {
-                        val parent = File(context.filesDir, "images").also { check(it.isDirectory || it.mkdirs()) }
-                        val file = File(parent, "player_avatar_${UUID.randomUUID()}.img")
-                        try {
-                            val input = requireNotNull(context.contentResolver.openInputStream(uri)) { "无法读取所选图片" }
-                            input.use { stream -> file.outputStream().use { output ->
-                                val buffer = ByteArray(8192)
-                                var total = 0L
-                                while (true) {
-                                    val count = stream.read(buffer)
-                                    if (count < 0) break
-                                    total += count
-                                    require(total <= 32L * 1024 * 1024) { "头像图片不能超过 32 MiB" }
-                                    output.write(buffer, 0, count)
-                                }
-                            } }
+                val accepted = avatarResources.importImage(
+                    open = { requireNotNull(context.contentResolver.openInputStream(uri)) { "无法读取所选图片" } },
+                    validate = { file ->
                             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                             BitmapFactory.decodeFile(file.absolutePath, bounds)
                             require(bounds.outWidth > 0 && bounds.outHeight > 0) { "所选文件不是可读取的图片" }
-                            file.absolutePath
-                        } catch (error: Throwable) {
-                            file.delete() // Only this unreferenced, newly created import.
-                            throw error
-                        }
-                    }
-                }
-                if (currentOwner == expectedOwner && currentAvatar == expectedAvatar) {
-                    avatarCallback((currentAvatar ?: PlayerAvatar()).copy(source = PlayerAvatarSource.IMAGE, imagePath = path))
-                } else {
-                    withContext(Dispatchers.IO) { LocalDataMaintenance.access { File(path).delete() } }
-                    importError = "设置页面已切换，请在当前页面重新选择头像。"
-                }
+                    },
+                    accept = { file ->
+                        if (currentOwner == expectedOwner && currentAvatar == expectedAvatar) {
+                            avatarCallback((currentAvatar ?: PlayerAvatar()).copy(source = PlayerAvatarSource.IMAGE, imagePath = file.absolutePath))
+                            true
+                        } else false
+                    })
+                if (!accepted) importError = "设置页面已切换，请在当前页面重新选择头像。"
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 importError = error.message ?: "导入头像失败"
@@ -137,6 +117,15 @@ fun PlayerConfigurationFields(
             }
         }
     }
+}
+
+/** Lives at the settings host, so changing a category does not discard the draft's image. */
+@Composable
+fun rememberPlayerAvatarDraftResources(ownerKey: String): PlayerAvatarDraftResources {
+    val context = LocalContext.current
+    val resources = remember(context.filesDir, ownerKey) { PlayerAvatarDraftResources(File(context.filesDir, "images")) }
+    DisposableEffect(resources) { onDispose { resources.close() } }
+    return resources
 }
 
 @Composable

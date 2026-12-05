@@ -154,6 +154,7 @@ fun ChatSettingsDialog(
     var supplementary by rememberSettingDraft(session?.supplementarySetting ?: "")
     var playerName by rememberSettingDraft(session?.playerName ?: "")
     var playerSetting by rememberSettingDraft(session?.playerSetting ?: "")
+    val playerAvatarResources = com.example.chatbar.ui.components.rememberPlayerAvatarDraftResources(session?.id.orEmpty())
     var playerAvatar by rememberSettingDraft(session?.playerAvatar)
     var playerImageProfile by rememberSettingDraft(session?.playerImageProfile)
     var background by rememberSettingDraft(session?.chatBackground ?: "")
@@ -218,6 +219,7 @@ fun ChatSettingsDialog(
         }
     }
     fun resetDraft() {
+        playerAvatarResources.discard()
         session?.let {
             modelId = it.modelId
             imageModelId = it.imageModelId
@@ -300,6 +302,7 @@ fun ChatSettingsDialog(
         }
         saving = true
         saveError = null
+        val avatarLease = playerAvatarResources.beginSave(playerAvatar)
         viewModel.updateSessionConfig(
                                 modelId = modelId,
                                 imageModelId = imageModelId,
@@ -313,6 +316,7 @@ fun ChatSettingsDialog(
                                 playerName = playerName.takeIf(String::isNotBlank),
                                 playerSetting = playerSetting.takeIf(String::isNotBlank),
                                 playerVisualOverrides = com.example.chatbar.data.local.entity.PlayerVisualOverrides(playerAvatar, playerImageProfile),
+                                playerAvatarSaveLease = avatarLease,
                                 chatBackground = background.takeIf(String::isNotBlank),
                                 characterParticipation = participation,
                                 audiobookModeEnabled = audiobookModeEnabled,
@@ -409,7 +413,7 @@ fun ChatSettingsDialog(
                             peopleCard = characterCard,
                             playerAvatar = playerAvatar, onPlayerAvatar = { playerAvatar = it },
                             playerImageProfile = playerImageProfile, onPlayerImageProfile = { playerImageProfile = it },
-                            playerEditorKey = session?.id.orEmpty(),
+                            playerEditorKey = session?.id.orEmpty(), playerAvatarResources = playerAvatarResources,
                             participation = participation,
                             onPersonEnabled = { personId, checked ->
                                 val current = session

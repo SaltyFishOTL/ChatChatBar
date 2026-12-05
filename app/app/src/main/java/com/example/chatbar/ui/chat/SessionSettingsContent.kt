@@ -46,6 +46,7 @@ internal fun SessionSettingsContent(
     playerAvatar: PlayerAvatar? = null, onPlayerAvatar: (PlayerAvatar?) -> Unit = {},
     playerImageProfile: PlayerImageProfile? = null, onPlayerImageProfile: (PlayerImageProfile?) -> Unit = {},
     playerEditorKey: String = "",
+    playerAvatarResources: com.example.chatbar.domain.chat.PlayerAvatarDraftResources,
 ) {
     var showWorldBooks by remember { mutableStateOf(false) }
     val modelOptions = models.map { SessionOption(it.id, it.displayName) }
@@ -110,7 +111,7 @@ internal fun SessionSettingsContent(
         SettingsEntry("player-visual", "player", "玩家头像与生图外貌", "头像 外貌 Prompt 人物绑定") {
             com.example.chatbar.ui.components.PlayerConfigurationFields(
                 playerAvatar, onPlayerAvatar, playerImageProfile, onPlayerImageProfile,
-                listOfNotNull(peopleCard), allowInherit = true, ownerKey = playerEditorKey,
+                listOfNotNull(peopleCard), allowInherit = true, ownerKey = playerEditorKey, avatarResources = playerAvatarResources,
             )
         },
         SettingsEntry("persona", "player", "玩家设定", "玩家设定覆盖") {

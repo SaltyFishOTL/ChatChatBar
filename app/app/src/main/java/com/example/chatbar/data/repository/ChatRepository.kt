@@ -288,17 +288,22 @@ class ChatRepository(private val storage: JsonFileStorage) {
             .also { updateSessionLocked(it) }
     }
 
-    suspend fun saveSessionSettingsDraft(baseline: ChatSession, draft: ChatSession): ChatSession =
+    suspend fun saveSessionSettingsDraft(
+        baseline: ChatSession, draft: ChatSession, onPersisted: (ChatSession) -> Unit = {}
+    ): ChatSession =
         sessionSettingsMutex.withDataAccess {
             val latest = getSession(baseline.id) ?: error("会话已不存在")
             val merged = mergeSettingsDraft(ChatSession.serializer(), baseline, draft, latest)
-            updateSessionLocked(merged)
+            updateSessionLocked(merged, onPersisted = onPersisted)
             merged
         }
 
-    private suspend fun updateSessionLocked(session: ChatSession, refreshAll: Boolean = true) {
+    private suspend fun updateSessionLocked(
+        session: ChatSession, refreshAll: Boolean = true, onPersisted: (ChatSession) -> Unit = {}
+    ) {
         val updated = session.copy(updatedAt = System.currentTimeMillis())
         storage.saveEntity(SESSION_TYPE, updated.id, updated, ChatSession.serializer())
+        onPersisted(updated) // Resource ownership transfers at durable write, before fallible cache refresh.
         if (refreshAll) refreshSessionCache()
         else _sessions.update { current ->
             (current.filterNot { it.id == updated.id } + updated).sortedWith(sessionComparator)

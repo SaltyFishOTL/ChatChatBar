@@ -4595,6 +4595,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         playerName: String?,
         playerSetting: String?,
         playerVisualOverrides: com.example.chatbar.data.local.entity.PlayerVisualOverrides? = null,
+        playerAvatarSaveLease: com.example.chatbar.domain.chat.PlayerAvatarDraftResources.SaveLease? = null,
         chatBackground: String?,
         audiobookModeEnabled: Boolean?,
         voiceLanguage: String?,
@@ -4605,8 +4606,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         characterParticipation: List<com.example.chatbar.data.local.entity.SessionCharacterParticipation>? = null,
         onComplete: (Result<Unit>) -> Unit = {}
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch(start = if (playerAvatarSaveLease != null) kotlinx.coroutines.CoroutineStart.UNDISPATCHED else kotlinx.coroutines.CoroutineStart.DEFAULT) {
             val result = runCatching {
+                val persist: suspend () -> Unit = {
                 val s = _session.value ?: error("当前会话尚未加载")
                 if ((baseline ?: s).longTermMemoryEnabled != longTermMemoryEnabled) {
                     longTermMemoryService.setEnabled(sessionId, longTermMemoryEnabled)
@@ -4632,9 +4634,15 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     longTermMemoryEnabled = longTermMemoryEnabled,
                     extraWorldBookIds = extraWorldBookIds.distinct()
                 )
-                val updated = chatRepository.saveSessionSettingsDraft(baseline ?: s, edited)
+                val updated = chatRepository.saveSessionSettingsDraft(baseline ?: s, edited) { persisted ->
+                    playerAvatarSaveLease?.committed(persisted.playerAvatar)
+                }
                 _session.value = updated
+                }
+                if (playerAvatarSaveLease != null) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { persist() }
+                else persist()
             }
+            playerAvatarSaveLease?.failed()
             onComplete(result)
         }
     }
