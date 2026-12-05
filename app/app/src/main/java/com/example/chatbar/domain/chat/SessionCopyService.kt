@@ -53,6 +53,7 @@ internal class SessionCopyService(
                     val base = SaveSlot.create(sourceId, "复制会话").copy(
                         schemaVersion = SaveSlotPackageStorage.SCHEMA_VERSION,
                         chatBackground = source.chatBackground,
+                        playerAvatar = source.playerAvatar,
                         memorySnapshot = memory
                     )
                     var slot: SaveSlot? = null
@@ -78,6 +79,7 @@ internal class SessionCopyService(
                         onProgress("正在校验并复制图片、语音…")
                         packageReader.validate()
                         val background = packageReader.materializeBackground()
+                        val playerAvatar = packageReader.materializePlayerAvatar()
                         val copiedVoices = packageReader.restoreVoices(targetId, audioStorage).map { voice ->
                             voice.copy(messageId = policy.messageId(voice.messageId))
                         }
@@ -95,7 +97,7 @@ internal class SessionCopyService(
                         copiedVoices.forEach { voiceRepository.save(it) }
                         chatRepository.updateSessionDraft(targetId, draft)
                         onProgress("正在保存会话设置与长期记忆…")
-                        chatRepository.createSession(target.copy(chatBackground = background))
+                        chatRepository.createSession(target.copy(chatBackground = background, playerAvatar = playerAvatar))
                         memoryService.loadSnapshot(targetId, memory, sourceSessionId = sourceId)
                         requireNotNull(chatRepository.getSession(targetId))
                     } catch (error: Throwable) {

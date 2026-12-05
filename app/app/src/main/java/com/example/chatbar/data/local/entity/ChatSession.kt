@@ -61,6 +61,8 @@ data class ChatSession(
     val supplementarySetting: String? = null, // 补充设定
     val playerName: String? = null,           // 玩家名称覆盖
     val playerSetting: String? = null,        // 个人设定覆盖
+    val playerAvatar: PlayerAvatar? = null,
+    val playerImageProfile: PlayerImageProfile? = null,
     val chatBackground: String? = null,
     val imagePromptPreference: String = "",
     val automaticImageGenerationEnabled: Boolean = false,

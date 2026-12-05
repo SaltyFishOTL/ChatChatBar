@@ -22,6 +22,41 @@ import org.junit.rules.TemporaryFolder
 class BackupMergeEngineTest {
     @get:Rule val temporary = TemporaryFolder(File(System.getProperty("java.io.tmpdir")).canonicalFile)
 
+    @Test fun playerConfigurationReferencesAndAvatarBytesSurviveActualBackupAndCopyRemapping() {
+        for (mode in listOf(AppBackupRestoreMode.UPDATE_EXISTING, AppBackupRestoreMode.ADD_COPIES)) {
+            val local = temporary.newFolder()
+            val source = temporary.newFolder()
+            card(source, "card", speaker = "person")
+            val image = asset(source, "images/player.png", 7)
+            val reference = PlayerCharacterReference("card", "person")
+            val avatar = PlayerAvatar(PlayerAvatarSource.IMAGE, image.absolutePath, reference)
+            val profile = PlayerImageProfile(character = reference, positivePrompt = "blue_eyes", negativePrompt = "red_eyes")
+            val player = PlayerSetting(playerName = "traveler", globalPersona = "ordinary persona", updatedAt = 1,
+                playerAvatar = avatar, playerImageProfile = profile)
+            write(source, "entities/player_setting.json", backupJson.encodeToString(player))
+            val session = ChatSession("session", "card", playerAvatar = avatar, playerImageProfile = profile,
+                playerSetting = "ordinary session persona", createdAt = 1, updatedAt = 1)
+            write(source, "entities/chat_sessions/session.json", backupJson.encodeToString(session))
+            val (restored, _) = merge(local, incoming(source, local), mode)
+            val restoredCard = records<CharacterCard>(restored, "character_cards").single()
+            val restoredSession = records<ChatSession>(restored, "chat_sessions").single()
+            val restoredPlayer = backupJson.decodeFromString<PlayerSetting>(File(restored, "entities/player_setting.json").readText())
+            val expected = PlayerCharacterReference(restoredCard.id, restoredCard.characters.single().id)
+            assertEquals(expected, restoredSession.playerImageProfile?.character)
+            assertEquals(expected, restoredSession.playerAvatar?.character)
+            assertEquals(expected, restoredPlayer.playerImageProfile?.character)
+            assertEquals("blue_eyes", restoredPlayer.playerImageProfile?.positivePrompt)
+            assertEquals("ordinary persona", restoredPlayer.globalPersona)
+            assertEquals("ordinary session persona", restoredSession.playerSetting)
+            assertNotEquals(image.absolutePath, restoredSession.playerAvatar?.imagePath)
+            val relativeImage = File(requireNotNull(restoredSession.playerAvatar?.imagePath)).relativeTo(local).path
+            val restoredImage = File(restored, relativeImage)
+            assertArrayEquals(image.readBytes(), restoredImage.readBytes())
+            assertEquals("card", backupJson.decodeFromString<ChatSession>(File(source, "entities/chat_sessions/session.json").readText()).characterCardId)
+            assertArrayEquals(ByteArray(65536) { 7 }, image.readBytes())
+        }
+    }
+
     @Test
     fun actionChoiceSourceIdsRemapInsideStandaloneAndLegacySaveSlotChunks() {
         val identity = BackupMergeIdentity(copy = true)

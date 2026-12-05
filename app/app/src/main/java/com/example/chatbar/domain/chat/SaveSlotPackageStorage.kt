@@ -144,6 +144,10 @@ class SaveSlotPackageStorage(private val context: Context) {
                 validateImageRef(reference)
                 imageCount++
             }
+            slot.playerAvatar?.imagePath?.let { reference ->
+                validateImageRef(reference)
+                imageCount++
+            }
             require(imageCount == packageRef.imageCount) {
                 "存档图片数量不完整：$imageCount/${packageRef.imageCount}"
             }
@@ -250,6 +254,11 @@ class SaveSlotPackageStorage(private val context: Context) {
             val reference = slot.chatBackground ?: return null
             return materializeImage(reference)
         }
+
+        suspend fun materializePlayerAvatar(): com.example.chatbar.data.local.entity.PlayerAvatar? =
+            slot.playerAvatar?.let { avatar ->
+                avatar.copy(imagePath = avatar.imagePath?.let { materializeImage(it) })
+            }
 
         fun cleanupCreatedFiles(fishAudioStorage: FishAudioStorage) {
             createdImages.forEach { path -> runCatching { File(path).delete() } }
@@ -389,6 +398,11 @@ class SaveSlotPackageStorage(private val context: Context) {
                 return SAVE_SLOT_IMAGE_PREFIX + resourceId
             }
 
+            val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
+                avatar.copy(imagePath = avatar.imagePath?.takeIf(String::isNotBlank)?.let { path ->
+                    if (imagePolicy == SaveSlotImagePolicy.NONE) null else packageImage(path)
+                })
+            }
             val packagedBackground = baseSlot.chatBackground
                 ?.takeIf(String::isNotBlank)
                 ?.let { path ->
@@ -496,6 +510,7 @@ class SaveSlotPackageStorage(private val context: Context) {
                     val manifest = baseSlot.copy(
                         schemaVersion = SCHEMA_VERSION,
                         chatBackground = packagedBackground,
+                        playerAvatar = packagedAvatar,
                         messages = emptyList(),
                         imageResources = emptyMap(),
                         voiceMessages = emptyList(),

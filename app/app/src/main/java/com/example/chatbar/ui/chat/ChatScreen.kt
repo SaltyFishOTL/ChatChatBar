@@ -1229,6 +1229,7 @@ fun ChatScreen(
                     val screenshotSelectionEnabled = selectedScreenshotBlockCount > 0 ||
                         (!screenshotHeightMeasuring && !screenshotHeightLimitReached)
                     ChatBubble(
+                        playerAvatarPath = com.example.chatbar.domain.chat.PlayerConfigurationPolicy.avatar(session, playerSetting, characterCard),
                         message = displayedMessage,
                         fontScale = bubbleFontScale,
                         renderPlayerName = renderPlayerName,

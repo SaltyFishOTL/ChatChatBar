@@ -1950,6 +1950,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             }
             try {
                 AiBackgroundWorkManager.run(sessionId) {
+                val playerIdentity = if (promptOverride == null && card != null) {
+                    val globalPlayer = settingsRepository.getPlayerSetting()
+                    com.example.chatbar.domain.image.PlayerImageIdentityPolicy.resolve(
+                        com.example.chatbar.domain.chat.PlayerConfigurationPolicy.imageProfile(currentSession, globalPlayer),
+                        card, playerName,
+                    )
+                } else null
                 val prompt = promptOverride ?: novelAiPromptDesigner.design(
                     chatRepository.getInitialMessagePage(sessionId, anchorMessageId).messages,
                     anchorMessageId,
@@ -1961,7 +1968,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     finalPromptRequirement = finalPromptRequirement,
                     targetImageModel = targetImageModel,
                     naturalLanguageMode = currentSession?.novelAiNaturalLanguageMode == true &&
-                        targetImageModel == NovelAiImageModel.V5_FULL
+                        targetImageModel == NovelAiImageModel.V5_FULL,
+                    playerIdentity = playerIdentity
                 ) { draft ->
                     val current = imageGenerationState(taskId)
                     if (current?.phase == ImageGenerationPhase.DESIGNING) {
@@ -4588,6 +4596,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         supplementarySetting: String?,
         playerName: String?,
         playerSetting: String?,
+        playerAvatar: com.example.chatbar.data.local.entity.PlayerAvatar? = null,
+        playerImageProfile: com.example.chatbar.data.local.entity.PlayerImageProfile? = null,
         chatBackground: String?,
         audiobookModeEnabled: Boolean?,
         voiceLanguage: String?,
@@ -4616,6 +4626,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     supplementarySetting = supplementarySetting?.takeIf { it.isNotBlank() },
                     playerName = playerName?.takeIf { it.isNotBlank() },
                     playerSetting = playerSetting?.takeIf { it.isNotBlank() },
+                    playerAvatar = playerAvatar,
+                    playerImageProfile = playerImageProfile,
                     chatBackground = chatBackground?.takeIf { it.isNotBlank() },
                     characterParticipation = characterParticipation ?: (baseline ?: s).characterParticipation,
                     audiobookModeEnabled = audiobookModeEnabled,
@@ -4651,6 +4663,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             ).copy(
                 schemaVersion = com.example.chatbar.domain.chat.SaveSlotPackageStorage.SCHEMA_VERSION,
                 playerSetting = curSession.playerSetting,
+                playerAvatar = curSession.playerAvatar,
+                playerImageProfile = curSession.playerImageProfile,
                 playerName = curSession.playerName,
                 supplementarySetting = curSession.supplementarySetting,
                 modelId = curSession.modelId,
@@ -4820,6 +4834,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         reader.validate()
         val sourceSessionId = withContext(Dispatchers.IO) { reader.originalSessionId() }
         val background = reader.materializeBackground()
+        val restoredPlayerAvatar = reader.materializePlayerAvatar()
         _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复语音…", true, restoring = true)
         val voices = reader.restoreVoices(sessionId, app.fishAudioStorage)
         _saveSlotOperation.value = SaveSlotOperationState(true, "正在恢复消息…", true, restoring = true)
@@ -4834,7 +4849,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 reader.streamRag(sessionId) { chunk -> prepareChunk(chunk)?.let { emit(it) } }
             }
         }
-        applySaveSlotSettings(slot, background, sourceSessionId)
+        applySaveSlotSettings(slot.copy(playerAvatar = restoredPlayerAvatar), background, sourceSessionId)
     }
 
     private suspend fun loadLegacySaveSlot(slot: SaveSlot, prepareChunk: suspend (VectorChunk) -> VectorChunk?) {
@@ -4876,6 +4891,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val session = messageState ?: checkNotNull(chatRepository.getSession(sessionId))
         chatRepository.updateSession(session.copy(
             playerSetting = slot.playerSetting,
+            playerAvatar = slot.playerAvatar,
+            playerImageProfile = slot.playerImageProfile,
             playerName = slot.playerName,
             supplementarySetting = slot.supplementarySetting,
             modelId = slot.modelId,
