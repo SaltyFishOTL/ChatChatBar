@@ -43,7 +43,7 @@ Do not move behavior between these owners without tracing every caller and test.
 
 ## Layer Invariants
 
-- Explicit Chinese tag-retention commands beginning with `必须`, `务必`, or `请` accept optional emphasis (`逐字`/`原样`/`完整`) and the existing `以下` qualifier. `ChineseTemplateTagRetentionTest` covers their shared fenced-template paths, actual format dispatch position, preview/Stop/completion, and unchanged example/prohibition boundaries.
+- Inline/standalone `formatTemplateLabel` and fenced-template directives share `keepChineseTemplateTags`: `必须`/`务必`/`请`, optional emphasis (`逐字`/`原样`/`完整`) and `以下`. Each entry keeps its visibility, completeness, prohibition and dispatch boundaries; English label syntax stays separate. `ChineseTemplateTagRetentionTest` covers inline/fenced paths and actual `PreparedRequest.historyCleanup` with request-echo removal and declared/undeclared controls. Weak/incomplete/code examples assert the expected body in CI, in addition to recording observations.
 
 - Core contains the resolved character-card system prompt plus CCB creator identity. `systemPromptTemplate(overrideContent)` always retains `SYSTEM_PROMPT_PREFIX` and `SYSTEM_PROMPT_SUFFIX`; cards replace only `SYSTEM_PROMPT_REPLACEABLE_CONTENT`, and `{{original}}` inserts only that default middle content. Blank overrides use the default middle. Character, supplementary and player settings are separate logical system messages; reply constraints belong only to positioned requirements.
 - Chat request uses separate character, setting-reference (World Book + non-CHAT_MEMORY RAG), supplementary, player, narrative-mode, reply-constraint, and memory-RAG fields. Legacy `dynamicSystemPrompt` remains an aggregate for compatibility; never inject it alongside these request fields.

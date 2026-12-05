@@ -89,9 +89,11 @@ object NarrativeHistoryEcho {
     )
     private const val cdataOpening = "<![CDATA["
     private const val cdataClosing = "]]>"
+    private const val keepChineseTemplateTags =
+        "(?:必须|务必|请)(?:逐字|原样|完整)?保留(?:以下)?首尾标签"
     private val formatTemplateLabel = Regex(
         " {0,3}(\\*\\*|)(?:(?:本轮)?输出(?:模板|格式)|本轮的固定输出模板|请按以下格式输出|" +
-            "每次回复必须使用此固定模板|请(?:完整|逐字)保留首尾标签|" +
+            "每次回复必须使用此固定模板|$keepChineseTemplateTags|" +
             "(?:(?:required|exact|fixed)[ \\t]+)?output template(?:[ \\t]+\\(keep both tags verbatim\\))?)" +
             "(?:[ \\t]*[：:]\\1|\\1[ \\t]*[：:])[ \\t]*",
         RegexOption.IGNORE_CASE,
@@ -111,7 +113,7 @@ object NarrativeHistoryEcho {
         "[ \\t]*(?:（[ \\t]*标签是固定输出的一部分[ \\t]*）|\\([ \\t]*标签是固定输出的一部分[ \\t]*\\))[ \\t]*[。.]?[ \\t]*",
     )
     private const val keepTemplateTags =
-        "(?:(?:必须|务必|请)(?:逐字|原样|完整)?保留(?:以下)?首尾标签|" +
+        "(?:$keepChineseTemplateTags|" +
             "(?:keep|preserve)[ \\t]+(?:both|the)[ \\t]+(?:opening and closing[ \\t]+)?tags[ \\t]+" +
             "(?:verbatim|exactly as (?:written|shown)))"
     private const val templateSlotName = "[\\p{L}][\\p{L}\\p{N}_ -]{0,31}"
