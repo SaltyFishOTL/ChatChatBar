@@ -25,3 +25,6 @@ data class PlayerImageProfile(
     val positivePrompt: String = "",
     val negativePrompt: String = "",
 )
+
+/** Null wrapper means an older caller leaves visual settings unchanged; its fields may explicitly inherit. */
+data class PlayerVisualOverrides(val avatar: PlayerAvatar?, val imageProfile: PlayerImageProfile?)

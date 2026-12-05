@@ -8,7 +8,7 @@ import org.junit.Test
 class PlayerImageRequestTest {
     private val person = CharacterInfo("bound", "same name", imagePrompt = "green_eyes")
     private val other = CharacterInfo("other", "same name", imagePrompt = "brown_hair")
-    private val card = CharacterCard("card", "fixture", characters = listOf(person, other), defaultImagePrompt = "fixture_style")
+    private val card = CharacterCard("card", "fixture", characters = listOf(person, other), defaultImagePrompt = "fixture_style", createdAt = 1, updatedAt = 1)
     private val profile = PlayerImageProfile(character = PlayerCharacterReference("card", "bound"),
         positivePrompt = "silver_hair, blue_eyes", negativePrompt = "red_eyes")
     private fun identity(p: PlayerImageProfile = profile) = PlayerImageIdentityPolicy.resolve(p, card, "traveler")!!

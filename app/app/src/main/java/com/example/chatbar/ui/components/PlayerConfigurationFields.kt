@@ -34,9 +34,12 @@ fun PlayerConfigurationFields(
     val currentOwner by rememberUpdatedState(ownerKey)
     var importError by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
+    var pickerOwner by remember { mutableStateOf<String?>(null) }
+    var pickerBaseline by remember { mutableStateOf<PlayerAvatar?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val expectedOwner = pickerOwner.also { pickerOwner = null }
+        val expectedAvatar = pickerBaseline
         if (uri != null) scope.launch {
-            val expectedOwner = currentOwner
             importing = true
             importError = null
             try {
@@ -67,7 +70,7 @@ fun PlayerConfigurationFields(
                         }
                     }
                 }
-                if (currentOwner == expectedOwner) {
+                if (currentOwner == expectedOwner && currentAvatar == expectedAvatar) {
                     avatarCallback((currentAvatar ?: PlayerAvatar()).copy(source = PlayerAvatarSource.IMAGE, imagePath = path))
                 } else {
                     withContext(Dispatchers.IO) { LocalDataMaintenance.access { File(path).delete() } }
@@ -91,7 +94,10 @@ fun PlayerConfigurationFields(
             when (avatar?.source) {
                 PlayerAvatarSource.IMAGE -> {
                     CbAvatar(avatar.imagePath, "玩家自定义头像")
-                    CbButton(if (importing) "正在导入…" else "选择图片", { picker.launch("image/*") }, enabled = !importing)
+                    CbButton(if (importing) "正在导入…" else "选择图片", {
+                        pickerOwner = currentOwner; pickerBaseline = currentAvatar
+                        picker.launch("image/*")
+                    }, enabled = !importing)
                 }
                 PlayerAvatarSource.CHARACTER -> PlayerCharacterPicker("头像人物", avatar.character, cards) {
                     onAvatar(avatar.copy(character = it))

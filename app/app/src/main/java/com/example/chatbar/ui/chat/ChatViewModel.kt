@@ -1925,9 +1925,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             val model = currentSession?.let { modelResolver.resolveImageModel(it.imageModelId, settings) }
             val modelUsable = model?.hasConfiguredAuthentication(settings) == true
             val imageRatioError = NovelAiImageSizePolicy.validationError(settings.novelAiImageAspectRatio)
-            val globalPlayerName = settingsRepository.getPlayerSetting()
-                .playerName
-                .takeIf { it.isNotBlank() }
+            val globalPlayerForImage = settingsRepository.getPlayerSetting()
+            val globalPlayerName = globalPlayerForImage.playerName.takeIf { it.isNotBlank() }
             val playerName = currentSession?.playerName?.takeIf { it.isNotBlank() } ?: globalPlayerName
             if (token == null || (promptOverride == null && (card == null || !modelUsable))) {
                 val missing = mutableListOf<String>()
@@ -1951,9 +1950,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             try {
                 AiBackgroundWorkManager.run(sessionId) {
                 val playerIdentity = if (promptOverride == null && card != null) {
-                    val globalPlayer = settingsRepository.getPlayerSetting()
                     com.example.chatbar.domain.image.PlayerImageIdentityPolicy.resolve(
-                        com.example.chatbar.domain.chat.PlayerConfigurationPolicy.imageProfile(currentSession, globalPlayer),
+                        com.example.chatbar.domain.chat.PlayerConfigurationPolicy.imageProfile(currentSession, globalPlayerForImage),
                         card, playerName,
                     )
                 } else null
@@ -4596,8 +4594,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         supplementarySetting: String?,
         playerName: String?,
         playerSetting: String?,
-        playerAvatar: com.example.chatbar.data.local.entity.PlayerAvatar? = null,
-        playerImageProfile: com.example.chatbar.data.local.entity.PlayerImageProfile? = null,
+        playerVisualOverrides: com.example.chatbar.data.local.entity.PlayerVisualOverrides? = null,
         chatBackground: String?,
         audiobookModeEnabled: Boolean?,
         voiceLanguage: String?,
@@ -4626,8 +4623,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     supplementarySetting = supplementarySetting?.takeIf { it.isNotBlank() },
                     playerName = playerName?.takeIf { it.isNotBlank() },
                     playerSetting = playerSetting?.takeIf { it.isNotBlank() },
-                    playerAvatar = playerAvatar,
-                    playerImageProfile = playerImageProfile,
+                    playerAvatar = if (playerVisualOverrides != null) playerVisualOverrides.avatar else s.playerAvatar,
+                    playerImageProfile = if (playerVisualOverrides != null) playerVisualOverrides.imageProfile else s.playerImageProfile,
                     chatBackground = chatBackground?.takeIf { it.isNotBlank() },
                     characterParticipation = characterParticipation ?: (baseline ?: s).characterParticipation,
                     audiobookModeEnabled = audiobookModeEnabled,

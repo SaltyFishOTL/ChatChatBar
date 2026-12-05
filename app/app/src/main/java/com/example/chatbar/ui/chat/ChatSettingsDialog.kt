@@ -312,7 +312,7 @@ fun ChatSettingsDialog(
                                 supplementarySetting = supplementary.takeIf(String::isNotBlank),
                                 playerName = playerName.takeIf(String::isNotBlank),
                                 playerSetting = playerSetting.takeIf(String::isNotBlank),
-                                playerAvatar = playerAvatar, playerImageProfile = playerImageProfile,
+                                playerVisualOverrides = com.example.chatbar.data.local.entity.PlayerVisualOverrides(playerAvatar, playerImageProfile),
                                 chatBackground = background.takeIf(String::isNotBlank),
                                 characterParticipation = participation,
                                 audiobookModeEnabled = audiobookModeEnabled,

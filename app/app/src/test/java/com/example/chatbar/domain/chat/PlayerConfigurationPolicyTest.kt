@@ -10,11 +10,11 @@ import org.junit.Test
 class PlayerConfigurationPolicyTest {
     private val ref = PlayerCharacterReference("card", "person")
     private val person = CharacterInfo("person", "same name", imagePrompt = "green_eyes", appearanceImage = "bound.png")
-    private val card = CharacterCard("card", "fixture", characters = listOf(person))
+    private val card = CharacterCard("card", "fixture", characters = listOf(person), createdAt = 1, updatedAt = 1)
     private val global = PlayerSetting(updatedAt = 1,
         playerAvatar = PlayerAvatar(PlayerAvatarSource.IMAGE, "global.png"),
         playerImageProfile = PlayerImageProfile(positivePrompt = "silver_hair"))
-    private fun session() = ChatSession(id = "session", characterCardId = card.id, createdAt = 1, updatedAt = 1)
+    private fun session() = ChatSession(id = "session", characterCardId = card.id, title = "fixture", createdAt = 1, updatedAt = 1)
 
     @Test fun oldPlayerJsonRetainsOrdinaryNameAndPersonaWithoutEnablingImages() {
         val loaded = Json.decodeFromString<PlayerSetting>("""{"playerName":"traveler","globalPersona":"ordinary persona","updatedAt":1}""")

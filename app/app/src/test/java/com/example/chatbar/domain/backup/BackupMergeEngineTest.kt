@@ -34,7 +34,7 @@ class BackupMergeEngineTest {
             val player = PlayerSetting(playerName = "traveler", globalPersona = "ordinary persona", updatedAt = 1,
                 playerAvatar = avatar, playerImageProfile = profile)
             write(source, "entities/player_setting.json", backupJson.encodeToString(player))
-            val session = ChatSession("session", "card", playerAvatar = avatar, playerImageProfile = profile,
+            val session = ChatSession("session", "card", "fixture", playerAvatar = avatar, playerImageProfile = profile,
                 playerSetting = "ordinary session persona", createdAt = 1, updatedAt = 1)
             write(source, "entities/chat_sessions/session.json", backupJson.encodeToString(session))
             val (restored, _) = merge(local, incoming(source, local), mode)
