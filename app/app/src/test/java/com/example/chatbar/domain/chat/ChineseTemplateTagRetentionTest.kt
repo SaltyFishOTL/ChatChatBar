@@ -81,11 +81,52 @@ class ChineseTemplateTagRetentionTest {
     @Test fun formatRepairRetainsTheDeclaredPairInAllReplyStates() {
         for (mode in ChatNarrativeMode.entries) for (command in commands) for (card in formats(mode, command, "\n")) {
             val reply = pair(mode, story)
+            val prohibited = "以下是禁止输出的反例。\n${sample(mode)}"
+            val declared = MessageFormatRepairService.PreparedRequest(story, "$prohibited\n\n$card", null)
+            val undeclared = MessageFormatRepairService.PreparedRequest(story, prohibited, null)
             for ((streaming, interrupted) in listOf(true to false, false to true, false to false)) {
-                assertEquals(reply, NarrativeHistoryEcho.forFormatRepair(card, "旧合成正文。").completedBody(reply,
+                assertEquals("declared mode=$mode card=$card streaming=$streaming interrupted=$interrupted",
+                    reply, declared.historyCleanup().completedBody("${declared.userPrompt}\n\n$reply",
+                    streaming = streaming, interrupted = interrupted))
+                assertEquals("no declaration must actually clean mode=$mode streaming=$streaming interrupted=$interrupted",
+                    story, undeclared.historyCleanup().completedBody("${undeclared.userPrompt}\n\n$reply",
                     streaming = streaming, interrupted = interrupted))
             }
-            assertEquals(reply, NarrativeHistoryEcho.forFormatRepair(card, "旧合成正文。").streamingPreview().appendedBody(reply, 0))
+            assertEquals(reply, declared.historyCleanup().streamingPreview().appendedBody("${declared.userPrompt}\n\n$reply", 0))
+            assertEquals(story, undeclared.historyCleanup().streamingPreview().appendedBody("${undeclared.userPrompt}\n\n$reply", 0))
+        }
+    }
+
+    @Test fun inlineChineseLabelsRetainTheirDeclaredTemplateInAllReplyStates() {
+        val clauses = commands + listOf("请逐字保留首尾标签", "请完整保留首尾标签", "务必原样保留以下首尾标签")
+        for (mode in ChatNarrativeMode.entries) for (nl in listOf("\n", "\r\n")) for (clause in clauses) {
+            val reply = pair(mode, story, nl)
+            val compact = pair(mode,"[正文]",nl).replace(nl, "")
+            for (template in listOf(pair(mode,"[正文]",nl),compact)) for (label in listOf("$clause：", "$clause:", "**$clause：**", "**$clause**:")) {
+                val card = label + template
+                for ((streaming,interrupted) in listOf(true to false,false to true,false to false)) {
+                    assertEquals("mode=$mode card=$card streaming=$streaming interrupted=$interrupted",reply,
+                        requestWithNarrativeHistory(mode,card).completedBody(reply,streaming=streaming,interrupted=interrupted))
+                }
+                val preview=requestWithNarrativeHistory(mode,card).streamingPreview()
+                val partial=reply.substringBeforeLast("$nl</历史回复>")
+                assertEquals(partial,preview.appendedBody(partial,0))
+                assertEquals(reply,preview.appendedBody(reply,partial.length))
+            }
+        }
+    }
+
+    @Test fun quotedCommentedAndProhibitedInlineLabelsDoNotReserveTheWrapper() {
+        for (mode in ChatNarrativeMode.entries) for (clause in commands) {
+            val inline="$clause：${pair(mode,"[正文]").replace("\n","")}"
+            for (card in listOf(
+                "“$inline”", "> $inline", "<!-- $inline -->", "`$inline`", "```text\n$inline\n```",
+                "以下是禁止输出的反例。\n$inline", "$inline\n请勿在本轮输出以下任何历史标签。",
+                "$clause：<历史回复 模式=\"${mode.shortLabel}\">[正文]",
+            )) for ((streaming,interrupted) in listOf(true to false,false to true,false to false)) {
+                assertEquals("mode=$mode card=$card streaming=$streaming interrupted=$interrupted",story,
+                    requestWithNarrativeHistory(mode,card).completedBody(pair(mode,story),streaming=streaming,interrupted=interrupted))
+            }
         }
     }
 
@@ -138,8 +179,10 @@ class ChineseTemplateTagRetentionTest {
                 "保留首尾标签。不要输出代码围栏。\n${sample(mode)}",
             )) {
                 for ((streaming, interrupted) in listOf(true to false, false to true, false to false)) {
-                    observations += requestWithNarrativeHistory(mode, card).completedBody(pair(mode, story),
+                    val actual = requestWithNarrativeHistory(mode, card).completedBody(pair(mode, story),
                         streaming = streaming, interrupted = interrupted)
+                    assertEquals("mode=$mode card=$card streaming=$streaming interrupted=$interrupted",story,actual)
+                    observations += actual
                 }
             }
         }
