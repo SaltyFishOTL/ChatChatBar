@@ -68,6 +68,7 @@ internal class BackupMergeEngine(
             .sortedBy { it.type != identity.space(it.type) }.groupBy { identity.space(it.type) to it.id }.values.map { it.first() }.toSet()
         imported = imported.filter { it.type !in setOf("model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config") || it in normalized }
         importedByType = imported.groupBy { it.type }
+        identity.setImportedPlayerReferenceCards(importedByType["character_cards"].orEmpty().mapNotNull { it.id }.toSet())
         val incomingSettings = importedByType["app_settings"]?.firstOrNull()
         val useIncomingDefault = selected("siliconFlowApiKey") && (summary.scope != null || incomingSettings != null)
         val settingsOwner = if (useIncomingDefault) incomingSettings else current.firstOrNull { it.type == "app_settings" }

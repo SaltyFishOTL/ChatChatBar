@@ -93,7 +93,7 @@ fun PlayerConfigurationFields(
                 } }, { source -> onAvatar(source?.let { (avatar ?: PlayerAvatar()).copy(source = it) }) })
             when (avatar?.source) {
                 PlayerAvatarSource.IMAGE -> {
-                    CbAvatar(avatar.imagePath, "玩家自定义头像")
+                    CbAvatar(avatar.imagePath, "玩家自定义头像", shape = androidx.compose.foundation.shape.CircleShape)
                     CbButton(if (importing) "正在导入…" else "选择图片", {
                         pickerOwner = currentOwner; pickerBaseline = currentAvatar
                         picker.launch("image/*")
