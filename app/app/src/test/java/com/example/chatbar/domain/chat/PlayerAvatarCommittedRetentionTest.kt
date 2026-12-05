@@ -6,6 +6,7 @@ import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.data.repository.ChatRepository
 import com.example.chatbar.data.repository.SettingsRepository
+import com.example.chatbar.domain.card.CharacterMediaCleanup
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.*
@@ -106,5 +107,25 @@ class PlayerAvatarCommittedRetentionTest {
         chats.createSession(session("alias",image).copy(playerAvatar=avatar(image).copy(imagePath=image.toURI().toString())))
         settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertTrue(image.exists())
         chats.deleteSessionRecord("alias");assertFalse(image.exists())
+    }
+
+    @Test fun activeEditorPinIsRespectedByCharacterCleanup(): Unit = runBlocking {
+        activeEditorVersusCleanup { storage,path -> CharacterMediaCleanup.deleteUnreferenced(storage,listOf(path)) }
+    }
+
+    @Test fun activeEditorPinIsRespectedByReplyCleanup(): Unit = runBlocking {
+        activeEditorVersusCleanup { storage,path -> ChatRepository(storage).deleteUnreferencedChatImages(listOf(path)) { File(it).delete() } }
+    }
+
+    private suspend fun activeEditorVersusCleanup(cleanup:suspend (JsonFileStorage,String)->Unit) {
+        val root=temp.newFolder();val image=image(root,"still-editing");val storage=JsonFileStorage(context(root))
+        val settings=SettingsRepository(storage);settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
+        val editor=PlayerAvatarDraftResources(File(root,"images"));editor.retainSelection(avatar(image))
+        try {
+            settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null))
+            assertTrue("new retirement path respects the live editor",image.exists())
+            cleanup(storage,image.absolutePath)
+            assertEquals("all registered cleanup callers must respect the same pin","synthetic-still-editing",image.readText())
+        } finally {editor.close();storage.playerAvatarMedia.collectSafely()}
     }
 }
