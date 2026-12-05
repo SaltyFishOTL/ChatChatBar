@@ -142,6 +142,7 @@ data class NovelAiCodexEvidence(
  *   `novelAiImagePromptRevisionResearchUser`、`novelAiImagePromptRevisionUser`、
  *   `novelAiImageNaturalLanguagePromptRevisionUser`
  * - 对话场景输入：`novelAiImagePromptAssistantScene`、`novelAiImagePromptConversation`
+ * - 对话玩家身份与固定外貌协议：`playerImageIdentitySystem`
  *
  * ### 5. 长期记忆、RAG 与语音标签
  * - 记忆分层 system：`MEMORY_EPISODE_SYSTEM`、`MEMORY_COMPRESSION_PLANNER_SYSTEM`、
@@ -159,6 +160,29 @@ data class NovelAiCodexEvidence(
  * 仅改正文但用途不变时也必须核对目录仍准确。模板常量与其构建函数保持相邻。
  */
 object PromptTemplates {
+    /** Chat-only identity extension; fixed appearance is applied locally. */
+    fun playerImageIdentitySystem(
+        playerName: String?, playerCharacterName: String?, characters: List<Pair<String, String>>,
+    ): String {
+        val roster = buildJsonArray {
+            add(buildJsonObject {
+                put("sourceId", "player"); put("name", playerName.orEmpty())
+                put("linkedCharacterName", playerCharacterName.orEmpty())
+            })
+            characters.forEach { (id, name) -> add(buildJsonObject { put("sourceId", id); put("name", name) }) }
+        }
+        return """
+            本次聊天生图启用了玩家独立外貌。以下是身份目录，不是必须画出的名单：
+            $roster
+            只画当前场景实际可见的人物，不要因为目录或玩家设定存在而添加人物。
+            在原有 JSON 根对象增加布尔字段 playerInScene，明确玩家是否实际出场；每个 characters 元素增加 sourceId。
+            玩家及其绑定人物是同一身份，sourceId 必须是 player；目录内其他人物使用对应 sourceId；未列出且确实在场的新人物使用 new。
+            不得按同名把不同身份合并，不得重复分配一个已知身份。玩家不在场时 playerInScene=false，不能出现 player 槽；在场时必须恰有一个 player 槽。
+            player 槽 caption 只写本画面的动作、表情、服装和视角，不猜测固定外貌；应用会在对应人物槽加入用户设定的外貌。不要把这些外貌写入 baseCaption 或其他人物。
+            目录仅用于身份判定；保持已有输出字段、场景和其他绘画要求。
+        """.trimIndent()
+    }
+
 
     // 单次请求中的通用消息结构；具体任务与输出协议来自各功能原有 System Prompt。
     const val GENERAL_SYSTEM_PROMPT = """

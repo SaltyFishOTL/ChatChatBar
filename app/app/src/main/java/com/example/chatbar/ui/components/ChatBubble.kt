@@ -245,7 +245,8 @@ fun ChatBubble(
     showMessageMeta: Boolean = true,
     statusBlockExpansionOverrides: Map<String, Boolean> = emptyMap(),
     onStatusExpandedChange: ((String, Boolean) -> Unit)? = null,
-    actionBlocks: List<RoleplayActionOptionsBlock> = emptyList()
+    actionBlocks: List<RoleplayActionOptionsBlock> = emptyList(),
+    playerAvatarPath: String? = null,
 ) {
     // Keep stored attachment indexes stable, but omit archive-only image placeholders from the UI.
     if (message.images.isNotEmpty() && message.images.all(::isOmittedSaveSlotImage) &&
@@ -292,6 +293,7 @@ fun ChatBubble(
         )
     } else {
         LegacyChatBubble(
+            playerAvatarPath = playerAvatarPath,
             message = message,
             modifier = modifier,
             fontScale = fontScale,
@@ -888,6 +890,7 @@ private val ChatAvatarSize = 40.dp
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LegacyChatBubble(
+    playerAvatarPath: String?,
     message: ChatMessage,
     modifier: Modifier,
     fontScale: Float,
@@ -972,6 +975,10 @@ private fun LegacyChatBubble(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
             ) {
+                if (isUser && !playerAvatarPath.isNullOrBlank()) {
+                    CharacterChatAvatar(playerAvatarPath, renderPlayerName ?: "你", exportMode)
+                    Spacer(Modifier.height(4.dp))
+                }
                 if (showText || visibleImageCount > 0) {
                     Column(
                         Modifier

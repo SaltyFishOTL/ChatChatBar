@@ -42,7 +42,11 @@ internal fun SessionSettingsContent(
     participation: List<SessionCharacterParticipation> = emptyList(),
     onPersonEnabled: (String, Boolean) -> Unit = { _, _ -> },
     autoPauseAbsentPeople: Boolean = false,
-    onRebindCharacter: () -> Unit = {}
+    onRebindCharacter: () -> Unit = {},
+    playerAvatar: PlayerAvatar? = null, onPlayerAvatar: (PlayerAvatar?) -> Unit = {},
+    playerImageProfile: PlayerImageProfile? = null, onPlayerImageProfile: (PlayerImageProfile?) -> Unit = {},
+    playerEditorKey: String = "",
+    playerAvatarResources: com.example.chatbar.domain.chat.PlayerAvatarDraftResources,
 ) {
     var showWorldBooks by remember { mutableStateOf(false) }
     val modelOptions = models.map { SessionOption(it.id, it.displayName) }
@@ -103,6 +107,12 @@ internal fun SessionSettingsContent(
             CbField("玩家名称", description = if (playerName.isBlank()) "跟随全局 · $inheritedPlayerName" else "本会话已指定") {
                 CbInput(playerName, onPlayerName, placeholder = "留空跟随全局")
             }
+        },
+        SettingsEntry("player-visual", "player", "玩家头像与生图外貌", "头像 外貌 Prompt 人物绑定") {
+            com.example.chatbar.ui.components.PlayerConfigurationFields(
+                playerAvatar, onPlayerAvatar, playerImageProfile, onPlayerImageProfile,
+                listOfNotNull(peopleCard), allowInherit = true, ownerKey = playerEditorKey, avatarResources = playerAvatarResources,
+            )
         },
         SettingsEntry("persona", "player", "玩家设定", "玩家设定覆盖") {
             SettingsTextSummary(if (playerSetting.isBlank()) "玩家设定 · 跟随全局" else "玩家设定 · 本会话已指定",

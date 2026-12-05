@@ -84,9 +84,15 @@ class SaveSlotRepository(
 
     suspend fun save(slot: SaveSlot) = LocalDataMaintenance.access { mutations.withLock {
         check(pendingDeletion(slot.id) == null) { "该存档正在删除" }
-        storage.saveEntityUncached(ENTITY_TYPE, slot.id, slot, SaveSlot.serializer())
-        _saveSlots.value = (_saveSlots.value.filterNot { it.id == slot.id } + slot.toSummary())
-            .sortedByDescending { it.createdAt }
+        try {
+            storage.playerAvatarMedia.changing(null, slot.playerAvatar) {
+                storage.saveEntityUncached(ENTITY_TYPE, slot.id, slot, SaveSlot.serializer())
+                _saveSlots.value = (_saveSlots.value.filterNot { it.id == slot.id } + slot.toSummary())
+                    .sortedByDescending { it.createdAt }
+            }
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { storage.playerAvatarMedia.collectSafely() }
+        }
     } }
 
     suspend fun delete(id: String) = LocalDataMaintenance.access { mutations.withLock {
@@ -130,10 +136,14 @@ class SaveSlotRepository(
     }
 
     private suspend fun finishDeletion(pending: PendingDeletion) {
-        storage.deleteEntityUncached(ENTITY_TYPE, pending.id, requireSuccessfulDelete = true)
-        _saveSlots.value = _saveSlots.value.filterNot { it.id == pending.id }
-        check(packageStorage.deleteBySlotId(pending.id)) { "存档已移除，附件包清理将在重启时重试" }
-        storage.deleteEntity<PendingDeletion>(DELETIONS, pending.id, requireSuccess = true)
+        try {
+            storage.deleteEntityUncached(ENTITY_TYPE, pending.id, requireSuccessfulDelete = true)
+            _saveSlots.value = _saveSlots.value.filterNot { it.id == pending.id }
+            check(packageStorage.deleteBySlotId(pending.id)) { "存档已移除，附件包清理将在重启时重试" }
+            storage.deleteEntity<PendingDeletion>(DELETIONS, pending.id, requireSuccess = true)
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { storage.playerAvatarMedia.collectSafely() }
+        }
     }
 
     @Serializable
