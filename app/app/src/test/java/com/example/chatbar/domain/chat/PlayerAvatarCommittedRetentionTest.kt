@@ -212,9 +212,9 @@ class PlayerAvatarCommittedRetentionTest {
             assertEquals("synthetic-existing",file.readText())
             file.delete() // Model an already-invalid legacy reference; do not repair or discard it on unrelated saves.
             val saved=settings.getPlayerSetting()
-            settings.savePlayerSetting(saved.copy(name="updated synthetic name"))
+            settings.savePlayerSetting(saved.copy(playerName="updated synthetic name"))
             val actual=SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting()
-            assertEquals(saved.playerAvatar,actual.playerAvatar);assertEquals("updated synthetic name",actual.name)
+            assertEquals(saved.playerAvatar,actual.playerAvatar);assertEquals("updated synthetic name",actual.playerName)
         }
     }
 
