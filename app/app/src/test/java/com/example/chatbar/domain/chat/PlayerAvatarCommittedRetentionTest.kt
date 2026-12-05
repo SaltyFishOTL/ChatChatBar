@@ -1,0 +1,87 @@
+package com.example.chatbar.domain.chat
+
+import android.content.Context
+import android.content.ContextWrapper
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.*
+import com.example.chatbar.data.repository.ChatRepository
+import com.example.chatbar.data.repository.SettingsRepository
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PlayerAvatarCommittedRetentionTest {
+    @get:Rule val temp = TemporaryFolder()
+    private fun context(root: File): Context = object : ContextWrapper(null) {
+        override fun getFilesDir() = root
+        override fun getCacheDir() = File(root, "cache").apply { mkdirs() }
+        override fun getApplicationContext(): Context = this
+    }
+    private fun image(root: File, name: String): File = File(root, "images/player_avatar_$name.img").apply {
+        parentFile!!.mkdirs(); writeText("synthetic-$name")
+    }
+    private fun avatar(file: File) = PlayerAvatar(PlayerAvatarSource.IMAGE, file.absolutePath)
+    private fun session(id: String, file: File) = ChatSession(id = id, characterCardId = "card", title = "synthetic", playerAvatar = avatar(file))
+
+    @Test fun globalReplacementReclaimsOnlyTheSupersededCommittedImage(): Unit = runBlocking {
+        val root = temp.newFolder(); val old = image(root,"old"); val next = image(root,"next")
+        val settings = SettingsRepository(JsonFileStorage(context(root)))
+        settings.savePlayerSetting(PlayerSetting(playerAvatar = avatar(old)))
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar = avatar(next)))
+        assertFalse("superseded committed avatar should be reclaimed", old.exists())
+        assertEquals("synthetic-next", next.readText())
+        assertEquals(next.absolutePath, SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting().playerAvatar!!.imagePath)
+    }
+
+    @Test fun sharedGlobalAndSessionReferenceSurvivesUntilLastSessionIsDeleted(): Unit = runBlocking {
+        val root=temp.newFolder(); val image=image(root,"shared"); val storage=JsonFileStorage(context(root))
+        val settings=SettingsRepository(storage); val chats=ChatRepository(storage)
+        settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
+        chats.createSession(session("one",image)); chats.createSession(session("two",image))
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null))
+        assertTrue(image.exists())
+        chats.deleteSessionRecord("one"); assertTrue(image.exists())
+        chats.deleteSessionRecord("two")
+        assertFalse("last committed reference has been removed",image.exists())
+    }
+
+    @Test fun postCommitRefreshFailureDoesNotDeleteTheNewAvatar(): Unit = runBlocking {
+        val root=temp.newFolder(); val old=image(root,"old"); val next=image(root,"next")
+        val chats=ChatRepository(JsonFileStorage(context(root))); val before=session("one",old)
+        chats.createSession(before)
+        assertTrue(runCatching { chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=avatar(next))) {
+            throw IOException("synthetic post-write failure")
+        } }.exceptionOrNull() is IOException)
+        assertFalse(old.exists()); assertEquals("synthetic-next",next.readText())
+        assertEquals(next.absolutePath,ChatRepository(JsonFileStorage(context(root))).getSession("one")!!.playerAvatar!!.imagePath)
+    }
+
+    @Test fun cancelledSaveKeepsThePreviouslyCommittedImageAndConfiguration(): Unit = runBlocking {
+        val root=temp.newFolder(); val old=image(root,"old"); val next=image(root,"next")
+        val settings=SettingsRepository(JsonFileStorage(context(root)))
+        val before=PlayerSetting(playerAvatar=avatar(old)); settings.savePlayerSetting(before)
+        val cancelled=Job().also { it.cancel() }
+        assertTrue(runCatching { withContext(cancelled) { settings.savePlayerSetting(before.copy(playerAvatar=avatar(next))) } }.exceptionOrNull() is CancellationException)
+        assertEquals(old.absolutePath,settings.getPlayerSetting().playerAvatar!!.imagePath)
+        assertEquals("synthetic-old",old.readText()); assertTrue(next.exists())
+    }
+
+    @Test fun anExternalAvatarIsNeverCollectedWhenItsSessionIsDeleted(): Unit = runBlocking {
+        val root=temp.newFolder(); val external=File(temp.newFolder(),"player_avatar_external.img").apply { writeText("external") }
+        val chats=ChatRepository(JsonFileStorage(context(root)))
+        chats.createSession(session("one",external)); chats.deleteSessionRecord("one")
+        assertEquals("external",external.readText())
+    }
+
+    @Test fun unreadableReferenceStoreKeepsTheCandidateInsteadOfGuessingItIsUnused(): Unit = runBlocking {
+        val root=temp.newFolder(); val image=image(root,"protected"); val storage=JsonFileStorage(context(root))
+        val chats=ChatRepository(storage); chats.createSession(session("one",image))
+        File(root,"entities/player_setting.json").writeText("{not valid json")
+        chats.deleteSessionRecord("one")
+        assertEquals("synthetic-protected",image.readText())
+    }
+}
