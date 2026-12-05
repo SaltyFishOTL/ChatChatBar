@@ -31,7 +31,7 @@ class PlayerConfigurationReviewTest {
 
     @Test fun staleCardBindingCanBeReplacedDirectlyForAvatarAndAppearance() {
         val old=PlayerCharacterReference("old-card","old-person")
-        val card=CharacterCard("current-card","当前卡",characters=listOf(CharacterInfo("new-person","新卡人物",imagePrompt="green_eyes")))
+        val card=CharacterCard("current-card","当前卡",characters=listOf(CharacterInfo("new-person","新卡人物",imagePrompt="green_eyes")),createdAt=1,updatedAt=1)
         var avatar by mutableStateOf(PlayerAvatar(PlayerAvatarSource.CHARACTER,character=old))
         var profile by mutableStateOf(PlayerImageProfile(character=old,positivePrompt="silver_hair",negativePrompt="red_eyes"))
         var changes=0

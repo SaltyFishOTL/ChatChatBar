@@ -25,7 +25,7 @@ class PlayerAvatarCommittedRetentionTest {
         parentFile!!.mkdirs(); writeText("synthetic-$name")
     }
     private fun avatar(file: File) = PlayerAvatar(PlayerAvatarSource.IMAGE, file.absolutePath)
-    private fun session(id: String, file: File) = ChatSession(id = id, characterCardId = "card", title = "synthetic", playerAvatar = avatar(file))
+    private fun session(id: String, file: File) = ChatSession(id = id, characterCardId = "card", title = "synthetic", playerAvatar = avatar(file),createdAt=1,updatedAt=1)
 
     @Test fun globalReplacementReclaimsOnlyTheSupersededCommittedImage(): Unit = runBlocking {
         val root = temp.newFolder(); val old = image(root,"old"); val next = image(root,"next")
