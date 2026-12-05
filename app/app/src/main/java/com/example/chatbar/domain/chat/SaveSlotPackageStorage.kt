@@ -146,7 +146,6 @@ class SaveSlotPackageStorage(private val context: Context) {
             }
             slot.playerAvatar?.imagePath?.let { reference ->
                 validateImageRef(reference)
-                imageCount++
             }
             require(imageCount == packageRef.imageCount) {
                 "存档图片数量不完整：$imageCount/${packageRef.imageCount}"
@@ -370,8 +369,10 @@ class SaveSlotPackageStorage(private val context: Context) {
             var ragCount = 0
             var audioCount = 0
 
-            fun packageImage(path: String): String {
-                imageCount++
+            fun packageImage(path: String, countedConversationReference: Boolean = true): String {
+                // v8 imageCount counts message/background references. Optional settings media
+                // must not make a reader that ignores new settings reject the old contract.
+                if (countedConversationReference) imageCount++
                 if (path.startsWith(OMITTED_SAVE_SLOT_IMAGE_PREFIX)) return path
                 imageResourceByPath[path]?.let { resourceId ->
                     return when (imagePolicy) {
@@ -400,7 +401,7 @@ class SaveSlotPackageStorage(private val context: Context) {
 
             val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
                 avatar.copy(imagePath = avatar.imagePath?.takeIf(String::isNotBlank)?.let { path ->
-                    if (imagePolicy == SaveSlotImagePolicy.NONE) null else packageImage(path)
+                    if (imagePolicy == SaveSlotImagePolicy.NONE) null else packageImage(path, countedConversationReference = false)
                 })
             }
             val packagedBackground = baseSlot.chatBackground
