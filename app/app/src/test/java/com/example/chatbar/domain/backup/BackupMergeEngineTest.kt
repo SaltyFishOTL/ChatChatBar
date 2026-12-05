@@ -57,6 +57,26 @@ class BackupMergeEngineTest {
         }
     }
 
+    @Test fun playerOnlyBackupKeepsUnselectedCharacterReferenceInsteadOfInventingNewIds() {
+        for (mode in listOf(AppBackupRestoreMode.UPDATE_EXISTING, AppBackupRestoreMode.ADD_COPIES)) {
+            val source = temporary.newFolder()
+            val local = temporary.newFolder()
+            card(source, "not-exported", speaker = "person-not-exported")
+            val reference = PlayerCharacterReference("not-exported", "person-not-exported")
+            val player = PlayerSetting(updatedAt = 1,
+                playerAvatar = PlayerAvatar(PlayerAvatarSource.CHARACTER, character = reference),
+                playerImageProfile = PlayerImageProfile(character = reference, positivePrompt = "blue_eyes"))
+            write(source, "entities/player_setting.json", backupJson.encodeToString(player))
+            val archive = incoming(source, local, AppBackupSelection(globalOptions = setOf("player")))
+            val (restored, _) = merge(local, archive, mode)
+            val loaded = backupJson.decodeFromString<PlayerSetting>(File(restored, "entities/player_setting.json").readText())
+            assertEquals(reference, loaded.playerAvatar?.character)
+            assertEquals(reference, loaded.playerImageProfile?.character)
+            assertEquals("blue_eyes", loaded.playerImageProfile?.positivePrompt)
+            assertTrue(records<CharacterCard>(restored, "character_cards").isEmpty())
+        }
+    }
+
     @Test
     fun actionChoiceSourceIdsRemapInsideStandaloneAndLegacySaveSlotChunks() {
         val identity = BackupMergeIdentity(copy = true)
