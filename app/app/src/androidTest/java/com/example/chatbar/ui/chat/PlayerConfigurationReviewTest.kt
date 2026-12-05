@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.domain.chat.PlayerAvatarDraftResources
 import com.example.chatbar.domain.chat.SaveSlotPackageStorage
+import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
+import com.example.chatbar.domain.backup.LocalDataMaintenance
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.repository.ChatRepository
 import com.example.chatbar.data.repository.SettingsRepository
@@ -140,7 +142,30 @@ class PlayerConfigurationReviewTest {
     private fun ctxFor(root:File)=object:ContextWrapper(rule.activity) {
         override fun getFilesDir()=root
         override fun getCacheDir()=File(root,"cache").apply { mkdirs() }
+        override fun getNoBackupFilesDir()=File(root,"no_backup").apply { mkdirs() }
         override fun getApplicationContext()=this
+    }
+
+    @Test fun aRolledBackRestoreNeverLosesThePreviouslyCommittedAvatar(): Unit = runBlocking {
+        withSyntheticStore { root,storage,ctx ->
+            val old=File(root,"images/player_avatar_before.img").apply { parentFile!!.mkdirs();writeText("before") }
+            val next=File(root,"images/player_avatar_restored.img").apply { writeText("restored") }
+            val chats=ChatRepository(storage)
+            val before=ChatSession(id="session",characterCardId="card",title="synthetic",playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,old.absolutePath),createdAt=1,updatedAt=1)
+            chats.createSession(before)
+            val error=runCatching {
+                LocalDataMaintenance.restoreSessionExclusively {
+                    SaveSlotRestoreJournal.run(ctx, { storage.invalidateRecoveredEntities(it) }) {
+                        chats.updateSession(before.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,next.absolutePath)))
+                        assertEquals("old image must remain rollbackable inside restore","before",old.readText())
+                        throw java.io.IOException("synthetic restore abort")
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue("original controlled restore failure",error is java.io.IOException)
+            assertEquals(old.absolutePath,ChatRepository(JsonFileStorage(ctx)).getSession("session")!!.playerAvatar!!.imagePath)
+            assertEquals("before",old.readText())
+        }
     }
     private suspend fun withSyntheticStore(block:suspend (File,JsonFileStorage,android.content.Context)->Unit) {
         val root=File(rule.activity.cacheDir,"player-retention-${UUID.randomUUID()}").apply { mkdirs() }
