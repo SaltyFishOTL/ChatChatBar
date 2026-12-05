@@ -128,8 +128,10 @@ class VoicePlaybackProgressRuntimeTest {
     @Test fun playingTapSeeksWithoutTogglingPause() {
         startA()
         progress("A").performTouchInput { click(percentOffset(.60f, .5f)) }
-        await { position() >= 4_400L }
-        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+        assertTrue("Seek must retain playback intent during buffering", playWhenReady())
+        await { position() >= 4_400L && app.voicePlaybackController.state.value.isPlaying }
+        val sought = position()
+        await { position() > sought + 250L }
     }
 
     @Test fun pausedAndPlayingDragSeekTheActualPlayer() {
@@ -139,8 +141,10 @@ class VoicePlaybackProgressRuntimeTest {
         assertFalse(app.voicePlaybackController.state.value.isPlaying)
         click("A"); await { app.voicePlaybackController.state.value.isPlaying }
         progress("A").performTouchInput { swipe(percentOffset(.7f, .5f), percentOffset(.25f, .5f), 300) }
-        await { position() in 1_800L..3_000L }
-        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+        assertTrue("Drag must retain playback intent during buffering", playWhenReady())
+        await { position() in 1_800L..3_000L && app.voicePlaybackController.state.value.isPlaying }
+        val sought = position()
+        await { position() > sought + 250L }
     }
 
     @Test fun accessibilitySeekWorksPausedAndPlayingAndRejectsNonFiniteValues() {
@@ -150,8 +154,10 @@ class VoicePlaybackProgressRuntimeTest {
         assertFalse(app.voicePlaybackController.state.value.isPlaying)
         click("A"); await { app.voicePlaybackController.state.value.isPlaying }
         progress("A").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(.25f)) }
-        await { position() in 1_800L..3_000L }
-        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+        assertTrue("Accessibility seek must retain playback intent during buffering", playWhenReady())
+        await { position() in 1_800L..3_000L && app.voicePlaybackController.state.value.isPlaying }
+        val sought = position()
+        await { position() > sought + 250L }
     }
 
     @Test fun switchingRecordingDropsOldPositionAndCannotSeekAnInactiveRow() {
@@ -241,6 +247,7 @@ class VoicePlaybackProgressRuntimeTest {
     private fun await(block: () -> Boolean) = compose.waitUntil(15_000, block)
     private fun position(): Long { var value = 0L; compose.runOnUiThread { value = player.currentPosition }; return value }
     private fun duration(): Long { var value = 0L; compose.runOnUiThread { value = player.duration }; return value }
+    private fun playWhenReady(): Boolean { var value = false; compose.runOnUiThread { value = player.playWhenReady }; return value }
     private fun assertPreserved() = runBlocking {
         assertEquals(message, app.chatRepository.getMessage(message.id, session.id))
         assertEquals(listOf(a, b), app.voiceMessageRepository.listForMessage(session.id, message.id))
