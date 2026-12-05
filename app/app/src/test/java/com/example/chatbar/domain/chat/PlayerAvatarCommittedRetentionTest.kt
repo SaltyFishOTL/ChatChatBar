@@ -128,4 +128,29 @@ class PlayerAvatarCommittedRetentionTest {
             assertEquals("all registered cleanup callers must respect the same pin","synthetic-still-editing",image.readText())
         } finally {editor.close();storage.playerAvatarMedia.collectSafely()}
     }
+
+    @Test fun staleBackgroundSessionWriteKeepsLatestPlayerAvatarAndAppearance(): Unit = runBlocking {
+        val root=temp.newFolder();val old=image(root,"before");val next=image(root,"selected")
+        val chats=ChatRepository(JsonFileStorage(context(root)))
+        val before=session("one",old).copy(playerImageProfile=PlayerImageProfile(positivePrompt="old_appearance"))
+        chats.createSession(before)
+        chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=avatar(next),playerImageProfile=PlayerImageProfile(positivePrompt="new_appearance")))
+        assertFalse(old.exists())
+        chats.updateSession(before.copy(lastMessagePreview="new background preview"))
+        val actual=ChatRepository(JsonFileStorage(context(root))).getSession("one")!!
+        assertEquals("stale background snapshot must preserve the player's saved image",next.absolutePath,actual.playerAvatar!!.imagePath)
+        assertEquals("new_appearance",actual.playerImageProfile!!.positivePrompt)
+        assertEquals("new background preview",actual.lastMessagePreview)
+        assertEquals("synthetic-selected",next.readText())
+    }
+
+    @Test fun aReclaimedManagedFileCannotBeRepublishedAsANewPlayerAvatar(): Unit = runBlocking {
+        val root=temp.newFolder();val image=image(root,"retired");val settings=SettingsRepository(JsonFileStorage(context(root)))
+        settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertFalse(image.exists())
+        assertThrows(IllegalArgumentException::class.java) { runBlocking {
+            settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=avatar(image)))
+        } }
+        assertNull(settings.getPlayerSetting().playerAvatar)
+    }
 }
