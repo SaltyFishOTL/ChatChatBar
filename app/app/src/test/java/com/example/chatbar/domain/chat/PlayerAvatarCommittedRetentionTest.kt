@@ -232,4 +232,26 @@ class PlayerAvatarCommittedRetentionTest {
             assertEquals(saved.playerAvatar,actual.playerAvatar);assertEquals("updated synthetic title",actual.title)
         }
     }
+
+    @Test fun unchangedInactiveMissingGlobalReferencesDoNotBlockOrdinaryEdits(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=File(root,"images/missing.png")
+            val before=PlayerSetting(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveSingleton("player_setting",before,PlayerSetting.serializer())
+            SettingsRepository(storage).savePlayerSetting(before.copy(playerName="ordinary edit"))
+            val actual=SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting()
+            assertEquals(before.playerAvatar,actual.playerAvatar);assertEquals("ordinary edit",actual.playerName)
+        }
+    }
+
+    @Test fun unchangedInactiveMissingSessionReferencesDoNotBlockOrdinaryEdits(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=File(root,"images/missing.png")
+            val before=session("one",file).copy(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveEntity("chat_sessions",before.id,before,ChatSession.serializer())
+            ChatRepository(storage).saveSessionSettingsDraft(before,before.copy(title="ordinary edit"))
+            val actual=ChatRepository(JsonFileStorage(context(root))).getSession("one")!!
+            assertEquals(before.playerAvatar,actual.playerAvatar);assertEquals("ordinary edit",actual.title)
+        }
+    }
 }
