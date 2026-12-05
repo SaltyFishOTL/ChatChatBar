@@ -171,7 +171,8 @@ class PlayerConfigurationReviewTest {
             val error=runCatching {
                 LocalDataMaintenance.restoreSessionExclusively {
                     SaveSlotRestoreJournal.run(ctx, { storage.invalidateRecoveredEntities(it) }) {
-                        chats.updateSession(before.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,next.absolutePath)))
+                        chats.updateSession(before.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,next.absolutePath)),restoreNarrativeMode=true)
+                        assertEquals(next.absolutePath,chats.getSession("session")!!.playerAvatar!!.imagePath)
                         assertEquals("old image must remain rollbackable inside restore","before",old.readText())
                         throw java.io.IOException("synthetic restore abort")
                     }

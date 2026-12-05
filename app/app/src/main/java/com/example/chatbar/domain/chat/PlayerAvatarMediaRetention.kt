@@ -25,15 +25,21 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
         if (paths.isEmpty()) return write()
         val held = paths.map { hold(images, it, notify = false) }
         try {
+            newPath?.let(::managedPath)?.let { require(File(it).isFile) { "玩家头像文件已不可用，请重新选择。" } }
             // Register before mutation: cancellation or process death cannot lose the retirement intent.
-            for (path in paths) {
-                val id = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).joinToString("") { "%02x".format(it) }
-                storage.saveEntity(TYPE, id, Candidate(id,path), Candidate.serializer())
-            }
+            registerCandidates(paths)
             return write()
         } finally {
             held.forEach(AutoCloseable::close)
             withContext(NonCancellable) { collectSafely() }
+        }
+    }
+
+    /** Also accepts pinned images retired by an existing card/reply cleanup, without a directory sweep. */
+    suspend fun registerCandidates(paths: Collection<String>) {
+        for (path in paths.mapNotNull(::managedPath).toSet()) {
+            val id = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).joinToString("") { "%02x".format(it) }
+            storage.saveEntity(TYPE, id, Candidate(id,path), Candidate.serializer())
         }
     }
 
@@ -69,9 +75,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
         val rows = storage.loadAll(TYPE,Candidate.serializer(),requireComplete=true)
         val candidates = rows.mapNotNull { managedPath(it.path) }.toSet()
         storage.deleteUnreferencedRegisteredMedia(candidates,BackupDataRegistry.entitySerializers.keys) { path ->
-            synchronized(pins) {
-                if ((pins[path] ?: 0)==0 && managedPath(path)==path) Files.deleteIfExists(File(path).toPath())
-            }
+            if (managedPath(path)==path) Files.deleteIfExists(File(path).toPath())
         }
         for (row in rows) {
             if (managedPath(row.path)==null || !File(row.path).exists()) storage.deleteEntity<Candidate>(TYPE,row.id,requireSuccess=true)
@@ -93,6 +97,12 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
         private val pins=mutableMapOf<String,Int>()
         private val collectors=mutableMapOf<String,()->Unit>()
         private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+
+        /** Common registered-media deletion gate, shared by avatar, character and reply cleanup. */
+        fun deleteOrHold(images: File, path: String, delete: () -> Unit): AutoCloseable? = synchronized(pins) {
+            if ((pins[path] ?: 0)>0) hold(images,path)
+            else { delete(); null }
+        }
 
         /** Active drafts and in-flight saves are references too, until they release this idempotent pin. */
         fun hold(images:File,path:String?,notify:Boolean=true):AutoCloseable {

@@ -153,4 +153,26 @@ class PlayerAvatarCommittedRetentionTest {
         } }
         assertNull(settings.getPlayerSetting().playerAvatar)
     }
+
+    @Test fun pinnedCharacterImageWithoutAPreexistingAvatarCandidateIsRetiredAfterRelease(): Unit = runBlocking {
+        val root=temp.newFolder();val image=File(root,"images/ordinary-character.png").apply {parentFile!!.mkdirs();writeText("character")}
+        val storage=JsonFileStorage(context(root))
+        val held=PlayerAvatarMediaRetention.hold(File(root,"images"),image.absolutePath)
+        CharacterMediaCleanup.deleteUnreferenced(storage,listOf(image.absolutePath))
+        assertEquals("character",image.readText())
+        held.close()
+        withTimeout(5000) {while(image.exists())delay(10)}
+        storage.playerAvatarMedia.collectSafely()
+        assertFalse(image.exists())
+    }
+
+    @Test fun explicitArchiveRestoreCanReplaceTheVisualSettingsPreservedFromBackgroundWriters(): Unit = runBlocking {
+        val root=temp.newFolder();val old=image(root,"current");val restored=image(root,"restored")
+        val chats=ChatRepository(JsonFileStorage(context(root)));val before=session("one",old)
+        chats.createSession(before)
+        chats.updateSession(before.copy(playerAvatar=avatar(restored),playerImageProfile=PlayerImageProfile(positivePrompt="archived")),restoreNarrativeMode=true)
+        val actual=chats.getSession("one")!!
+        assertEquals(restored.absolutePath,actual.playerAvatar!!.imagePath);assertEquals("archived",actual.playerImageProfile!!.positivePrompt)
+        assertFalse(old.exists());assertEquals("synthetic-restored",restored.readText())
+    }
 }

@@ -85,7 +85,19 @@ class JsonFileStorage(private val context: Context) {
                         false
                     } else {
                         scanError?.let { throw it }
-                        withContext(Dispatchers.IO) { unreferenced.forEach(delete) }
+                        withContext(Dispatchers.IO) {
+                            unreferenced.forEach { path ->
+                                val held = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.deleteOrHold(
+                                    File(context.filesDir, "images"), path
+                                ) { delete(path) }
+                                if (held != null) {
+                                    // Transfer a skipped image to durable cleanup before its last live pin can end.
+                                    try {
+                                        withContext(kotlinx.coroutines.NonCancellable) { playerAvatarMedia.registerCandidates(listOf(path)) }
+                                    } finally { held.close() }
+                                }
+                            }
+                        }
                         true
                     }
                 }

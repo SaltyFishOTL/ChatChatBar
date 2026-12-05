@@ -150,6 +150,8 @@ class ChatRepository(private val storage: JsonFileStorage) {
                     storyOutline = latest.storyOutline,
                     storyOutlineCoreTone = latest.storyOutlineCoreTone,
                     characterParticipation = latest.characterParticipation,
+                    playerAvatar = latest.playerAvatar,
+                    playerImageProfile = latest.playerImageProfile,
                     autoPauseAbsentPeople = latest.autoPauseAbsentPeople,
                     sourceTurnTombstones = latest.sourceTurnTombstones,
                     nextSourceTurnOrder = maxOf(session.nextSourceTurnOrder, latest.nextSourceTurnOrder)
