@@ -75,7 +75,7 @@ class PlayerConfigurationReviewTest {
         try {
             rule.setContent { ChatBarTheme {
                 val width=with(LocalDensity.current) { 720.toDp() }
-                Column(Modifier.width(width).padding(horizontal=12.dp).testTag("normal-bubble")) {
+                Column(Modifier.width(width).testTag("normal-bubble").padding(horizontal=12.dp)) {
                     ChatBubble(message=message,playerAvatarPath=normalAvatarPath,renderPlayerName="synthetic",showActions=false)
                 }
             } }
@@ -89,6 +89,7 @@ class PlayerConfigurationReviewTest {
                 }.getOrDefault(false)
             }
             val normal=rule.onNodeWithTag("normal-bubble").captureToImage().asAndroidBitmap()
+            assertEquals("normal and export must use the same complete outer width",720,normal.width)
             assertTrue("normal chat avatar visible",countColor(normal,color)>50)
             // Reflection permits the very same test to exercise the pre-field request as a negative control.
             // It never fabricates the exported pixels or changes production rendering.

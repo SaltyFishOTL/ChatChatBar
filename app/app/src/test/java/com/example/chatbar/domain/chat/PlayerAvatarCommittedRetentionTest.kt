@@ -175,4 +175,61 @@ class PlayerAvatarCommittedRetentionTest {
         assertEquals(restored.absolutePath,actual.playerAvatar!!.imagePath);assertEquals("archived",actual.playerImageProfile!!.positivePrompt)
         assertFalse(old.exists());assertEquals("synthetic-restored",restored.readText())
     }
+
+    @Test fun globalReactivationRejectsTheSameMissingManagedPath(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=File(root,"images/missing.png")
+            val before=PlayerSetting(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveSingleton("player_setting",before,PlayerSetting.serializer())
+            val settings=SettingsRepository(storage)
+            assertThrows(IllegalArgumentException::class.java) {runBlocking {
+                settings.savePlayerSetting(before.copy(playerAvatar=before.playerAvatar!!.copy(source=PlayerAvatarSource.IMAGE)))
+            }}
+            assertEquals(before.playerAvatar,SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting().playerAvatar)
+        }
+    }
+
+    @Test fun sessionReactivationRejectsTheSameMissingManagedPath(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=File(root,"images/missing.png")
+            val before=session("one",file).copy(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveEntity("chat_sessions",before.id,before,ChatSession.serializer())
+            val chats=ChatRepository(storage)
+            assertThrows(IllegalArgumentException::class.java) {runBlocking {
+                chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=before.playerAvatar!!.copy(source=PlayerAvatarSource.IMAGE)))
+            }}
+            assertEquals(before.playerAvatar,ChatRepository(JsonFileStorage(context(root))).getSession("one")!!.playerAvatar)
+        }
+    }
+
+    @Test fun globalReactivationWithExistingBytesAndUnrelatedBrokenSettingSaveRemainValid(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER,PlayerAvatarSource.IMAGE)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=image(root,"existing")
+            val before=PlayerSetting(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveSingleton("player_setting",before,PlayerSetting.serializer())
+            val settings=SettingsRepository(storage)
+            settings.savePlayerSetting(before.copy(playerAvatar=before.playerAvatar!!.copy(source=PlayerAvatarSource.IMAGE)))
+            assertEquals("synthetic-existing",file.readText())
+            file.delete() // Model an already-invalid legacy reference; do not repair or discard it on unrelated saves.
+            val saved=settings.getPlayerSetting()
+            settings.savePlayerSetting(saved.copy(name="updated synthetic name"))
+            val actual=SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting()
+            assertEquals(saved.playerAvatar,actual.playerAvatar);assertEquals("updated synthetic name",actual.name)
+        }
+    }
+
+    @Test fun sessionReactivationWithExistingBytesAndUnrelatedBrokenSettingSaveRemainValid(): Unit = runBlocking {
+        for (source in listOf(PlayerAvatarSource.NONE,PlayerAvatarSource.CHARACTER,PlayerAvatarSource.IMAGE)) {
+            val root=temp.newFolder();val storage=JsonFileStorage(context(root));val file=image(root,"existing")
+            val before=session("one",file).copy(playerAvatar=PlayerAvatar(source,file.absolutePath))
+            storage.saveEntity("chat_sessions",before.id,before,ChatSession.serializer())
+            val chats=ChatRepository(storage)
+            chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=before.playerAvatar!!.copy(source=PlayerAvatarSource.IMAGE)))
+            assertEquals("synthetic-existing",file.readText());file.delete()
+            val saved=chats.getSession("one")!!
+            chats.saveSessionSettingsDraft(saved,saved.copy(title="updated synthetic title"))
+            val actual=ChatRepository(JsonFileStorage(context(root))).getSession("one")!!
+            assertEquals(saved.playerAvatar,actual.playerAvatar);assertEquals("updated synthetic title",actual.title)
+        }
+    }
 }
