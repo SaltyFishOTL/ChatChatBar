@@ -22,6 +22,7 @@ import com.example.chatbar.domain.chat.PlayerAvatarDraftResources
 import com.example.chatbar.domain.chat.SaveSlotPackageStorage
 import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
 import com.example.chatbar.domain.backup.LocalDataMaintenance
+import com.example.chatbar.domain.card.CharacterMediaCleanup
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.repository.ChatRepository
 import com.example.chatbar.data.repository.SettingsRepository
@@ -52,10 +53,10 @@ class PlayerConfigurationReviewTest {
             rule.waitForIdle(); assertEquals(0,changes); assertEquals(old,avatar.character);assertEquals(old,profile.character)
             rule.onAllNodesWithText("原绑定已不可用；请选择人物或取消绑定。").assertCountEquals(2)
             rule.onAllNodesWithText("请选择").onFirst().performScrollTo().performClick()
-            rule.onNodeWithText("新卡人物").assertIsDisplayed().performClick()
+            rule.onNode(hasText("新卡人物") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
             rule.runOnIdle { assertEquals(PlayerCharacterReference(card.id,"new-person"),avatar.character);assertEquals(old,profile.character) }
             rule.onAllNodesWithText("请选择").onFirst().performScrollTo().performClick()
-            rule.onNodeWithText("新卡人物").assertIsDisplayed().performClick()
+            rule.onNode(hasText("新卡人物") and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
             rule.runOnIdle {
                 assertEquals(PlayerCharacterReference(card.id,"new-person"),profile.character)
                 assertEquals("silver_hair",profile.positivePrompt);assertEquals("red_eyes",profile.negativePrompt);assertEquals(2,changes)
@@ -70,14 +71,23 @@ class PlayerConfigurationReviewTest {
             bitmap.eraseColor(color);file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG,100,it) };bitmap.recycle()
         }
         val message=ChatMessage(id="user",sessionId="synthetic",role=MessageRole.USER,content="synthetic short text",createdAt=1,updatedAt=1)
+        var normalAvatarPath by mutableStateOf<String?>(file.absolutePath)
         try {
             rule.setContent { ChatBarTheme {
                 val width=with(LocalDensity.current) { 720.toDp() }
                 Column(Modifier.width(width).padding(horizontal=12.dp).testTag("normal-bubble")) {
-                    ChatBubble(message=message,playerAvatarPath=file.absolutePath,renderPlayerName="synthetic",showActions=false)
+                    ChatBubble(message=message,playerAvatarPath=normalAvatarPath,renderPlayerName="synthetic",showActions=false)
                 }
             } }
             rule.waitForIdle()
+            rule.waitUntil(10_000) {
+                runCatching {
+                    val probe=rule.onNodeWithTag("normal-bubble").captureToImage().asAndroidBitmap()
+                    val ready=countColor(probe,color)>50
+                    probe.recycle()
+                    ready
+                }.getOrDefault(false)
+            }
             val normal=rule.onNodeWithTag("normal-bubble").captureToImage().asAndroidBitmap()
             assertTrue("normal chat avatar visible",countColor(normal,color)>50)
             // Reflection permits the very same test to exercise the pre-field request as a negative control.
@@ -97,7 +107,12 @@ class PlayerConfigurationReviewTest {
             val noAvatarArgs=args.toMutableList()
             if(noAvatarArgs.size==15)noAvatarArgs[14]=null
             val noAvatar=constructor.newInstance(*noAvatarArgs.toTypedArray()) as ChatLongScreenshotRequest
-            assertTrue("avatar and its spacing must be included in measured height",measured>measureChatLongScreenshotHeight(rule.activity,noAvatar))
+            val withoutAvatarHeight=measureChatLongScreenshotHeight(rule.activity,noAvatar)
+            rule.runOnIdle { normalAvatarPath=null }
+            val normalWithout=rule.onNodeWithTag("normal-bubble").captureToImage().asAndroidBitmap()
+            assertTrue("avatar and its spacing must be included in measured height",measured>withoutAvatarHeight)
+            assertEquals("same avatar and vertical gap in chat and export",normal.height-normalWithout.height,measured-withoutAvatarHeight)
+            normalWithout.recycle()
             exported.recycle();normal.recycle()
         } finally { file.delete() }
     }
@@ -169,7 +184,49 @@ class PlayerConfigurationReviewTest {
     }
     private suspend fun withSyntheticStore(block:suspend (File,JsonFileStorage,android.content.Context)->Unit) {
         val root=File(rule.activity.cacheDir,"player-retention-${UUID.randomUUID()}").apply { mkdirs() }
-        try {val ctx=ctxFor(root);block(root,JsonFileStorage(ctx),ctx)} finally {root.deleteRecursively()}
+        // Keep these small, synthetic states for host readback; no delayed collector can race teardown.
+        try {val ctx=ctxFor(root);block(root,JsonFileStorage(ctx),ctx)} finally {
+            File(rule.activity.cacheDir,"player-review-fixture-index.txt").appendText(root.absolutePath+"\n")
+        }
+    }
+
+    @Test fun replyCleanupKeepsAnImageStillSelectedByTheGlobalPlayer(): Unit = runBlocking {
+        withSyntheticStore {root,storage,_ ->
+            val image=File(root,"images/player_avatar_reply.img").apply {parentFile!!.mkdirs();writeText("shared")}
+            SettingsRepository(storage).savePlayerSetting(PlayerSetting(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,image.absolutePath)))
+            ChatRepository(storage).deleteUnreferencedChatImages(listOf(image.absolutePath)) {File(it).delete()}
+            assertEquals("global player is a surviving media owner","shared",image.readText())
+        }
+    }
+
+    @Test fun characterCleanupKeepsAnImageStillSelectedByTheGlobalPlayer(): Unit = runBlocking {
+        withSyntheticStore {root,storage,_ ->
+            val image=File(root,"images/player_avatar_character.img").apply {parentFile!!.mkdirs();writeText("shared")}
+            SettingsRepository(storage).savePlayerSetting(PlayerSetting(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,image.absolutePath)))
+            CharacterMediaCleanup.deleteUnreferenced(storage,listOf(image.absolutePath))
+            assertEquals("global player is a surviving media owner","shared",image.readText())
+        }
+    }
+
+    @Test fun packagedArchiveKeepsExactAvatarBytesAfterTheUnreferencedSourceIsReclaimed(): Unit = runBlocking {
+        withSyntheticStore {root,storage,ctx ->
+            val image=File(root,"images/player_avatar_packaged.png").apply {parentFile!!.mkdirs()}
+            Bitmap.createBitmap(2,2,Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(Color.CYAN);image.outputStream().use {bitmap.compress(Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()
+            }
+            val bytes=image.readBytes();val avatar=PlayerAvatar(PlayerAvatarSource.IMAGE,image.absolutePath)
+            val chats=ChatRepository(storage);val packages=SaveSlotPackageStorage(ctx);val slots=SaveSlotRepository(storage,packages)
+            chats.createSession(ChatSession(id="session",characterCardId="card",title="synthetic",playerAvatar=avatar,createdAt=1,updatedAt=1))
+            val packaged=packages.createPackage(SaveSlot(id="archive",sessionId="session",name="synthetic",playerAvatar=avatar,createdAt=1),
+                SaveSlotImagePolicy.ORIGINAL,includeAudio=false,messageSource={},ragSource={},voices=emptyList())
+            slots.save(packaged);chats.deleteSessionRecord("session")
+            assertFalse("package owns its copy; unused source may be reclaimed",image.exists())
+            packages.openReader(packaged).use { reader ->
+                reader.validate();val restored=reader.materializePlayerAvatar()!!
+                assertArrayEquals(bytes,File(restored.imagePath!!).readBytes())
+                assertNotEquals(image.absolutePath,restored.imagePath)
+            }
+        }
     }
 
     private fun countColor(bitmap:Bitmap,color:Int):Int {

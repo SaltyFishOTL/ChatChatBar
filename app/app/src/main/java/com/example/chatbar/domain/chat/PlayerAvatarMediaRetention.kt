@@ -2,17 +2,21 @@ package com.example.chatbar.domain.chat
 
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.domain.backup.BackupDataRegistry
+import com.example.chatbar.domain.backup.LocalDataMaintenance
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 
 /** Only explicitly registered app-private avatar paths are eligible; never sweep an image directory. */
 internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, private val images: File) {
     private val mutations = Mutex()
+    private val scheduling = Any()
+    private var deferred = false
     init { synchronized(pins) { collectors[images.canonicalPath] = { scope.launch { collectSafely() }; Unit } } }
 
     suspend fun <T> changing(oldPath: String?, newPath: String?, write: suspend () -> T): T {
@@ -34,12 +38,31 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     }
 
     suspend fun collectSafely() {
+        // Entity rollback cannot reconstruct an image deleted before a restore commits.
+        // Production restore holds this process-wide barrier across journal commit/recovery.
+        if (SaveSlotRestoreJournal.recording || LocalDataMaintenance.blocked.value) {
+            if (LocalDataMaintenance.blocked.value) collectAfterMaintenance()
+            return
+        }
         try { collect() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
+            if (LocalDataMaintenance.blocked.value) collectAfterMaintenance()
             // Keep both file and durable candidate when references cannot be read or deletion is refused.
             System.err.println("Player avatar cleanup deferred: ${e.javaClass.simpleName}")
         }
+    }
+
+    private fun collectAfterMaintenance() = synchronized(scheduling) {
+        if (deferred) return@synchronized
+        deferred = true
+        scope.launch {
+            LocalDataMaintenance.blocked.first { !it }
+            delay(50)
+            synchronized(scheduling) { deferred = false }
+            collectSafely()
+        }
+        Unit
     }
 
     private suspend fun collect() = mutations.withLock {
@@ -58,7 +81,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     private fun managedPath(path: String): String? {
         val canonical = runCatching { storage.canonicalMediaPath(path) }.getOrNull() ?: return null
         val root = images.canonicalFile
-        val expectedRoot = File(images.absoluteFile.parentFile.canonicalFile,images.name)
+        val expectedRoot = File(requireNotNull(images.absoluteFile.parentFile).canonicalFile,images.name)
         val target = File(canonical)
         return canonical.takeIf { root==expectedRoot && target.toPath().startsWith(root.toPath()) && target!=root && !target.isDirectory }
     }
@@ -73,7 +96,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
 
         /** Active drafts and in-flight saves are references too, until they release this idempotent pin. */
         fun hold(images:File,path:String?,notify:Boolean=true):AutoCloseable {
-            val canonical=path?.let { runCatching { BackupDataRegistry.canonicalLocalMediaPath(images.absoluteFile.parentFile,it) }.getOrNull() }
+            val canonical=path?.let { runCatching { BackupDataRegistry.canonicalLocalMediaPath(requireNotNull(images.absoluteFile.parentFile),it) }.getOrNull() }
             if (canonical==null) return AutoCloseable {}
             val root=images.canonicalPath
             synchronized(pins) { pins[canonical]=(pins[canonical] ?: 0)+1 }

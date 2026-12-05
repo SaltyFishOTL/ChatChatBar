@@ -831,6 +831,7 @@ fun ChatScreen(
         val widthPx = screenshotWidthPx()
         val fileName = buildChatScreenshotFileName(renderedTitle)
         scope.launch {
+            val heldAvatar = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.hold(java.io.File(context.filesDir, "images"), resolvedPlayerAvatarPath)
             screenshotGenerating = true
             try {
                 val measuredHeight = measureScreenshotHeight(selectedScreenshotBlockIds)
@@ -865,6 +866,7 @@ fun ChatScreen(
                 if (error is CancellationException) throw error
                 Toast.makeText(context, "长截图生成失败: ${error.message}", Toast.LENGTH_SHORT).show()
             } finally {
+                heldAvatar.close()
                 screenshotGenerating = false
             }
         }
@@ -906,6 +908,7 @@ fun ChatScreen(
         backgroundPath,
         bubbleFontScale,
         renderPlayerName,
+        resolvedPlayerAvatarPath,
         renderBotName,
         botAvatarPath,
         characterAvatars,

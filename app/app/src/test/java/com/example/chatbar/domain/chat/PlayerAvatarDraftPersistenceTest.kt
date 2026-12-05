@@ -42,6 +42,8 @@ class PlayerAvatarDraftPersistenceTest {
         val baseline = ChatSession(id = "session", characterCardId = "card", title = "synthetic", createdAt = 1, updatedAt = 1,
             playerAvatar = avatar(old))
         chats.createSession(baseline)
+        // The new contract reclaims truly unused committed images. This old image has a surviving owner.
+        chats.createSession(baseline.copy(id = "surviving-owner"))
         val owner = PlayerAvatarDraftResources(images); val image = imported(owner)
         val lease = requireNotNull(owner.beginSave(avatar(image)))
         owner.close()
@@ -76,8 +78,10 @@ class PlayerAvatarDraftPersistenceTest {
 
     @Test fun globalPlayerSaveAndColdReadKeepTheCommittedAvatarAfterHostDisposal(): Unit = runBlocking {
         val root = temp.newFolder(); val images = File(root, "images").apply { mkdirs() }; val old = old(images)
-        val context = context(root); val settings = SettingsRepository(JsonFileStorage(context))
+        val context = context(root); val storage = JsonFileStorage(context); val settings = SettingsRepository(storage)
         settings.savePlayerSetting(PlayerSetting(playerAvatar = avatar(old)))
+        ChatRepository(storage).createSession(ChatSession(id="surviving-owner",characterCardId="card",title="synthetic",
+            playerAvatar=avatar(old),createdAt=1,updatedAt=1))
         val owner = PlayerAvatarDraftResources(images); val image = imported(owner)
         val lease = requireNotNull(owner.beginSave(avatar(image)))
         owner.close()
