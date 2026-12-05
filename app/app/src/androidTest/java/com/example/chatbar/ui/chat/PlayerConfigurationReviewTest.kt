@@ -3,6 +3,8 @@ package com.example.chatbar.ui.chat
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.content.ContextWrapper
+import android.system.Os
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -17,6 +19,11 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.domain.chat.PlayerAvatarDraftResources
+import com.example.chatbar.domain.chat.SaveSlotPackageStorage
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.repository.ChatRepository
+import com.example.chatbar.data.repository.SettingsRepository
+import com.example.chatbar.data.repository.SaveSlotRepository
 import com.example.chatbar.ui.components.*
 import com.example.chatbar.ui.kit.ChatBarTheme
 import java.io.File
@@ -85,8 +92,59 @@ class PlayerConfigurationReviewTest {
             assertEquals(720,exported.width);assertEquals(measured,exported.height)
             assertEquals(colorBounds(normal,color).first,colorBounds(exported,color).first)
             assertEquals(colorBounds(normal,color).second,colorBounds(exported,color).second)
+            val noAvatarArgs=args.toMutableList()
+            if(noAvatarArgs.size==15)noAvatarArgs[14]=null
+            val noAvatar=constructor.newInstance(*noAvatarArgs.toTypedArray()) as ChatLongScreenshotRequest
+            assertTrue("avatar and its spacing must be included in measured height",measured>measureChatLongScreenshotHeight(rule.activity,noAvatar))
             exported.recycle();normal.recycle()
         } finally { file.delete() }
+    }
+
+    @Test fun anArchiveRetainsSharedAvatarUntilItsLastReferenceIsDeleted(): Unit = runBlocking {
+        withSyntheticStore { root,storage,ctx ->
+            val image=File(root,"images/player_avatar_shared.img").apply { parentFile!!.mkdirs();writeText("synthetic-shared") }
+            val avatar=PlayerAvatar(PlayerAvatarSource.IMAGE,image.absolutePath)
+            val settings=SettingsRepository(storage);val chats=ChatRepository(storage)
+            val slots=SaveSlotRepository(storage,SaveSlotPackageStorage(ctx))
+            settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar))
+            chats.createSession(ChatSession(id="session",characterCardId="card",title="synthetic",playerAvatar=avatar,createdAt=1,updatedAt=1))
+            slots.save(SaveSlot(id="archive",sessionId="session",name="synthetic",playerAvatar=avatar,createdAt=1))
+            settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertTrue(image.exists())
+            chats.deleteSessionRecord("session");assertTrue("archive still owns its image",image.exists())
+            slots.delete("archive");assertFalse("last archive reference released",image.exists())
+        }
+    }
+
+    @Test fun aRealWriteFailureKeepsTheOldImageAndTheRetryableDraft(): Unit = runBlocking {
+        withSyntheticStore { root,storage,_ ->
+            val old=File(root,"images/player_avatar_old.img").apply { parentFile!!.mkdirs();writeText("old") }
+            val next=File(root,"images/player_avatar_next.img").apply { writeText("next") }
+            val chats=ChatRepository(storage)
+            val before=ChatSession(id="session",characterCardId="card",title="synthetic",playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,old.absolutePath),createdAt=1,updatedAt=1)
+            val draft=before.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE,next.absolutePath))
+            chats.createSession(before)
+            val editor=PlayerAvatarDraftResources(File(root,"images"));editor.retainSelection(draft.playerAvatar)
+            val directory=File(root,"entities/chat_sessions")
+            try {
+                Os.chmod(directory.absolutePath,365) // 0555, only this synthetic record directory.
+                assertTrue("real JSON replacement must fail",runCatching { chats.saveSessionSettingsDraft(before,draft) }.isFailure)
+                assertEquals("old",old.readText());assertEquals("next",next.readText())
+                assertEquals(old.absolutePath,ChatRepository(JsonFileStorage(ctxFor(root))).getSession("session")!!.playerAvatar!!.imagePath)
+                Os.chmod(directory.absolutePath,493)
+                chats.saveSessionSettingsDraft(before,draft)
+                assertFalse(old.exists());assertEquals("next",next.readText())
+            } finally { Os.chmod(directory.absolutePath,493);editor.close() }
+        }
+    }
+
+    private fun ctxFor(root:File)=object:ContextWrapper(rule.activity) {
+        override fun getFilesDir()=root
+        override fun getCacheDir()=File(root,"cache").apply { mkdirs() }
+        override fun getApplicationContext()=this
+    }
+    private suspend fun withSyntheticStore(block:suspend (File,JsonFileStorage,android.content.Context)->Unit) {
+        val root=File(rule.activity.cacheDir,"player-retention-${UUID.randomUUID()}").apply { mkdirs() }
+        try {val ctx=ctxFor(root);block(root,JsonFileStorage(ctx),ctx)} finally {root.deleteRecursively()}
     }
 
     private fun countColor(bitmap:Bitmap,color:Int):Int {

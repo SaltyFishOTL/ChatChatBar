@@ -56,7 +56,8 @@ data class ChatLongScreenshotRequest(
     val assistantSegmentedBubblesEnabled: Boolean = true,
     val voicePlacementsByMessage: Map<String, List<VoiceMessagePlacement>> = emptyMap(),
     val selectedBlockIds: Set<String> = emptySet(),
-    val statusBlockExpansionOverrides: Map<String, Boolean> = emptyMap()
+    val statusBlockExpansionOverrides: Map<String, Boolean> = emptyMap(),
+    val playerAvatarPath: String? = null,
 )
 
 const val CHAT_LONG_SCREENSHOT_SELECTION_HEIGHT_LIMIT_PX = 32_000
@@ -168,6 +169,7 @@ private fun ChatLongScreenshotContent(request: ChatLongScreenshotRequest) {
             request.messages.forEach { message ->
                 ChatBubble(
                     message = message,
+                    playerAvatarPath = request.playerAvatarPath,
                     fontScale = request.fontScale,
                     renderPlayerName = request.playerName,
                     renderBotName = request.botName,

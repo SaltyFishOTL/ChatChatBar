@@ -36,6 +36,9 @@ import java.util.UUID
  * 单例文件: filesDir/entities/<entityType>.json
  */
 class JsonFileStorage(private val context: Context) {
+    internal val playerAvatarMedia by lazy {
+        com.example.chatbar.domain.chat.PlayerAvatarMediaRetention(this, File(context.filesDir, "images"))
+    }
     internal fun canonicalMediaPath(path: String): String? =
         com.example.chatbar.domain.backup.BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, path)
 

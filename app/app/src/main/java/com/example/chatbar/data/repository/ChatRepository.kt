@@ -125,9 +125,12 @@ class ChatRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun createSession(session: ChatSession): ChatSession {
-        storage.saveEntity(SESSION_TYPE, session.id, session, ChatSession.serializer())
-        refreshSessionCache()
-        return session
+        val old = storage.loadEntity(SESSION_TYPE, session.id, ChatSession.serializer(), requireReadable = true)
+        return storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, session.playerAvatar?.imagePath) {
+            storage.saveEntity(SESSION_TYPE, session.id, session, ChatSession.serializer())
+            refreshSessionCache()
+            session
+        }
     }
 
     private val sessionSettingsMutex = Mutex()
@@ -302,11 +305,14 @@ class ChatRepository(private val storage: JsonFileStorage) {
         session: ChatSession, refreshAll: Boolean = true, onPersisted: (ChatSession) -> Unit = {}
     ) {
         val updated = session.copy(updatedAt = System.currentTimeMillis())
-        storage.saveEntity(SESSION_TYPE, updated.id, updated, ChatSession.serializer())
-        onPersisted(updated) // Resource ownership transfers at durable write, before fallible cache refresh.
-        if (refreshAll) refreshSessionCache()
-        else _sessions.update { current ->
-            (current.filterNot { it.id == updated.id } + updated).sortedWith(sessionComparator)
+        val old = storage.loadEntity(SESSION_TYPE, updated.id, ChatSession.serializer(), requireReadable = true)
+        storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, updated.playerAvatar?.imagePath) {
+            storage.saveEntity(SESSION_TYPE, updated.id, updated, ChatSession.serializer())
+            onPersisted(updated) // Resource ownership transfers at durable write, before fallible cache refresh.
+            if (refreshAll) refreshSessionCache()
+            else _sessions.update { current ->
+                (current.filterNot { it.id == updated.id } + updated).sortedWith(sessionComparator)
+            }
         }
     }
 
@@ -365,12 +371,15 @@ class ChatRepository(private val storage: JsonFileStorage) {
         storage.loadEntity(SESSION_TYPE, id, ChatSession.serializer(), requireReadable = true)
 
     internal suspend fun deleteSessionRecordWhen(id: String, matches: (ChatSession) -> Boolean): Boolean {
-        if (!storage.deleteEntityWhen(SESSION_TYPE, id, ChatSession.serializer(), matches)) return false
-        unpersistedTombstones.remove(id)
-        _sessions.value = _sessions.value.filterNot { it.id == id }
-        deleteSessionDraft(id)
-        deleteScrollPosition(id)
-        return true
+        val old = storage.loadEntity(SESSION_TYPE, id, ChatSession.serializer(), requireReadable = true)
+        return storage.playerAvatarMedia.changing(old?.playerAvatar?.imagePath, null) {
+            if (!storage.deleteEntityWhen(SESSION_TYPE, id, ChatSession.serializer(), matches)) return@changing false
+            unpersistedTombstones.remove(id)
+            _sessions.value = _sessions.value.filterNot { it.id == id }
+            deleteSessionDraft(id)
+            deleteScrollPosition(id)
+            true
+        }
     }
 
     suspend fun pinSession(id: String) {
@@ -1041,7 +1050,7 @@ class ChatRepository(private val storage: JsonFileStorage) {
         if (candidates.isEmpty()) return
         storage.deleteUnreferencedRegisteredMedia(
             candidates, setOf(
-                MESSAGE_TYPE, SESSION_TYPE, "save_slots", "character_cards", "edit_drafts", "chat_drafts", "moment_posts",
+                MESSAGE_TYPE, SESSION_TYPE, "player_setting", "save_slots", "character_cards", "edit_drafts", "chat_drafts", "moment_posts",
                 "novelai_generation_history", "novelai_studio_draft", "novelai_studio_history_undo",
                 "novelai_studio_guidance_checkpoint", "novelai_design_conversations"
             ),

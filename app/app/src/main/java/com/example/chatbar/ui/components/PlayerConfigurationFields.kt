@@ -31,6 +31,7 @@ fun PlayerConfigurationFields(
     val avatarCallback by rememberUpdatedState(onAvatar)
     val currentAvatar by rememberUpdatedState(avatar)
     val currentOwner by rememberUpdatedState(ownerKey)
+    SideEffect { avatarResources.retainSelection(avatar) }
     var importError by remember { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
     var pickerOwner by remember { mutableStateOf<String?>(null) }
@@ -136,7 +137,9 @@ private fun PlayerCharacterPicker(
     val uniqueCards = cards.filter { card -> cards.count { it.id == card.id } == 1 }
     val current = uniqueCards.singleOrNull { it.id == value?.characterCardId }
     var chosenCardId by remember(value?.characterCardId, cards.map { it.id }) {
-        mutableStateOf(value?.characterCardId ?: uniqueCards.singleOrNull()?.id)
+        // A session supplies only its current card. Keep the stale value for the warning,
+        // but do not let an invisible card selector trap editing on the previous card.
+        mutableStateOf(uniqueCards.singleOrNull()?.id ?: value?.characterCardId)
     }
     CbText(label, style = ChatBarTheme.typography.label)
     if (uniqueCards.size != 1) CbSelect(chosenCardId, listOf<String?>(null) + uniqueCards.map { it.id },

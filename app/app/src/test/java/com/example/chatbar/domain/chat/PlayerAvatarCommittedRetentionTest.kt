@@ -83,5 +83,28 @@ class PlayerAvatarCommittedRetentionTest {
         File(root,"entities/player_setting.json").writeText("{not valid json")
         chats.deleteSessionRecord("one")
         assertEquals("synthetic-protected",image.readText())
+        File(root,"entities/player_setting.json").writeText("{}") // Repair only this synthetic corrupt fixture.
+        JsonFileStorage(context(root)).playerAvatarMedia.collectSafely()
+        assertFalse("durable candidate must survive and retry on a cold store",image.exists())
+    }
+
+    @Test fun anotherLiveEditorPinsTheImageUntilItsSelectionIsReleased(): Unit = runBlocking {
+        val root=temp.newFolder();val image=image(root,"editing");val storage=JsonFileStorage(context(root))
+        val settings=SettingsRepository(storage);settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
+        val editor=PlayerAvatarDraftResources(File(root,"images"));editor.retainSelection(avatar(image))
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null))
+        assertTrue(image.exists());editor.close()
+        withTimeout(5000) { while(image.exists())delay(10) }
+        storage.playerAvatarMedia.collectSafely()
+        assertFalse(image.exists())
+    }
+
+    @Test fun aUriAliasInAnotherSessionProtectsTheSamePhysicalImage(): Unit = runBlocking {
+        val root=temp.newFolder();val image=image(root,"alias");val storage=JsonFileStorage(context(root))
+        val settings=SettingsRepository(storage);val chats=ChatRepository(storage)
+        settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
+        chats.createSession(session("alias",image).copy(playerAvatar=avatar(image).copy(imagePath=image.toURI().toString())))
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertTrue(image.exists())
+        chats.deleteSessionRecord("alias");assertFalse(image.exists())
     }
 }

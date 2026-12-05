@@ -15,7 +15,7 @@ internal fun CharacterCard.assetPaths(): List<String> = buildList {
 
 internal object CharacterMediaCleanup {
     private val owners = setOf(
-        "character_cards", "chat_sessions", "chat_messages", "edit_drafts", "save_slots",
+        "character_cards", "chat_sessions", "chat_messages", "edit_drafts", "save_slots", "player_setting",
         "moment_posts", "moment_tasks", "novelai_generation_history", "novelai_studio_draft",
         "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint"
     )

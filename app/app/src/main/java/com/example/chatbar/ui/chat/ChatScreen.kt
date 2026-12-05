@@ -694,6 +694,8 @@ fun ChatScreen(
     fun screenshotMessages(ids: Set<String>): List<ChatMessage> =
         orderedChatScreenshotMessages(messages, ids, assistantSegmentedBubblesEnabled)
 
+    val resolvedPlayerAvatarPath = com.example.chatbar.domain.chat.PlayerConfigurationPolicy.avatar(session, playerSetting, characterCard)
+
     suspend fun measureScreenshotHeight(ids: Set<String>): Int {
         val screenshotMessages = screenshotMessages(ids)
         if (screenshotMessages.isEmpty()) return 0
@@ -706,6 +708,7 @@ fun ChatScreen(
                 widthPx = screenshotWidthPx(),
                 fontScale = bubbleFontScale,
                 fileName = "measure.png",
+                playerAvatarPath = resolvedPlayerAvatarPath,
                 playerName = renderPlayerName,
                 botName = renderBotName,
                 botAvatarPath = botAvatarPath,
@@ -845,6 +848,7 @@ fun ChatScreen(
                         widthPx = widthPx,
                         fontScale = bubbleFontScale,
                         fileName = fileName,
+                        playerAvatarPath = resolvedPlayerAvatarPath,
                         playerName = renderPlayerName,
                         botName = renderBotName,
                         botAvatarPath = botAvatarPath,
@@ -1229,7 +1233,7 @@ fun ChatScreen(
                     val screenshotSelectionEnabled = selectedScreenshotBlockCount > 0 ||
                         (!screenshotHeightMeasuring && !screenshotHeightLimitReached)
                     ChatBubble(
-                        playerAvatarPath = com.example.chatbar.domain.chat.PlayerConfigurationPolicy.avatar(session, playerSetting, characterCard),
+                        playerAvatarPath = resolvedPlayerAvatarPath,
                         message = displayedMessage,
                         fontScale = bubbleFontScale,
                         renderPlayerName = renderPlayerName,

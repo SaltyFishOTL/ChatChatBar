@@ -1,0 +1,93 @@
+package com.example.chatbar.domain.chat
+
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.domain.backup.BackupDataRegistry
+import java.io.File
+import java.nio.file.Files
+import java.security.MessageDigest
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+
+/** Only explicitly registered app-private avatar paths are eligible; never sweep an image directory. */
+internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, private val images: File) {
+    private val mutations = Mutex()
+    init { synchronized(pins) { collectors[images.canonicalPath] = { scope.launch { collectSafely() }; Unit } } }
+
+    suspend fun <T> changing(oldPath: String?, newPath: String?, write: suspend () -> T): T {
+        if (oldPath == newPath) return write()
+        val paths = listOfNotNull(oldPath, newPath).mapNotNull(::managedPath).toSet()
+        if (paths.isEmpty()) return write()
+        val held = paths.map { hold(images, it, notify = false) }
+        try {
+            // Register before mutation: cancellation or process death cannot lose the retirement intent.
+            for (path in paths) {
+                val id = MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).joinToString("") { "%02x".format(it) }
+                storage.saveEntity(TYPE, id, Candidate(id,path), Candidate.serializer())
+            }
+            return write()
+        } finally {
+            held.forEach(AutoCloseable::close)
+            withContext(NonCancellable) { collectSafely() }
+        }
+    }
+
+    suspend fun collectSafely() {
+        try { collect() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            // Keep both file and durable candidate when references cannot be read or deletion is refused.
+            System.err.println("Player avatar cleanup deferred: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun collect() = mutations.withLock {
+        val rows = storage.loadAll(TYPE,Candidate.serializer(),requireComplete=true)
+        val candidates = rows.mapNotNull { managedPath(it.path) }.toSet()
+        storage.deleteUnreferencedRegisteredMedia(candidates,BackupDataRegistry.entitySerializers.keys) { path ->
+            synchronized(pins) {
+                if ((pins[path] ?: 0)==0 && managedPath(path)==path) Files.deleteIfExists(File(path).toPath())
+            }
+        }
+        for (row in rows) {
+            if (managedPath(row.path)==null || !File(row.path).exists()) storage.deleteEntity<Candidate>(TYPE,row.id,requireSuccess=true)
+        }
+    }
+
+    private fun managedPath(path: String): String? {
+        val canonical = runCatching { storage.canonicalMediaPath(path) }.getOrNull() ?: return null
+        val root = images.canonicalFile
+        val expectedRoot = File(images.absoluteFile.parentFile.canonicalFile,images.name)
+        val target = File(canonical)
+        return canonical.takeIf { root==expectedRoot && target.toPath().startsWith(root.toPath()) && target!=root && !target.isDirectory }
+    }
+
+    @Serializable private data class Candidate(val id:String,val path:String)
+
+    companion object {
+        private const val TYPE="pending_player_avatar_retirements"
+        private val pins=mutableMapOf<String,Int>()
+        private val collectors=mutableMapOf<String,()->Unit>()
+        private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+
+        /** Active drafts and in-flight saves are references too, until they release this idempotent pin. */
+        fun hold(images:File,path:String?,notify:Boolean=true):AutoCloseable {
+            val canonical=path?.let { runCatching { BackupDataRegistry.canonicalLocalMediaPath(images.absoluteFile.parentFile,it) }.getOrNull() }
+            if (canonical==null) return AutoCloseable {}
+            val root=images.canonicalPath
+            synchronized(pins) { pins[canonical]=(pins[canonical] ?: 0)+1 }
+            var released=false
+            return AutoCloseable {
+                val collect=synchronized(pins) {
+                    if (released) return@AutoCloseable
+                    released=true
+                    val left=requireNotNull(pins[canonical])-1
+                    if (left==0) pins.remove(canonical) else pins[canonical]=left
+                    if (notify && left==0) collectors[root] else null
+                }
+                collect?.invoke()
+            }
+        }
+    }
+}

@@ -142,6 +142,7 @@ data class NovelAiCodexEvidence(
  *   `novelAiImagePromptRevisionResearchUser`、`novelAiImagePromptRevisionUser`、
  *   `novelAiImageNaturalLanguagePromptRevisionUser`
  * - 对话场景输入：`novelAiImagePromptAssistantScene`、`novelAiImagePromptConversation`
+ * - 对话玩家身份与固定外貌协议：`playerImageIdentitySystem`
  *
  * ### 5. 长期记忆、RAG 与语音标签
  * - 记忆分层 system：`MEMORY_EPISODE_SYSTEM`、`MEMORY_COMPRESSION_PLANNER_SYSTEM`、

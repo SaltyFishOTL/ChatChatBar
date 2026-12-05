@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Owns only files created by one settings draft. Existing and committed images are never collected. */
+/** Owns uncommitted imports; committed files are retired only by the persisted-reference collector. */
 class PlayerAvatarDraftResources(
     private val images: File,
     private val newName: () -> String = { "player_avatar_${UUID.randomUUID()}.img" },
@@ -27,6 +27,20 @@ class PlayerAvatarDraftResources(
     private var closed = false
     private var generation = 0L
     private var cleanupScheduled = false
+    private var selectionPath: String? = null
+    private var selectionPin: AutoCloseable? = null
+
+    /** A live editor may still select an image that another settings owner just replaced. */
+    fun retainSelection(avatar: PlayerAvatar?) {
+        val previous = synchronized(monitor) {
+            if (closed || selectionPath == avatar?.imagePath) return
+            val old = selectionPin
+            selectionPin = PlayerAvatarMediaRetention.hold(images, avatar?.imagePath)
+            selectionPath = avatar?.imagePath
+            old
+        }
+        previous?.close()
+    }
 
     /** The accept callback runs in the caller's context, after IO, and must not suspend. */
     suspend fun importImage(open: () -> InputStream, validate: (File) -> Unit, accept: (File) -> Boolean): Boolean {
@@ -77,13 +91,13 @@ class PlayerAvatarDraftResources(
     fun beginSave(avatar: PlayerAvatar?): SaveLease? = synchronized(monitor) {
         check(!closed) { "设置草稿已关闭" }
         val snapshot = entries.filter { !it.importing }.map { it.file.absolutePath }.toSet()
-        if (snapshot.isEmpty()) return@synchronized null
+        if (snapshot.isEmpty() && avatar?.imagePath == null) return@synchronized null
         val selected = entries.singleOrNull { it.created && !it.importing && it.file.absolutePath == avatar?.imagePath }
         selected?.let { it.pins++ }
-        SaveLease(selected?.file?.absolutePath, snapshot)
+        SaveLease(selected?.file?.absolutePath, snapshot, PlayerAvatarMediaRetention.hold(images, avatar?.imagePath))
     }
 
-    inner class SaveLease internal constructor(private val selectedPath: String?, private val snapshot: Set<String>) {
+    inner class SaveLease internal constructor(private val selectedPath: String?, private val snapshot: Set<String>, private val held: AutoCloseable) {
         private var finished = false
 
         fun committed(actualAvatar: PlayerAvatar?) = finish(actualAvatar, true)
@@ -103,6 +117,7 @@ class PlayerAvatarDraftResources(
                     discarded.addAll(entries.filter { it.file.absolutePath in snapshot })
                 }
             }
+            held.close()
             cleanup()
         }
     }
@@ -114,7 +129,8 @@ class PlayerAvatarDraftResources(
 
     /** Discard/owner disposal is idempotent; active imports and saves release their pins at completion. */
     fun close() {
-        synchronized(monitor) { closed = true }
+        val held = synchronized(monitor) { closed = true; selectionPin.also { selectionPin = null } }
+        held?.close()
         cleanup()
     }
 

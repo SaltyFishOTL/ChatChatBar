@@ -594,6 +594,7 @@ class ChatBarApp : Application() {
     private suspend fun initializePersistentStateLocked() {
         jsonFileStorage.deleteSingleton("novelai_prompt_translation_cache")
         saveSlotRepository.resumePendingDeletions()
+        jsonFileStorage.playerAvatarMedia.collectSafely()
         deletionCoordinator.resumePending()
         CharacterSpeakerMigration(jsonFileStorage, characterRepository).run()
         speakerTagHistoryService.resumePending()
