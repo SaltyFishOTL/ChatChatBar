@@ -793,7 +793,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     fun seekVoice(voice: GeneratedVoiceMessage, positionMs: Long) {
         if (voice.sessionId != sessionId || !canStartVoicePlayback()) return
-        ChatBarApp.instance.voicePlaybackController.seekTo(voice.id, positionMs)
+        ChatBarApp.instance.voicePlaybackController.seekTo(voice, positionMs)
     }
 
     fun regenerateVoice(voiceId: String, taggedText: String) {

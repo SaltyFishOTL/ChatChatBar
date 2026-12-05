@@ -138,10 +138,11 @@ class VoicePlaybackController(context: Context) {
         return true
     }
 
-    /** A stale gesture must never seek whichever recording happened to replace its target. */
-    fun seekTo(voiceId: String, positionMs: Long) {
+    /** Regeneration retains the row ID but replaces its immutable audio artifact. */
+    fun seekTo(voice: GeneratedVoiceMessage, positionMs: Long) {
         runOnPlayerThread {
-            if (player.currentMediaItem?.mediaId != voiceId ||
+            if (player.currentMediaItem?.mediaId != voice.id ||
+                player.currentMediaItem?.localConfiguration?.uri?.toString() != File(voice.audioPath).toURI().toString() ||
                 player.playbackState !in listOf(Player.STATE_READY, Player.STATE_BUFFERING) ||
                 !player.isCurrentMediaItemSeekable || player.duration <= 0L
             ) return@runOnPlayerThread

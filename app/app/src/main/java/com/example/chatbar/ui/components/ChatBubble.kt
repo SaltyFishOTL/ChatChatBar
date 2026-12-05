@@ -1173,7 +1173,7 @@ private fun VoiceMessageBubble(
                 )
             }
             if (!selectionMode && !exportMode) {
-                key(voice.id) { VoicePlaybackProgress(
+                key(voice.id, voice.audioPath) { VoicePlaybackProgress(
                     positionMs = position,
                     durationMs = duration,
                     enabled = current && playbackState.canSeek && playable && onSeek != null,

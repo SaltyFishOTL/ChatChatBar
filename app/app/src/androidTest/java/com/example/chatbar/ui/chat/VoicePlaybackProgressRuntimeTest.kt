@@ -37,8 +37,9 @@ import org.junit.Test
 /** Actual ChatScreen -> ViewModel -> coordinator -> Media3, with local PCM WAV fixtures only.
  * These tests also compile unchanged against the baseline (no new production APIs referenced).
  */
+@OptIn(ExperimentalTestApi::class)
 class VoicePlaybackProgressRuntimeTest {
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>(effectContext = Dispatchers.Main)
     private lateinit var app: ChatBarApp
     private lateinit var session: ChatSession
     private lateinit var card: CharacterCard
@@ -47,6 +48,7 @@ class VoicePlaybackProgressRuntimeTest {
     private lateinit var b: GeneratedVoiceMessage
     private lateinit var root: File
     private lateinit var audioHashes: List<String>
+    private var originalSegmentedSetting: Boolean? = null
     private val store = ViewModelStore()
     private var visible by mutableStateOf(true)
     private lateinit var vm: ChatViewModel
@@ -84,6 +86,9 @@ class VoicePlaybackProgressRuntimeTest {
     @After fun cleanup() = runBlocking<Unit> {
         if (!::app.isInitialized) return@runBlocking
         withContext(Dispatchers.Main) { visible = false; app.fishAudioGenerationCoordinator.stopPlayback(); store.clear() }
+        originalSegmentedSetting?.let { original ->
+            app.settingsRepository.updateAppSettings { it.copy(assistantSegmentedBubblesEnabled = original) }
+        }
         if (::session.isInitialized) {
             app.voiceMessageRepository.deleteForSession(session.id)
             app.chatRepository.deleteMessagesForSession(session.id)
@@ -259,6 +264,23 @@ class VoicePlaybackProgressRuntimeTest {
         assertEquals(message, app.chatRepository.getMessage(message.id, session.id))
         assertEquals(setOf(replacement, b), app.voiceMessageRepository.listForMessage(session.id, message.id).toSet())
         assertEquals(audioHashes, listOf(a, b).map { hash(File(it.audioPath)) })
+    }
+
+    @Test fun nonSegmentedChatKeepsPauseSeekResumeAndStopWired() = runBlocking<Unit> {
+        originalSegmentedSetting = app.settingsRepository.getAppSettings().assistantSegmentedBubblesEnabled
+        app.settingsRepository.updateAppSettings { it.copy(assistantSegmentedBubblesEnabled = false) }
+        await { !vm.assistantSegmentedBubblesEnabled.value }
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        assertFalse(playWhenReady())
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(.5f)) }
+        await { position() in 3_700L..4_300L }
+        assertFalse(playWhenReady())
+        val paused = position(); Thread.sleep(300)
+        assertTrue(kotlin.math.abs(position() - paused) < 100)
+        click("A"); await { app.voicePlaybackController.state.value.isPlaying && position() > paused + 250 }
+        compose.onNodeWithContentDescription("停止语音播放").performClick()
+        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+        assertPreserved()
     }
 
     private fun controls(name: String) = compose.onAllNodes(
