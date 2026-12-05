@@ -237,6 +237,30 @@ class VoicePlaybackProgressRuntimeTest {
         assertPreserved()
     }
 
+    @Test fun retainedSeekCannotMoveRegeneratedAudioWithTheSameRecordingId() = runBlocking<Unit> {
+        startA()
+        val oldSeek = progress("A").fetchSemanticsNode().config[SemanticsActions.SetProgress].action!!
+        // Regeneration keeps the recording ID but commits a different immutable audio artifact.
+        // Use the actual repository replacement/eviction entrance, without paid synthesis.
+        val replacement = a.copy(audioPath = b.audioPath, durationMs = b.durationMs,
+            byteLength = b.byteLength, updatedAt = a.updatedAt + 10)
+        app.voiceMessageRepository.saveForExistingVersion(replacement, replacing = a,
+            removeFromPlayback = app.voicePlaybackController::removeQueuedVoices) {
+            app.chatRepository.getMessage(message.id, session.id)
+        }
+        withContext(Dispatchers.Main) { app.fishAudioGenerationCoordinator.stopPlayback() }
+        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("0:00 / 0:02").fetchSemanticsNodes().size == 2 }
+        click("A")
+        await { app.voicePlaybackController.state.value.currentVoiceId == a.id &&
+            app.voicePlaybackController.state.value.isPlaying && duration() == 12_000L }
+        compose.runOnIdle { oldSeek(.9f) }
+        assertTrue("The old audio artifact's seek cannot move its same-ID replacement", position() < 3_000)
+        assertEquals(message, app.chatRepository.getMessage(message.id, session.id))
+        assertEquals(setOf(replacement, b), app.voiceMessageRepository.listForMessage(session.id, message.id).toSet())
+        assertEquals(audioHashes, listOf(a, b).map { hash(File(it.audioPath)) })
+    }
+
     private fun controls(name: String) = compose.onAllNodes(
         hasClickAction() and (hasContentDescription("语音 · Synthetic-$name", substring = true) or
             hasContentDescription("语音消息，${if (name == "A") 1 else 2} 秒", substring = true)))
