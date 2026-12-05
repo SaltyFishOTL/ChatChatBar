@@ -1256,6 +1256,7 @@ fun ChatScreen(
                                 )
                             }
                         },
+                        onVoiceSeek = if (screenshotSelectionMode || saveSlotOperation.busy) null else viewModel::seekVoice,
                         onVoiceStop = if (screenshotSelectionMode) null else viewModel::stopVoicePlayback,
                         onVoiceLongPress = if (screenshotSelectionMode) null else ({ voice ->
                             voiceActionTarget = voice

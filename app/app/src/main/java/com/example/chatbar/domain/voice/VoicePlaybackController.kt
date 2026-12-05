@@ -19,7 +19,11 @@ import kotlinx.coroutines.flow.asStateFlow
 data class VoicePlaybackState(
     val currentVoiceId: String? = null,
     val isPlaying: Boolean = false,
-    val queueVoiceIds: List<String> = emptyList()
+    val queueVoiceIds: List<String> = emptyList(),
+    val isPaused: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val canSeek: Boolean = false
 )
 
 class VoicePlaybackController(context: Context) {
@@ -35,18 +39,12 @@ class VoicePlaybackController(context: Context) {
     }
     private val _state = MutableStateFlow(VoicePlaybackState())
     val state: StateFlow<VoicePlaybackState> = _state.asStateFlow()
+    private val progressUpdate = Runnable { publish() }
 
     init {
         player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) = publish(isPlaying)
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = publish(player.isPlaying)
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
-                    _state.value = VoicePlaybackState()
-                } else {
-                    publish(player.isPlaying)
-                }
-            }
+            override fun onEvents(player: Player, events: Player.Events) = publish()
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) = stopOnPlayerThread()
         })
     }
 
@@ -78,13 +76,9 @@ class VoicePlaybackController(context: Context) {
                     .build()
             )
         }
-        _state.value = VoicePlaybackState(
-            currentVoiceId = playable.first().id,
-            isPlaying = false,
-            queueVoiceIds = playable.map(GeneratedVoiceMessage::id)
-        )
         player.prepare()
         player.play()
+        publish()
     }
 
     fun enqueueSequence(voices: List<GeneratedVoiceMessage>) {
@@ -108,7 +102,7 @@ class VoicePlaybackController(context: Context) {
                     .build()
             )
         }
-        publish(player.isPlaying)
+        publish()
     }
 
     fun playPreview(path: String) {
@@ -128,9 +122,32 @@ class VoicePlaybackController(context: Context) {
                 .setUri(file.toURI().toString())
                 .build()
         )
-        _state.value = VoicePlaybackState(currentVoiceId = PREVIEW_MEDIA_ID)
         player.prepare()
         player.play()
+        publish()
+    }
+
+    /** Called under the coordinator's current-row admission, on the player thread. */
+    internal fun toggleCurrent(voiceId: String): Boolean {
+        check(Looper.myLooper() == playerHandler.looper)
+        if (player.currentMediaItem?.mediaId != voiceId ||
+            player.playbackState !in listOf(Player.STATE_READY, Player.STATE_BUFFERING)
+        ) return false
+        if (player.playWhenReady) player.pause() else player.play()
+        publish()
+        return true
+    }
+
+    /** A stale gesture must never seek whichever recording happened to replace its target. */
+    fun seekTo(voiceId: String, positionMs: Long) {
+        runOnPlayerThread {
+            if (player.currentMediaItem?.mediaId != voiceId ||
+                player.playbackState !in listOf(Player.STATE_READY, Player.STATE_BUFFERING) ||
+                !player.isCurrentMediaItemSeekable || player.duration <= 0L
+            ) return@runOnPlayerThread
+            player.seekTo(positionMs.coerceIn(0L, player.duration))
+            publish()
+        }
     }
 
     /** Remove deleted recordings before their files can be unlinked. */
@@ -148,7 +165,7 @@ class VoicePlaybackController(context: Context) {
                 if (current in indices) {
                     player.removeMediaItem(current - indices.count { it < current })
                 }
-                publish(player.isPlaying)
+                publish()
             }
         }
     }
@@ -158,6 +175,7 @@ class VoicePlaybackController(context: Context) {
     }
 
     private fun stopOnPlayerThread() {
+        playerHandler.removeCallbacks(progressUpdate)
         player.stop()
         player.clearMediaItems()
         _state.value = VoicePlaybackState()
@@ -171,13 +189,24 @@ class VoicePlaybackController(context: Context) {
         }
     }
 
-    private fun publish(isPlaying: Boolean) {
+    private fun publish() {
+        playerHandler.removeCallbacks(progressUpdate)
+        if (player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
+            _state.value = VoicePlaybackState()
+            return
+        }
         val ids = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
+        val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
         _state.value = VoicePlaybackState(
             currentVoiceId = player.currentMediaItem?.mediaId,
-            isPlaying = isPlaying,
-            queueVoiceIds = ids
+            isPlaying = player.isPlaying,
+            queueVoiceIds = ids,
+            isPaused = !player.playWhenReady && player.playbackState in listOf(Player.STATE_READY, Player.STATE_BUFFERING),
+            positionMs = player.currentPosition.coerceAtLeast(0L).let { if (duration > 0L) it.coerceAtMost(duration) else it },
+            durationMs = duration,
+            canSeek = duration > 0L && player.isCurrentMediaItemSeekable
         )
+        if (player.isPlaying) playerHandler.postDelayed(progressUpdate, 200L)
     }
 
     private companion object {

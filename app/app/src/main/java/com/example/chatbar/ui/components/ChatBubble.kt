@@ -10,11 +10,6 @@ import android.view.View
 import android.widget.TextView
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -237,6 +232,7 @@ fun ChatBubble(
     voicePlacements: List<VoiceMessagePlacement> = emptyList(),
     voicePlaybackState: VoicePlaybackState = VoicePlaybackState(),
     onVoiceClick: ((GeneratedVoiceMessage) -> Unit)? = null,
+    onVoiceSeek: ((GeneratedVoiceMessage, Long) -> Unit)? = null,
     onVoiceStop: (() -> Unit)? = null,
     onVoiceLongPress: ((GeneratedVoiceMessage) -> Unit)? = null,
     selectedBlockIds: Set<String> = emptySet(),
@@ -281,6 +277,7 @@ fun ChatBubble(
             voicePlacements = voicePlacements,
             voicePlaybackState = voicePlaybackState,
             onVoiceClick = onVoiceClick,
+            onVoiceSeek = onVoiceSeek,
             onVoiceStop = onVoiceStop,
             onVoiceLongPress = onVoiceLongPress,
             selectedBlockIds = selectedBlockIds,
@@ -316,6 +313,7 @@ fun ChatBubble(
             voicePlacements = voicePlacements,
             voicePlaybackState = voicePlaybackState,
             onVoiceClick = onVoiceClick,
+            onVoiceSeek = onVoiceSeek,
             onVoiceStop = onVoiceStop,
             onVoiceLongPress = onVoiceLongPress,
             selectedBlockIds = selectedBlockIds,
@@ -355,6 +353,7 @@ private fun SegmentedAssistantBubble(
     voicePlacements: List<VoiceMessagePlacement>,
     voicePlaybackState: VoicePlaybackState,
     onVoiceClick: ((GeneratedVoiceMessage) -> Unit)?,
+    onVoiceSeek: ((GeneratedVoiceMessage, Long) -> Unit)?,
     onVoiceStop: (() -> Unit)?,
     onVoiceLongPress: ((GeneratedVoiceMessage) -> Unit)?,
     selectedBlockIds: Set<String>,
@@ -421,6 +420,7 @@ private fun SegmentedAssistantBubble(
                         blockId = voiceBlockId,
                         onToggleSelected = onToggleBlockSelected,
                         onClick = onVoiceClick,
+                        onSeek = onVoiceSeek,
                         onStop = onVoiceStop,
                         onLongPress = onVoiceLongPress,
                         exportMode = exportMode
@@ -513,6 +513,7 @@ private fun SegmentedAssistantBubble(
                         voices = segmentVoices,
                         voicePlaybackState = voicePlaybackState,
                         onVoiceClick = onVoiceClick,
+                        onVoiceSeek = onVoiceSeek,
                         onVoiceStop = onVoiceStop,
                         onVoiceLongPress = onVoiceLongPress,
                         selectedBlockIds = selectedBlockIds,
@@ -577,6 +578,7 @@ private fun SegmentBubble(
     voices: List<GeneratedVoiceMessage>,
     voicePlaybackState: VoicePlaybackState,
     onVoiceClick: ((GeneratedVoiceMessage) -> Unit)?,
+    onVoiceSeek: ((GeneratedVoiceMessage, Long) -> Unit)?,
     onVoiceStop: (() -> Unit)?,
     onVoiceLongPress: ((GeneratedVoiceMessage) -> Unit)?,
     selectedBlockIds: Set<String>,
@@ -711,6 +713,7 @@ private fun SegmentBubble(
                             blockId = voiceBlockId,
                             onToggleSelected = onToggleSelected,
                             onClick = onVoiceClick,
+                            onSeek = onVoiceSeek,
                             onStop = onVoiceStop,
                             onLongPress = onVoiceLongPress,
                             exportMode = exportMode
@@ -751,6 +754,7 @@ private fun SegmentBubble(
                         blockId = voiceBlockId,
                         onToggleSelected = onToggleSelected,
                         onClick = onVoiceClick,
+                        onSeek = onVoiceSeek,
                         onStop = onVoiceStop,
                         onLongPress = onVoiceLongPress,
                         exportMode = exportMode
@@ -913,6 +917,7 @@ private fun LegacyChatBubble(
     voicePlacements: List<VoiceMessagePlacement>,
     voicePlaybackState: VoicePlaybackState,
     onVoiceClick: ((GeneratedVoiceMessage) -> Unit)?,
+    onVoiceSeek: ((GeneratedVoiceMessage, Long) -> Unit)?,
     onVoiceStop: (() -> Unit)?,
     onVoiceLongPress: ((GeneratedVoiceMessage) -> Unit)?,
     selectedBlockIds: Set<String>,
@@ -1079,6 +1084,7 @@ private fun LegacyChatBubble(
                         blockId = voiceBlockId,
                         onToggleSelected = onToggleBlockSelected,
                         onClick = onVoiceClick,
+                        onSeek = onVoiceSeek,
                         onStop = onVoiceStop,
                         onLongPress = onVoiceLongPress,
                         exportMode = exportMode
@@ -1122,116 +1128,64 @@ private fun VoiceMessageBubble(
     blockId: String,
     onToggleSelected: ((String) -> Unit)?,
     onClick: ((GeneratedVoiceMessage) -> Unit)?,
+    onSeek: ((GeneratedVoiceMessage, Long) -> Unit)?,
     onStop: (() -> Unit)?,
     onLongPress: ((GeneratedVoiceMessage) -> Unit)?,
     exportMode: Boolean
 ) {
-    val isPlaying = playbackState.currentVoiceId == voice.id && playbackState.isPlaying
+    val current = playbackState.currentVoiceId == voice.id
     val playable = File(voice.audioPath).isFile
-    val durationSeconds = ((voice.durationMs + 999L) / 1_000L).coerceAtLeast(1L)
-    val width = (112 + durationSeconds.coerceAtMost(40L).toInt() * 3).dp
-    val pulse = if (isPlaying) {
-        rememberInfiniteTransition(label = "voicePulse").animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(420),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "voicePulseHeight"
-        ).value
-    } else {
-        0.55f
-    }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .width(width)
-                .background(
-                    if (selected) ChatBarTheme.colors.primaryAlpha else ChatBarTheme.colors.card,
-                    RoundedCornerShape(12.dp, 12.dp, 12.dp, 4.dp)
-                )
-                .border(
-                    1.dp,
-                    if (selected) ChatBarTheme.colors.primary else ChatBarTheme.colors.border,
-                    RoundedCornerShape(12.dp, 12.dp, 12.dp, 4.dp)
-                )
-                .combinedClickable(
-                    enabled = if (selectionMode) selectionEnabled && onToggleSelected != null
-                    else !exportMode && ((playable && onClick != null) || onLongPress != null),
-                    onClick = {
-                        if (selectionMode) onToggleSelected?.invoke(blockId)
-                        else if (playable) onClick?.invoke(voice)
-                    },
-                    onLongClick = {
-                        if (!selectionMode && !exportMode) onLongPress?.invoke(voice)
-                    }
-                )
-                .semantics {
-                    contentDescription = buildString {
-                        append("语音消息，")
-                        append(durationSeconds)
-                        append(" 秒")
-                        if (!playable) append("，本地文件不可用")
-                        if (isPlaying) append("，正在播放")
-                    }
-                }
-                .padding(horizontal = 11.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+    val duration = if (current && playbackState.durationMs > 0L) playbackState.durationMs else voice.durationMs
+    val position = if (current) playbackState.positionMs.coerceIn(0L, duration.coerceAtLeast(0L)) else 0L
+    val action = if (!current) "播放" else if (playbackState.isPaused) "继续播放" else "暂停"
+    val shape = RoundedCornerShape(12.dp, 12.dp, 12.dp, 4.dp)
+    Row(Modifier.widthIn(max = 284.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            Modifier.weight(1f, fill = false).widthIn(max = 232.dp)
+                .background(if (selected) ChatBarTheme.colors.primaryAlpha else ChatBarTheme.colors.card, shape)
+                .border(1.dp, if (selected) ChatBarTheme.colors.primary else ChatBarTheme.colors.border, shape)
         ) {
-            CbIcon(
-                AppIcons.Volume,
-                null,
-                Modifier.size(18.dp),
-                if (isPlaying) ChatBarTheme.colors.primary else ChatBarTheme.colors.foreground
-            )
             Row(
-                Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf(8f, 13f, 10f).forEachIndexed { index, height ->
-                    Box(
-                        Modifier
-                            .width(2.dp)
-                            .height(
-                                (
-                                    height * if (isPlaying) {
-                                        (pulse + index * 0.12f).coerceAtMost(1f)
-                                    } else {
-                                        0.7f
-                                    }
-                                ).dp
-                            )
-                            .background(
-                                if (isPlaying) {
-                                    ChatBarTheme.colors.primary
-                                } else {
-                                    ChatBarTheme.colors.mutedForeground
-                                },
-                                RoundedCornerShape(1.dp)
-                            )
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .combinedClickable(
+                        enabled = if (selectionMode) selectionEnabled && onToggleSelected != null
+                        else !exportMode && ((playable && onClick != null) || onLongPress != null),
+                        onClick = {
+                            if (selectionMode) onToggleSelected?.invoke(blockId)
+                            else if (playable) onClick?.invoke(voice)
+                        },
+                        onLongClick = { if (!selectionMode && !exportMode) onLongPress?.invoke(voice) }
                     )
-                }
+                    .semantics {
+                        contentDescription = if (playable) "$action 语音 · ${voice.characterName}" else "语音消息，本地文件不可用"
+                    }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CbIcon(if (current && !playbackState.isPaused) AppIcons.Pause else AppIcons.PlayArrow,
+                    null, Modifier.size(18.dp),
+                    if (current) ChatBarTheme.colors.primary else ChatBarTheme.colors.foreground)
+                CbText(
+                    if (playable) "${voicePlaybackTime(position)} / ${voicePlaybackTime(duration)}" else "不可用",
+                    color = if (playable) ChatBarTheme.colors.mutedForeground else ChatBarTheme.colors.destructive,
+                    style = ChatBarTheme.typography.caption
+                )
             }
-            CbText(
-                if (playable) "${durationSeconds}″" else "不可用",
-                color = if (playable) ChatBarTheme.colors.mutedForeground else ChatBarTheme.colors.destructive,
-                style = ChatBarTheme.typography.caption
-            )
+            if (!selectionMode && !exportMode) {
+                key(voice.id) { VoicePlaybackProgress(
+                    positionMs = position,
+                    durationMs = duration,
+                    enabled = current && playbackState.canSeek && playable && onSeek != null,
+                    contentDescription = "语音播放进度 · ${voice.characterName}",
+                    onSeek = { onSeek?.invoke(voice, it) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
+                ) }
+            }
         }
-        if (isPlaying && onStop != null && !selectionMode && !exportMode) {
-            CbIconButton(
-                imageVector = AppIcons.Stop,
-                contentDescription = "停止语音播放",
-                onClick = onStop,
-                modifier = Modifier.size(48.dp),
-                tint = ChatBarTheme.colors.primary
-            )
+        if (current && onStop != null && !selectionMode && !exportMode) {
+            CbIconButton(imageVector = AppIcons.Stop, contentDescription = "停止语音播放",
+                onClick = onStop, modifier = Modifier.size(48.dp), tint = ChatBarTheme.colors.primary)
         }
     }
 }

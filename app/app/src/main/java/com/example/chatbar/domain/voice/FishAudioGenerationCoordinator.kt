@@ -387,8 +387,10 @@ class FishAudioGenerationCoordinator(
                         if (playable.firstOrNull()?.id != voice.id) return@withCurrentPlaybackQueue
                         withContext(Dispatchers.Main.immediate) {
                             if (request == playbackRequest.get() && mayStart()) {
-                                clearAutoPlayLocked()
-                                playback.playSequence(playable)
+                                if (!playback.toggleCurrent(voice.id)) {
+                                    clearAutoPlayLocked()
+                                    playback.playSequence(playable)
+                                }
                             }
                         }
                     }

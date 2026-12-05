@@ -1,0 +1,267 @@
+package com.example.chatbar.ui.chat
+
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.test.core.app.ApplicationProvider
+import com.example.chatbar.ChatBarApp
+import com.example.chatbar.data.local.entity.*
+import com.example.chatbar.domain.chat.MessageAlternativeVersionPolicy
+import com.example.chatbar.domain.voice.VoiceGenerationPolicy
+import com.example.chatbar.ui.kit.ChatBarTheme
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+
+/** Actual ChatScreen -> ViewModel -> coordinator -> Media3, with local PCM WAV fixtures only.
+ * These tests also compile unchanged against the baseline (no new production APIs referenced).
+ */
+class VoicePlaybackProgressRuntimeTest {
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    private lateinit var app: ChatBarApp
+    private lateinit var session: ChatSession
+    private lateinit var card: CharacterCard
+    private lateinit var message: ChatMessage
+    private lateinit var a: GeneratedVoiceMessage
+    private lateinit var b: GeneratedVoiceMessage
+    private lateinit var root: File
+    private lateinit var audioHashes: List<String>
+    private val store = ViewModelStore()
+    private var visible by mutableStateOf(true)
+    private lateinit var vm: ChatViewModel
+    private val player: ExoPlayer get() = app.voicePlaybackController.javaClass.getDeclaredField("player")
+        .apply { isAccessible = true }.get(app.voicePlaybackController) as ExoPlayer
+
+    @Before fun setup() = runBlocking<Unit> {
+        app = ApplicationProvider.getApplicationContext()
+        withTimeout(30_000) { app.dependenciesReady.first { it } }
+        val id = UUID.randomUUID().toString()
+        root = File(app.cacheDir, "voice-progress-$id").apply { mkdirs() }
+        card = CharacterCard(id = id, name = "Synthetic voice controls", greeting = "Synthetic", createdAt = 1, updatedAt = 1)
+        app.characterRepository.save(card)
+        session = ChatSession.create(card.id, "Synthetic voice progress")
+        app.chatRepository.createSession(session)
+        message = app.chatRepository.addMessage(
+            ChatMessage.create(session.id, MessageRole.ASSISTANT, "Synthetic voice playback fixture."))
+        a = voice("A", 8_000, 1_000, 0)
+        b = voice("B", 12_000, 2_000, 1)
+        audioHashes = listOf(a, b).map { hash(File(it.audioPath)) }
+        app.voiceMessageRepository.save(a)
+        app.voiceMessageRepository.save(b)
+        vm = withContext(Dispatchers.Main) {
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = ChatViewModel(session.id) as T
+            }
+            ViewModelProvider(store, factory)[ChatViewModel::class.java]
+        }
+        compose.setContent { ChatBarTheme { if (visible) ChatScreen(session.id, onBack = {}, viewModel = vm) } }
+        compose.waitUntil(30_000) { vm.messages.value.any { it.id == message.id } }
+        compose.waitUntil(30_000) { controls("A").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @After fun cleanup() = runBlocking<Unit> {
+        if (!::app.isInitialized) return@runBlocking
+        withContext(Dispatchers.Main) { visible = false; app.fishAudioGenerationCoordinator.stopPlayback(); store.clear() }
+        if (::session.isInitialized) {
+            app.voiceMessageRepository.deleteForSession(session.id)
+            app.chatRepository.deleteMessagesForSession(session.id)
+            app.chatRepository.deleteSessionRecord(session.id)
+        }
+        if (::card.isInitialized) app.characterRepository.delete(card.id)
+        if (::root.isInitialized) root.listFiles()?.forEach(File::delete).also { root.delete() }
+    }
+
+    @Test fun currentRowPausesAtActualPositionAndResumesWithoutRestarting() {
+        startA()
+        val before = position()
+        click("A")
+        await { !app.voicePlaybackController.state.value.isPlaying }
+        assertEquals(a.id, app.voicePlaybackController.state.value.currentVoiceId)
+        val paused = position()
+        assertTrue("Pause must retain the actual playhead", paused >= before - 150)
+        Thread.sleep(400)
+        assertTrue("Paused playhead must remain stationary", kotlin.math.abs(position() - paused) < 100)
+        click("A")
+        await { app.voicePlaybackController.state.value.isPlaying && position() > paused + 300 }
+        assertPreserved()
+    }
+
+    @Test fun playingRowShowsDecodedDurationAndRealPositionInsteadOfStoredEstimate() {
+        startA()
+        compose.onNode(hasText(" / 0:08", substring = true)).assertExists()
+        await { position() >= 1_100 }
+        val ratio = progress("A").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current
+        assertTrue("UI progress follows the actual playhead", kotlin.math.abs(ratio - position() / 8_000f) < .1f)
+        assertPreserved()
+    }
+
+    @Test fun pausedTapSeeksWithoutResuming() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performTouchInput { click(percentOffset(.60f, .5f)) }
+        await { position() in 4_400L..5_200L }
+        assertFalse(app.voicePlaybackController.state.value.isPlaying)
+        assertPreserved()
+    }
+
+    @Test fun playingTapSeeksWithoutTogglingPause() {
+        startA()
+        progress("A").performTouchInput { click(percentOffset(.60f, .5f)) }
+        await { position() >= 4_400L }
+        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+    }
+
+    @Test fun pausedAndPlayingDragSeekTheActualPlayer() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performTouchInput { swipe(percentOffset(.1f, .5f), percentOffset(.70f, .5f), 300) }
+        await { position() in 5_200L..6_000L }
+        assertFalse(app.voicePlaybackController.state.value.isPlaying)
+        click("A"); await { app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performTouchInput { swipe(percentOffset(.7f, .5f), percentOffset(.25f, .5f), 300) }
+        await { position() in 1_800L..3_000L }
+        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+    }
+
+    @Test fun accessibilitySeekWorksPausedAndPlayingAndRejectsNonFiniteValues() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(.5f)); assertFalse(it(Float.NaN)) }
+        await { position() in 3_700L..4_300L }
+        assertFalse(app.voicePlaybackController.state.value.isPlaying)
+        click("A"); await { app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(.25f)) }
+        await { position() in 1_800L..3_000L }
+        assertTrue(app.voicePlaybackController.state.value.isPlaying)
+    }
+
+    @Test fun switchingRecordingDropsOldPositionAndCannotSeekAnInactiveRow() {
+        startA()
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { it(.6f) }
+        await { position() >= 4_400 }
+        click("B")
+        await { app.voicePlaybackController.state.value.currentVoiceId == b.id && app.voicePlaybackController.state.value.isPlaying }
+        assertTrue(position() < 2_000)
+        assertEquals(12_000L, duration())
+        progress("A").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.SetProgress))
+        progress("A").performTouchInput { click(percentOffset(.9f, .5f)) }
+        assertEquals(b.id, app.voicePlaybackController.state.value.currentVoiceId)
+        assertTrue(position() < 3_000)
+        assertPreserved()
+    }
+
+    @Test fun queueTransitionCompletionAndReplayUseTheirOwnPositionAndDuration() {
+        startA()
+        assertEquals(listOf(a.id, b.id), app.voicePlaybackController.state.value.queueVoiceIds)
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { it(.97f) }
+        await { app.voicePlaybackController.state.value.currentVoiceId == b.id && app.voicePlaybackController.state.value.isPlaying }
+        assertTrue(position() < 2_000)
+        assertEquals(12_000L, duration())
+        progress("B").performSemanticsAction(SemanticsActions.SetProgress) { it(.98f) }
+        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+        progress("B").assert(SemanticsMatcher.keyNotDefined(SemanticsActions.SetProgress))
+        click("B")
+        await { app.voicePlaybackController.state.value.currentVoiceId == b.id && app.voicePlaybackController.state.value.isPlaying }
+        assertTrue(position() < 2_000)
+        assertPreserved()
+    }
+
+    @Test fun leavingChatStopsPlaybackAndCannotResumeFromAStaleSeek() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        val seek = progress("A").fetchSemanticsNode().config[SemanticsActions.SetProgress].action!!
+        compose.runOnIdle { visible = false }
+        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+        compose.runOnIdle { seek(.8f) }
+        assertNull(app.voicePlaybackController.state.value.currentVoiceId)
+        assertPreserved()
+    }
+
+    @Test fun explicitStopWhilePausedClearsTheQueueButRetainsStoredAudio() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        compose.onNodeWithContentDescription("停止语音播放").performClick()
+        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+        assertTrue(app.voicePlaybackController.state.value.queueVoiceIds.isEmpty())
+        assertPreserved()
+    }
+
+    @Test fun retainedAccessibilityCallbackCannotSeekAReplacementRecording() {
+        startA()
+        val oldSeek = progress("A").fetchSemanticsNode().config[SemanticsActions.SetProgress].action!!
+        click("B")
+        await { app.voicePlaybackController.state.value.currentVoiceId == b.id && app.voicePlaybackController.state.value.isPlaying }
+        compose.runOnIdle { oldSeek(.9f) }
+        assertEquals(b.id, app.voicePlaybackController.state.value.currentVoiceId)
+        assertTrue("Stale A callback must not seek B", position() < 3_000)
+        assertPreserved()
+    }
+
+    @Test fun enqueueAndCurrentRecordingRemovalKeepPausedQueuePaused() = runBlocking<Unit> {
+        startA()
+        app.voicePlaybackController.removeQueuedVoices(setOf(b.id))
+        click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        val paused = position()
+        app.voicePlaybackController.enqueueSequence(listOf(b))
+        await { app.voicePlaybackController.state.value.queueVoiceIds == listOf(a.id, b.id) }
+        assertFalse(app.voicePlaybackController.state.value.isPlaying)
+        assertTrue(kotlin.math.abs(position() - paused) < 100)
+        app.voicePlaybackController.removeQueuedVoices(setOf(a.id))
+        await { app.voicePlaybackController.state.value.currentVoiceId == b.id && duration() == 12_000L }
+        assertFalse(app.voicePlaybackController.state.value.isPlaying)
+        assertTrue(position() < 500)
+        click("B"); await { app.voicePlaybackController.state.value.isPlaying }
+        assertPreserved()
+    }
+
+    private fun controls(name: String) = compose.onAllNodes(
+        hasClickAction() and (hasContentDescription("语音 · Synthetic-$name", substring = true) or
+            hasContentDescription("语音消息，${if (name == "A") 1 else 2} 秒", substring = true)))
+    private fun click(name: String) = controls(name)[0].performClick()
+    private fun progress(name: String) = compose.onNodeWithContentDescription("语音播放进度 · Synthetic-$name")
+    private fun startA() { click("A"); await { app.voicePlaybackController.state.value.currentVoiceId == a.id &&
+        app.voicePlaybackController.state.value.isPlaying && position() >= 500L } }
+    private fun await(block: () -> Boolean) = compose.waitUntil(15_000, block)
+    private fun position(): Long { var value = 0L; compose.runOnUiThread { value = player.currentPosition }; return value }
+    private fun duration(): Long { var value = 0L; compose.runOnUiThread { value = player.duration }; return value }
+    private fun assertPreserved() = runBlocking {
+        assertEquals(message, app.chatRepository.getMessage(message.id, session.id))
+        assertEquals(listOf(a, b), app.voiceMessageRepository.listForMessage(session.id, message.id))
+        assertEquals(44 + 8_000 * 16, File(a.audioPath).length().toInt())
+        assertEquals(44 + 12_000 * 16, File(b.audioPath).length().toInt())
+        assertEquals(audioHashes, listOf(a, b).map { hash(File(it.audioPath)) })
+    }
+    private fun hash(file: File) = MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+    private fun voice(name: String, actualMs: Int, storedMs: Long, order: Long): GeneratedVoiceMessage {
+        val data = ByteBuffer.allocate(44 + actualMs * 16).order(ByteOrder.LITTLE_ENDIAN)
+        data.put("RIFF".toByteArray()).putInt(data.capacity() - 8).put("WAVEfmt ".toByteArray())
+            .putInt(16).putShort(1).putShort(1).putInt(8_000).putInt(16_000).putShort(2).putShort(16)
+            .put("data".toByteArray()).putInt(data.capacity() - 44)
+        while (data.hasRemaining()) data.putShort(0)
+        val file = File(root, "$name.wav").apply { writeBytes(data.array()) }
+        return GeneratedVoiceMessage(id = "${session.id}-$name", sessionId = session.id, messageId = message.id,
+            messageVersionId = MessageAlternativeVersionPolicy.activeVersionId(message), sourceOrder = order,
+            sourceSegmentKind = VoiceGenerationPolicy.WHOLE_MESSAGE_SOURCE_KIND, sourceSpeakerName = "",
+            sourceText = message.content, taggedText = message.content, characterId = "synthetic-$name",
+            characterName = "Synthetic-$name", voice = FishAudioVoiceBinding("synthetic", "Synthetic"),
+            fishModelId = "synthetic", audioPath = file.path, durationMs = storedMs, byteLength = file.length(),
+            createdAt = order + 1, updatedAt = order + 1)
+    }
+}
