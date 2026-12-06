@@ -19,7 +19,30 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     private val mutations = Mutex()
     private val scheduling = Any()
     private var deferred = false
-    init { synchronized(pins) { collectors[images.canonicalPath] = { scope.launch { collectSafely() }; Unit } } }
+    private var collectionRequested = false
+    private var collectionRunning = false
+    init { synchronized(pins) { collectors[images.canonicalPath] = ::requestCollection } }
+
+    /** Coalesce scans while retaining a trailing request for saves made during an active scan. */
+    private fun requestCollection() {
+        synchronized(scheduling) {
+            collectionRequested = true
+            if (collectionRunning) return
+            collectionRunning = true
+        }
+        scope.launch {
+            try {
+                while (synchronized(scheduling) {
+                    if (collectionRequested) { collectionRequested = false; true }
+                    else { collectionRunning = false; false }
+                }) collectSafely()
+            } catch (error: Throwable) {
+                val retry = synchronized(scheduling) { collectionRunning = false; collectionRequested }
+                if (retry) requestCollection()
+                throw error
+            }
+        }
+    }
 
     suspend fun <T> changing(oldAvatar: PlayerAvatar?, newAvatar: PlayerAvatar?, write: suspend () -> T): T {
         val oldPath = oldAvatar?.imagePath
@@ -37,7 +60,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
             return write()
         } finally {
             held.forEach(AutoCloseable::close)
-            withContext(NonCancellable) { collectSafely() }
+            requestCollection()
         }
     }
 
@@ -72,7 +95,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
             LocalDataMaintenance.blocked.first { !it }
             delay(50)
             synchronized(scheduling) { deferred = false }
-            collectSafely()
+            requestCollection()
         }
         Unit
     }

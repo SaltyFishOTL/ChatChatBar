@@ -39,7 +39,7 @@ Whole-app .cbbackup is independent; use chatbar-app-backup. Per-session archive 
 ## Bounded-Memory Invariants
 
 - Stream messages and RAG one record at a time; keep only a small repository batch in memory.
-- Stream original images/audio with a fixed buffer. For compressed images, decode and recycle one sampled bitmap at a time; animated GIF stays original.
+- Stream original images/audio with a fixed buffer. For compressed images, decode and recycle one sampled bitmap at a time; identify GIF87a/GIF89a with a bounded six-byte read and keep its bytes original, including imported/restored `.img` avatars. Static non-GIF images retain the normal compression path.
 - Never rebuild package media as Base64, a whole ZIP byte array, or one in-memory message list.
 - `SaveSlotImagePolicy.NONE` must not read image bytes. Preserve one omitted-image token per attachment so stored attachment indexes and metadata links survive restore; these tokens are not visible attachments.
 - Transform `ChatMessage.images` and matching `generatedImageMetadata.imagePath` together for every image policy.
