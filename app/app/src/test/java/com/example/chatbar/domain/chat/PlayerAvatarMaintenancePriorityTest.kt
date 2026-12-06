@@ -61,15 +61,16 @@ class PlayerAvatarMaintenancePriorityTest {
             withTimeout(30_000) { while (!earlier.isLocked) delay(10) }
             withTimeout(2_000) { saving.join() }
             // Introduced after the first scan snapshot, then superseded before maintenance starts.
-            late = image(root, "late"); kept = image(root, "kept")
-            settings.savePlayerSetting(original.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE, late.path)))
-            settings.savePlayerSetting(original.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE, kept.path)))
+            val lateImage = image(root, "late"); val keptImage = image(root, "kept")
+            late = lateImage; kept = keptImage
+            settings.savePlayerSetting(original.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE, lateImage.path)))
+            settings.savePlayerSetting(original.copy(playerAvatar=PlayerAvatar(PlayerAvatarSource.IMAGE, keptImage.path)))
             supervisorScope {
                 val maintenance = async(Dispatchers.IO) {
                     if (restore) LocalDataMaintenance.restoreSessionExclusively {
                         // Actual restore admission propagates ownership across IO suspension.
                         withContext(Dispatchers.IO) {
-                            assertEquals(kept.path, SettingsRepository(JsonFileStorage(ctx)).getPlayerSetting().playerAvatar!!.imagePath)
+                            assertEquals(keptImage.path, SettingsRepository(JsonFileStorage(ctx)).getPlayerSetting().playerAvatar!!.imagePath)
                         }
                         entered.complete(Unit); releaseMaintenance.await()
                     } else LocalDataMaintenance.acquire().use {
@@ -89,7 +90,7 @@ class PlayerAvatarMaintenancePriorityTest {
                     assertTrue(gate.isLocked)
                     assertTrue(LocalDataMaintenance.blocked.value)
                     repeat(5) { storage.playerAvatarMedia.collectSafely() }
-                    listOf(old, first, late, kept, shared).forEach { assertTrue(it.exists()) }
+                    listOf(old, first, lateImage, keptImage, shared).forEach { assertTrue(it.exists()) }
                     assertEquals("synthetic-shared", shared.readText())
                 } finally {
                     releaseMaintenance.complete(Unit)
@@ -105,10 +106,11 @@ class PlayerAvatarMaintenancePriorityTest {
                 flag(storage.playerAvatarMedia, "collectionRunning") || flag(storage.playerAvatarMedia, "deferred")) delay(10)
         }
         assertFalse(flag(storage.playerAvatarMedia, "collectionRequested"))
-        assertEquals("synthetic-kept", kept!!.readText())
+        val finalKept = requireNotNull(kept)
+        assertEquals("synthetic-kept", finalKept.readText())
         assertEquals("synthetic-shared", shared.readText())
         assertEquals(session, ChatRepository(JsonFileStorage(ctx)).getSession(session.id))
-        assertEquals(kept.path, SettingsRepository(JsonFileStorage(ctx)).getPlayerSetting().playerAvatar!!.imagePath)
+        assertEquals(finalKept.path, SettingsRepository(JsonFileStorage(ctx)).getPlayerSetting().playerAvatar!!.imagePath)
         assertFalse(LocalDataMaintenance.blocked.value)
     }
 }
