@@ -81,7 +81,8 @@ data class ModelConfig(
     val sourcePresetVersion: Int? = null,
     val createdAt: Long,
     val llmAccountId: String? = null,
-    val legacyLlmKeyMigrationComplete: Boolean = false
+    val legacyLlmKeyMigrationComplete: Boolean = false,
+    val requiresExplicitApiKey: Boolean = false
 ) {
     companion object {
         @OptIn(ExperimentalUuidApi::class)

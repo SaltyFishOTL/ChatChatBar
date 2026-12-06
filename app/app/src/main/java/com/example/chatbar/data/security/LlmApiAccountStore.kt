@@ -22,11 +22,11 @@ internal interface LlmApiAccountVault {
     fun write(connections: List<LlmApiConnection>)
 }
 
-/** Device-local credentials are excluded from both Android backup and portable ChatBar export. */
+/** Android backups exclude this vault; encrypted ChatBar backups transfer selected credentials. */
 internal class LlmApiAccountStore(
     context: Context,
     private val keyAlias: String = "chatbar_llm_api_accounts_v1",
-    filename: String = "llm_api_accounts_v1"
+    filename: String = FILE_NAME
 ) : LlmApiAccountVault {
     private val file = AtomicFile(File(context.noBackupFilesDir, filename))
 
@@ -97,9 +97,10 @@ internal class LlmApiAccountStore(
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-    private companion object {
-        const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val IV_BYTES = 12
+    companion object {
+        internal const val FILE_NAME = "llm_api_accounts_v1"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val IV_BYTES = 12
     }
 }

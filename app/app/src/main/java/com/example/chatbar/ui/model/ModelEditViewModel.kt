@@ -23,14 +23,17 @@ import kotlinx.coroutines.CancellationException
 import com.example.chatbar.domain.model.GeminiOpenAiEndpoint
 import com.example.chatbar.domain.model.ModelDiscoveryService
 import com.example.chatbar.domain.model.canonicalLlmApiEndpoint
+import com.example.chatbar.domain.model.hasConfiguredAuthentication
 import com.example.chatbar.data.local.entity.LlmApiAccount
 
 /**
  * 大模型连接设置编辑器 ViewModel
  */
 class ModelEditViewModel(private val modelId: String?) : ViewModel() {
+    private val draftId = modelId ?: java.util.UUID.randomUUID().toString()
     private val modelRepository = ChatBarApp.instance.modelRepository
     private val llmAccounts = ChatBarApp.instance.llmApiAccountRepository
+    private val modelResolver = ChatBarApp.instance.effectiveModelResolver
     val apiAccounts = llmAccounts.accounts
 
     private val _modelConfig = MutableStateFlow<ModelConfig?>(null)
@@ -63,13 +66,17 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
     var modelName by mutableStateOf("")
     var llmAccountId by mutableStateOf<String?>(null)
         private set
-    var accountSaveError by mutableStateOf<String?>(null)
-        private set
-    var savingModel by mutableStateOf(false)
-        private set
     var templateType by mutableStateOf(ModelTemplate.OPENAI)
     var isMultimodal by mutableStateOf(false)
+    var selectableForChat by mutableStateOf(true)
     var visionModelId by mutableStateOf<String?>(null)
+        private set
+    var stagedVisionModel by mutableStateOf<ModelConfig?>(null)
+        private set
+    var isSaving by mutableStateOf(false)
+        private set
+    var saveError by mutableStateOf<String?>(null)
+        private set
     var formatPromptPosition by mutableStateOf(FormatPromptPosition.BOTH)
     val customParamsMap = mutableStateMapOf<String, ParamValue>()
 
@@ -92,7 +99,7 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
         llmAccountId = account?.id
         apiKey = ""
         if (account != null) baseUrl = account.baseUrl
-        accountSaveError = null
+        saveError = null
     }
 
     private fun invalidateModelDiscovery() {
@@ -115,21 +122,21 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
         modelDiscoveryError = null
         showModelPicker = true
         val generation = discoveryGeneration
-        val accountId = llmAccountId
-        val url = baseUrl.trim()
-        val key = apiKey
+        val draft = draftModel()
         isDiscoveringModels = true
         discoveryJob = viewModelScope.launch {
             try {
                 val settings = ChatBarApp.instance.settingsRepository.getAppSettings()
-                val connection = accountId?.let {
-                    llmAccounts.connection(it)?.takeIf { connection ->
-                        canonicalLlmApiEndpoint(url) == connection.account.baseUrl
-                    } ?: throw IllegalArgumentException("当前模型的对话 API 账户不可用，请重新选择")
+                val connection = modelResolver.resolveChatConnection(draft, settings)
+                require(draft.llmAccountId == null || connection.baseUrl.isNotBlank()) {
+                    "当前模型的对话 API 账户不可用，请重新选择"
+                }
+                require(!draft.requiresExplicitApiKey || connection.hasConfiguredAuthentication(settings)) {
+                    "请配置可用账户或填写此接口的 API Key"
                 }
                 val ids = discoveryService.fetch(
-                    connection?.account?.baseUrl ?: url,
-                    connection?.apiKey ?: ChatBarApp.instance.effectiveModelResolver.unboundLlmApiKey(key, url, settings),
+                    connection.baseUrl,
+                    connection.apiKey,
                     settings.allowCleartextModelApi
                 )
                 if (generation == discoveryGeneration) {
@@ -154,6 +161,16 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
         showModelPicker = false
     }
 
+    fun selectVisionModel(id: String?) {
+        visionModelId = id
+        saveError = null
+    }
+
+    fun stageVisionModel(model: ModelConfig) {
+        stagedVisionModel = model
+        selectVisionModel(model.id)
+    }
+
     init {
         loadModelConfig()
     }
@@ -171,6 +188,7 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
                     modelName = config.modelName
                     templateType = config.templateType
                     isMultimodal = config.isMultimodal
+                    selectableForChat = config.selectableForChat
                     visionModelId = config.visionModelId
                     formatPromptPosition = config.formatPromptPosition
                     customParamsMap.putAll(config.customParams)
@@ -218,50 +236,59 @@ class ModelEditViewModel(private val modelId: String?) : ViewModel() {
      * 保存模型配置
      */
     fun saveModelConfig(onSuccess: () -> Unit) {
-        if (savingModel || displayName.isBlank() || baseUrl.isBlank() || modelName.isBlank()) return
-        accountSaveError = null
-        savingModel = true
-        val config = run {
-            val now = System.currentTimeMillis()
-            _modelConfig.value?.copy(
-                displayName = displayName,
-                baseUrl = baseUrl,
-                apiKey = apiKey.trim().takeIf { llmAccountId == null }.orEmpty(),
-                llmAccountId = llmAccountId,
-                modelName = modelName,
-                templateType = templateType,
-                isMultimodal = isMultimodal,
-                visionModelId = visionModelId.takeIf { !isMultimodal },
-                formatPromptPosition = formatPromptPosition,
-                customParams = customParamsMap.toMap()
-            ) ?: ModelConfig(
-                id = modelId ?: java.util.UUID.randomUUID().toString(),
-                displayName = displayName,
-                baseUrl = baseUrl,
-                apiKey = apiKey.trim().takeIf { llmAccountId == null }.orEmpty(),
-                llmAccountId = llmAccountId,
-                modelName = modelName,
-                templateType = templateType,
-                isMultimodal = isMultimodal,
-                visionModelId = visionModelId.takeIf { !isMultimodal },
-                formatPromptPosition = formatPromptPosition,
-                customParams = customParamsMap.toMap(),
-                createdAt = now
-            )
-        }
+        if (isSaving || displayName.isBlank() || baseUrl.isBlank() || modelName.isBlank()) return
+        isSaving = true
+        saveError = null
+        val original = _modelConfig.value
+        val config = draftModel()
+        val staged = stagedVisionModel?.takeIf { it.id == config.visionModelId }
         viewModelScope.launch {
             try {
-                modelRepository.saveModel(config)
+                if (staged != null) {
+                    modelRepository.saveModelWithVision(config, staged)
+                } else {
+                    val expectedVision = if (config.visionModelId != null && config.visionModelId != original?.visionModelId) {
+                        val saved = modelRepository.getModel(config.visionModelId)
+                            ?: throw IllegalArgumentException("已保存的视觉模型不存在，请重新选择")
+                        val settings = ChatBarApp.instance.settingsRepository.getAppSettings()
+                        require(modelResolver.boundVisionModel(saved.id, settings) != null) {
+                            "请先给所选视觉模型填写它自己的 API Key，或使用图片解析模型的添加入口"
+                        }
+                        saved
+                    } else null
+                    modelRepository.saveModel(config, expectedVision)
+                }
                 onSuccess()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: IllegalArgumentException) {
-                accountSaveError = error.message ?: "模型配置无效"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                saveError = e.message ?: "模型配置无法保存"
             } catch (_: Exception) {
-                accountSaveError = "保存模型或对话 API 账户失败，请重试"
+                saveError = "保存模型失败，请重试"
             } finally {
-                savingModel = false
+                isSaving = false
             }
         }
     }
+
+    private fun draftModel(): ModelConfig = (_modelConfig.value ?: ModelConfig(
+        id = draftId,
+        displayName = displayName,
+        baseUrl = baseUrl,
+        apiKey = "",
+        modelName = modelName,
+        createdAt = System.currentTimeMillis()
+    )).copy(
+        displayName = displayName,
+        baseUrl = baseUrl,
+        apiKey = apiKey.trim().takeIf { llmAccountId == null }.orEmpty(),
+        llmAccountId = llmAccountId,
+        modelName = modelName,
+        templateType = templateType,
+        isMultimodal = isMultimodal,
+        selectableForChat = selectableForChat,
+        visionModelId = visionModelId.takeIf { !isMultimodal },
+        formatPromptPosition = formatPromptPosition,
+        customParams = customParamsMap.toMap()
+    )
 }

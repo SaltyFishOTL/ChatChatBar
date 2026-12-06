@@ -18,6 +18,8 @@ data class SaveSlot(
     val description: String? = null,
     val playerName: String? = null,
     val playerSetting: String? = null,
+    val playerAvatar: PlayerAvatar? = null,
+    val playerImageProfile: PlayerImageProfile? = null,
     val supplementarySetting: String? = null,
     val modelId: String? = null,
     val imageModelId: String? = null,

@@ -74,4 +74,35 @@ class AiRequestLogTest {
         assertFalse(clean.contains("aW1hZ2U="))
         assertTrue(clean.contains("<omitted>"))
     }
+
+    @Test
+    fun indexedToolDeltasRedactOnlyTheMatchingStreamAndPreserveAnUnmatchedSuffix() {
+        val session = "tool-credential-fixture"
+        val id = DebugLogManager.startRequest(
+            session, "fixture", "https://example.test", "{}", "", emptyList(),
+            secrets = listOf("sample-token-value"), streamingResponse = true
+        )
+        try {
+            DebugLogManager.appendResponseChunk(
+                id, """{"choices":[{"delta":{"tool_calls":[{"index":7,"function":{"arguments":"start sample-token"}}]}}]}""",
+                "pending sample-token"
+            )
+            val live = DebugLogManager.logs.value.single { it.id == id }
+            assertEquals("pending ", live.rawAiOutputText)
+            assertFalse(live.rawSseOutputText.contains("sample-token"))
+            DebugLogManager.appendResponseChunk(
+                id, """{"choices":[{"delta":{"tool_calls":[{"index":4,"function":{"arguments":"safe"}},{"index":7,"function":{"arguments":"-value end"}}]}}]}"""
+            )
+            DebugLogManager.completeRequest(id)
+            val finished = DebugLogManager.logs.value.single { it.id == id }
+            assertEquals("pending sample-token", finished.rawAiOutputText)
+            assertTrue(finished.rawSseOutputText.contains("start <redacted>"))
+            assertTrue(finished.rawSseOutputText.contains("safe"))
+            assertTrue(finished.rawSseOutputText.contains(" end"))
+            assertFalse(finished.rawSseOutputText.contains("sample-token"))
+            assertFalse(finished.rawSseOutputText.contains("-value"))
+        } finally {
+            DebugLogManager.clearLogs(session)
+        }
+    }
 }

@@ -5,6 +5,8 @@ import java.util.UUID
 
 /** Typed namespaces avoid confusing equal IDs belonging to different stores. */
 internal class BackupMergeIdentity(private val copy: Boolean) {
+    private var importedPlayerReferenceCards: Set<String>? = null
+    fun setImportedPlayerReferenceCards(ids: Set<String>) { importedPlayerReferenceCards = ids }
     private val messagePrefix = UUID.randomUUID().toString()
     private val ids = mutableMapOf<Pair<String, String>, String>()
     fun bind(type: String, old: String, target: String) { ids[space(type) to old] = target }
@@ -102,6 +104,17 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
 
     fun string(record: BackupMergeRecord, text: String, fields: List<String>): String {
         val type = fieldSpace(record, fields) ?: return text
+        // A player-only import must not invent a new card/person pair with no imported owner.
+        // Keep both original IDs together; the UI still validates them against the current card.
+        val reference = fields.dropLast(1)
+        if (reference.size >= 2 && reference.last() == "character" &&
+            reference[reference.lastIndex - 1] in setOf("playerAvatar", "playerImageProfile") &&
+            fields.last() in setOf("characterCardId", "characterId")
+        ) {
+            val importedCards = importedPlayerReferenceCards
+            val cardId = record.text((reference + "characterCardId").joinToString("."))
+            if (importedCards != null && cardId !in importedCards) return text
+        }
         if (fields == listOf("metadata", "messageIds") || fields.lastOrNull() == ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS) {
             return text.split(',').joinToString(",") { value(type, it) }
         }

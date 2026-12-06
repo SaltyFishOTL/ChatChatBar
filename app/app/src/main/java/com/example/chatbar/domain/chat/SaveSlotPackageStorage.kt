@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import com.example.chatbar.data.local.entity.ChatMessage
 import com.example.chatbar.data.local.entity.GeneratedVoiceMessage
 import com.example.chatbar.data.local.entity.MessageRole
+import com.example.chatbar.data.local.entity.PlayerAvatarSource
 import com.example.chatbar.data.local.entity.SaveSlot
 import com.example.chatbar.data.local.entity.SaveSlotImagePolicy
 import com.example.chatbar.data.local.entity.SaveSlotPackageRef
@@ -144,6 +145,9 @@ class SaveSlotPackageStorage(private val context: Context) {
                 validateImageRef(reference)
                 imageCount++
             }
+            slot.playerAvatar?.imagePath?.let { reference ->
+                validateImageRef(reference)
+            }
             require(imageCount == packageRef.imageCount) {
                 "存档图片数量不完整：$imageCount/${packageRef.imageCount}"
             }
@@ -250,6 +254,11 @@ class SaveSlotPackageStorage(private val context: Context) {
             val reference = slot.chatBackground ?: return null
             return materializeImage(reference)
         }
+
+        suspend fun materializePlayerAvatar(): com.example.chatbar.data.local.entity.PlayerAvatar? =
+            slot.playerAvatar?.let { avatar ->
+                avatar.copy(imagePath = avatar.imagePath?.let { materializeImage(it) })
+            }
 
         fun cleanupCreatedFiles(fishAudioStorage: FishAudioStorage) {
             createdImages.forEach { path -> runCatching { File(path).delete() } }
@@ -361,8 +370,10 @@ class SaveSlotPackageStorage(private val context: Context) {
             var ragCount = 0
             var audioCount = 0
 
-            fun packageImage(path: String): String {
-                imageCount++
+            fun packageImage(path: String, countedConversationReference: Boolean = true): String {
+                // v8 imageCount counts message/background references. Optional settings media
+                // must not make a reader that ignores new settings reject the old contract.
+                if (countedConversationReference) imageCount++
                 if (path.startsWith(OMITTED_SAVE_SLOT_IMAGE_PREFIX)) return path
                 imageResourceByPath[path]?.let { resourceId ->
                     return when (imagePolicy) {
@@ -389,17 +400,24 @@ class SaveSlotPackageStorage(private val context: Context) {
                 return SAVE_SLOT_IMAGE_PREFIX + resourceId
             }
 
-            val packagedBackground = baseSlot.chatBackground
-                ?.takeIf(String::isNotBlank)
-                ?.let { path ->
-                    if (imagePolicy == SaveSlotImagePolicy.NONE) {
-                        null
-                    } else {
-                        packageImage(path)
-                    }
-                }
-
+            val avatarPath = baseSlot.playerAvatar?.imagePath.takeUnless { imagePolicy == SaveSlotImagePolicy.NONE }
+            val heldAvatar = PlayerAvatarMediaRetention.hold(File(context.filesDir, "images"), avatarPath)
+            var published = false
             try {
+                val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
+                    avatar.copy(imagePath = avatarPath?.takeIf(String::isNotBlank)?.let { path ->
+                        val file = File(path)
+                        if (avatar.source != PlayerAvatarSource.IMAGE && file.isAbsolute && Files.notExists(file.toPath())) {
+                            null
+                        } else {
+                            packageImage(path, countedConversationReference = false)
+                        }
+                    })
+                }
+                val packagedBackground = baseSlot.chatBackground
+                    ?.takeIf { it.isNotBlank() && imagePolicy != SaveSlotImagePolicy.NONE }
+                    ?.let { packageImage(it) }
+
                 ZipOutputStream(tempFile.outputStream().buffered()).use { zip ->
                     zip.setLevel(Deflater.BEST_SPEED)
                     zip.putNextEntry(ZipEntry(MESSAGES_ENTRY))
@@ -496,6 +514,7 @@ class SaveSlotPackageStorage(private val context: Context) {
                     val manifest = baseSlot.copy(
                         schemaVersion = SCHEMA_VERSION,
                         chatBackground = packagedBackground,
+                        playerAvatar = packagedAvatar,
                         messages = emptyList(),
                         imageResources = emptyMap(),
                         voiceMessages = emptyList(),
@@ -511,12 +530,15 @@ class SaveSlotPackageStorage(private val context: Context) {
                 }
                 require(tempFile.length() > 0L) { "存档包为空" }
                 moveReplacing(tempFile, finalFile)
+                published = true
                 val manifest = readManifest(finalFile)
                 manifest.copy(packageRef = manifest.packageRef?.copy(byteLength = finalFile.length()))
             } catch (error: Throwable) {
                 tempFile.delete()
-                finalFile.delete()
+                if (published) finalFile.delete()
                 throw error
+            } finally {
+                heldAvatar.close()
             }
         }
     }

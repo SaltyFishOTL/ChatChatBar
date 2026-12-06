@@ -17,6 +17,7 @@ import java.io.File
 internal fun SessionSettingsContent(
     browser: SettingsBrowserState, active: Boolean,
     modelId: String?, onModel: (String?) -> Unit, defaultModelId: String?, models: List<ModelConfig>,
+    hiddenModelNames: Map<String, String>,
     imageModelId: String?, onImageModel: (String?) -> Unit, defaultImageModelId: String?,
     novelAiImageModel: NovelAiImageModel?, onNovelAiImageModel: (NovelAiImageModel?) -> Unit,
     inheritedNovelAiImageModel: NovelAiImageModel, novelAiFromCharacter: Boolean,
@@ -42,11 +43,17 @@ internal fun SessionSettingsContent(
     participation: List<SessionCharacterParticipation> = emptyList(),
     onPersonEnabled: (String, Boolean) -> Unit = { _, _ -> },
     autoPauseAbsentPeople: Boolean = false,
-    onRebindCharacter: () -> Unit = {}
+    onRebindCharacter: () -> Unit = {},
+    playerAvatar: PlayerAvatar? = null, onPlayerAvatar: (PlayerAvatar?) -> Unit = {},
+    playerImageProfile: PlayerImageProfile? = null, onPlayerImageProfile: (PlayerImageProfile?) -> Unit = {},
+    playerEditorKey: String = "",
+    playerAvatarResources: com.example.chatbar.domain.chat.PlayerAvatarDraftResources,
 ) {
     var showWorldBooks by remember { mutableStateOf(false) }
     val modelOptions = models.map { SessionOption(it.id, it.displayName) }
-    val modelName = models.firstOrNull { it.id == (modelId ?: defaultModelId) }?.displayName ?: "未配置或不可用"
+    val currentModelId = modelId ?: defaultModelId
+    val modelName = models.firstOrNull { it.id == currentModelId }?.displayName
+        ?: currentModelId?.let(hiddenModelNames::get) ?: "未配置或不可用"
     val categories = listOf(
         SettingsCategory("reply", "对话与回复", "$modelName · $length 字"),
         SettingsCategory("world", "补充设定与世界书", "继承 ${inheritedWorldBookIds.size} 本 · 额外 ${extraWorldBookIds.size} 本世界书"),
@@ -80,7 +87,7 @@ internal fun SessionSettingsContent(
             }
         } else null,
         SettingsEntry("model", "reply", "会话对话模型", "默认对话模型 API") {
-            InheritedSelect("会话对话模型", modelId, defaultModelId, modelOptions, onModel)
+            InheritedSelect("会话对话模型", modelId, defaultModelId, modelOptions, onModel, hiddenModelNames)
         },
         SettingsEntry("format", "reply", "格式卡") {
             InheritedSelect("格式卡", formatId, defaultFormatId, formats.map { SessionOption(it.id, it.name) }, onFormat)
@@ -104,6 +111,12 @@ internal fun SessionSettingsContent(
                 CbInput(playerName, onPlayerName, placeholder = "留空跟随全局")
             }
         },
+        SettingsEntry("player-visual", "player", "玩家头像与生图外貌", "头像 外貌 Prompt 人物绑定") {
+            com.example.chatbar.ui.components.PlayerConfigurationFields(
+                playerAvatar, onPlayerAvatar, playerImageProfile, onPlayerImageProfile,
+                listOfNotNull(peopleCard), allowInherit = true, ownerKey = playerEditorKey, avatarResources = playerAvatarResources,
+            )
+        },
         SettingsEntry("persona", "player", "玩家设定", "玩家设定覆盖") {
             SettingsTextSummary(if (playerSetting.isBlank()) "玩家设定 · 跟随全局" else "玩家设定 · 本会话已指定",
                 playerSetting.ifBlank { inheritedPlayerSetting }) { openFullscreen("玩家设定", playerSetting, onPlayerSetting) }
@@ -124,7 +137,7 @@ internal fun SessionSettingsContent(
             }
         },
         SettingsEntry("image-prompt-model", "images", "图片提示词设计模型", "默认生图模型 图片 Prompt") {
-            InheritedSelect("图片提示词设计模型", imageModelId, defaultImageModelId, modelOptions, onImageModel)
+            InheritedSelect("图片提示词设计模型", imageModelId, defaultImageModelId, modelOptions, onImageModel, hiddenModelNames)
         },
         SettingsEntry("novel-model", "images", "NovelAI 生图模型") {
             val options = listOf<NovelAiImageModel?>(null) + NovelAiImageModel.entries
@@ -185,11 +198,21 @@ private fun SettingsTextSummary(title: String, value: String, onEdit: () -> Unit
 private data class SessionOption(val id: String?, val title: String)
 
 @Composable
-private fun InheritedSelect(title: String, selectedId: String?, defaultId: String?, options: List<SessionOption>, onSelect: (String?) -> Unit) {
-    val defaultName = options.firstOrNull { it.id == defaultId }?.title ?: if (defaultId == null) "未设置" else "默认项不可用"
-    val missing = selectedId != null && options.none { it.id == selectedId }
+private fun InheritedSelect(
+    title: String, selectedId: String?, defaultId: String?, options: List<SessionOption>,
+    onSelect: (String?) -> Unit, hiddenModelNames: Map<String, String> = emptyMap()
+) {
+    val defaultName = options.firstOrNull { it.id == defaultId }?.title
+        ?: defaultId?.let(hiddenModelNames::get) ?: if (defaultId == null) "未设置" else "默认项不可用"
+    val hiddenName = selectedId?.let(hiddenModelNames::get)
+    val missing = selectedId != null && hiddenName == null && options.none { it.id == selectedId }
+    val savedOption = when {
+        hiddenName != null -> SessionOption(selectedId, "$hiddenName · 已隐藏")
+        missing -> SessionOption(selectedId, "原选择不可用")
+        else -> null
+    }
     val all = listOf(SessionOption(null, "跟随全局 · $defaultName")) +
-        (if (missing) listOf(SessionOption(selectedId, "原选择不可用")) else emptyList()) + options
+        listOfNotNull(savedOption) + options
     CbField(title, description = if (missing) "原选择不可用；实际使用由当前模型配置规则决定，原选择仍保留。" else if (selectedId == null) "跟随全局" else "本会话已指定") {
         CbSelect(all.first { it.id == selectedId }, all, { it.title }, { onSelect(it.id) })
     }

@@ -56,7 +56,8 @@ data class ChatLongScreenshotRequest(
     val assistantSegmentedBubblesEnabled: Boolean = true,
     val voicePlacementsByMessage: Map<String, List<VoiceMessagePlacement>> = emptyMap(),
     val selectedBlockIds: Set<String> = emptySet(),
-    val statusBlockExpansionOverrides: Map<String, Boolean> = emptyMap()
+    val statusBlockExpansionOverrides: Map<String, Boolean> = emptyMap(),
+    val playerAvatarPath: String? = null,
 )
 
 const val CHAT_LONG_SCREENSHOT_SELECTION_HEIGHT_LIMIT_PX = 32_000
@@ -65,23 +66,25 @@ suspend fun measureChatLongScreenshotHeight(
     context: Context,
     request: ChatLongScreenshotRequest
 ): Int = withContext(Dispatchers.Main) {
-    if (request.messages.isEmpty()) return@withContext 0
-    val widthPx = request.widthPx.coerceAtLeast(320)
-    val activity = context.findActivity() ?: error("无法获取当前窗口")
-    val root = activity.window.decorView as? ViewGroup ?: error("无法获取当前窗口")
-    val composeView = createLongScreenshotComposeView(activity, request.copy(widthPx = widthPx))
-    root.addView(
-        composeView,
-        ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
-    )
-    try {
-        delay(120)
-        measureLongScreenshotView(composeView, widthPx)
-        delay(80)
-        measureLongScreenshotView(composeView, widthPx)
-        composeView.measuredHeight
-    } finally {
-        root.removeView(composeView)
+    withPlayerAvatarResource(context, request) {
+        if (request.messages.isEmpty()) return@withPlayerAvatarResource 0
+        val widthPx = request.widthPx.coerceAtLeast(320)
+        val activity = context.findActivity() ?: error("无法获取当前窗口")
+        val root = activity.window.decorView as? ViewGroup ?: error("无法获取当前窗口")
+        val composeView = createLongScreenshotComposeView(activity, request.copy(widthPx = widthPx))
+        root.addView(
+            composeView,
+            ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        try {
+            delay(120)
+            measureLongScreenshotView(composeView, widthPx)
+            delay(80)
+            measureLongScreenshotView(composeView, widthPx)
+            composeView.measuredHeight
+        } finally {
+            root.removeView(composeView)
+        }
     }
 }
 
@@ -89,31 +92,38 @@ suspend fun renderChatLongScreenshot(
     context: Context,
     request: ChatLongScreenshotRequest
 ): File = withContext(Dispatchers.Main) {
-    require(request.messages.isNotEmpty()) { "请选择至少一条消息" }
-    val widthPx = request.widthPx.coerceAtLeast(320)
-    val activity = context.findActivity() ?: error("无法获取当前窗口")
-    val root = activity.window.decorView as? ViewGroup ?: error("无法获取当前窗口")
-    val composeView = createLongScreenshotComposeView(activity, request.copy(widthPx = widthPx))
-    root.addView(
-        composeView,
-        ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
-    )
-    try {
-        delay(120)
-        measureLongScreenshotView(composeView, widthPx)
-        delay(80)
-        measureLongScreenshotView(composeView, widthPx)
-        val height = composeView.measuredHeight
-        val renderPlan = createLongScreenshotRenderPlan(widthPx, height)
-        val bitmap = drawLongScreenshotBitmap(composeView, renderPlan)
+    withPlayerAvatarResource(context, request) {
+        require(request.messages.isNotEmpty()) { "请选择至少一条消息" }
+        val widthPx = request.widthPx.coerceAtLeast(320)
+        val activity = context.findActivity() ?: error("无法获取当前窗口")
+        val root = activity.window.decorView as? ViewGroup ?: error("无法获取当前窗口")
+        val composeView = createLongScreenshotComposeView(activity, request.copy(widthPx = widthPx))
+        root.addView(
+            composeView,
+            ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         try {
-            writeLongScreenshotBitmap(context, request.fileName, bitmap)
+            delay(120)
+            measureLongScreenshotView(composeView, widthPx)
+            delay(80)
+            measureLongScreenshotView(composeView, widthPx)
+            val height = composeView.measuredHeight
+            val renderPlan = createLongScreenshotRenderPlan(widthPx, height)
+            val bitmap = drawLongScreenshotBitmap(composeView, renderPlan)
+            try {
+                writeLongScreenshotBitmap(context, request.fileName, bitmap)
+            } finally {
+                bitmap.recycle()
+            }
         } finally {
-            bitmap.recycle()
+            root.removeView(composeView)
         }
-    } finally {
-        root.removeView(composeView)
     }
+}
+
+private suspend fun <T> withPlayerAvatarResource(context: Context, request: ChatLongScreenshotRequest, block: suspend () -> T): T {
+    val held = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.hold(File(context.filesDir, "images"), request.playerAvatarPath)
+    return try { block() } finally { held.close() }
 }
 
 private fun createLongScreenshotComposeView(
@@ -168,6 +178,7 @@ private fun ChatLongScreenshotContent(request: ChatLongScreenshotRequest) {
             request.messages.forEach { message ->
                 ChatBubble(
                     message = message,
+                    playerAvatarPath = request.playerAvatarPath,
                     fontScale = request.fontScale,
                     renderPlayerName = request.playerName,
                     renderBotName = request.botName,

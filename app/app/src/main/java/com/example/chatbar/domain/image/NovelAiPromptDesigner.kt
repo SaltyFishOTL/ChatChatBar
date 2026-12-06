@@ -33,7 +33,8 @@ data class DesignedImagePrompt(
     val baseCaption: String = "",
     val scenePrompt: String = "",
     val sizePreset: String = NovelAiImageSizePreset.PORTRAIT.name,
-    val characters: List<DesignedCharacterPrompt> = emptyList()
+    val characters: List<DesignedCharacterPrompt> = emptyList(),
+    val playerInScene: Boolean? = null,
 ) {
     val effectiveBaseCaption: String get() = baseCaption.ifBlank { scenePrompt }
 }
@@ -42,7 +43,9 @@ data class DesignedImagePrompt(
 data class DesignedCharacterPrompt(
     val caption: String = "",
     val adjustment: String = "",
-    val center: DesignedCharacterCenter? = null
+    val center: DesignedCharacterCenter? = null,
+    val sourceId: String? = null,
+    @kotlinx.serialization.Transient val negativePrompt: String = "",
 ) {
     val effectiveCaption: String get() = caption.ifBlank { adjustment }
 }
@@ -117,6 +120,7 @@ class NovelAiPromptDesigner(
         finalPromptRequirement: String = "",
         targetImageModel: NovelAiImageModel = NovelAiImageModel.V4_5_FULL,
         naturalLanguageMode: Boolean = false,
+        playerIdentity: PlayerImageIdentity? = null,
         onDelta: (String) -> Unit = {}
     ): NovelAiPromptPlan = withAiTaskRun() {
         require(!naturalLanguageMode || targetImageModel == NovelAiImageModel.V5_FULL) {
@@ -127,7 +131,8 @@ class NovelAiPromptDesigner(
         val botName = card.effectiveBotName
         val structured = card.editMode == CharacterEditMode.STRUCTURED
         val characterPrompts = if (structured) {
-            card.characters.map { baseCharacterName(it.name) to it.imagePrompt.trim() }
+            card.characters.filter { it.id != playerIdentity?.boundCharacterId }
+                .map { baseCharacterName(it.name) to it.imagePrompt.trim() }
         } else {
             emptyList()
         }
@@ -160,8 +165,15 @@ class NovelAiPromptDesigner(
             botName = botName,
             onProgress = progress::updatePrelude
         )
+        val identitySystem = playerIdentity?.let {
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
+        }
+        val identityMessages = if (identitySystem == null) requestMessages else requestMessages.toMutableList().apply {
+            add(indexOfLast { it.role == "user" }.coerceAtLeast(0), ChatApiMessage.text("system",
+                identitySystem))
+        }
         val finalRequestMessages = withResearchEvidence(
-            requestMessages,
+            identityMessages,
             research.evidence,
             research.codexEvidence,
             research.sceneDescription,
@@ -179,13 +191,15 @@ class NovelAiPromptDesigner(
             model = model,
             onContentDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
             onReasoningDelta = {},
-            repairSystemPrompt = if (naturalLanguageMode) {
+            repairSystemPrompt = (if (naturalLanguageMode) {
                 PromptTemplates.NOVELAI_IMAGE_NATURAL_LANGUAGE_PROMPT_REPAIR_SYSTEM_V5
             } else {
                 PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
-            }
+            }) + identitySystem?.let { "\n\n$it" }.orEmpty()
         )
-        return@withAiTaskRun convert(card, if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt)
+        val processed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt
+        return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
+            PlayerImageIdentityPolicy.apply(processed, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS))
     }
 
     suspend fun designForCharacterCard(
@@ -898,6 +912,7 @@ class NovelAiPromptDesigner(
                 selected.effectiveCaption.trim().takeIf(String::isNotBlank)?.let {
                     NovelAiCharacterCaption(
                         prompt = it,
+                        negativePrompt = selected.negativePrompt,
                         center = selected.center?.normalized()
                             ?: fallbackCenter(index, characters.size)
                     )

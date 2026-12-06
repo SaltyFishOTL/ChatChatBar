@@ -26,6 +26,9 @@ Whole-app .cbbackup is independent; use chatbar-app-backup. Per-session archive 
 
 ## Package Contract
 
+- `playerAvatar` and `playerImageProfile` preserve session overrides. Hold the source avatar against retirement while writing its package bytes; validate its reference separately from the v8 message/background `imageCount`. Materialize it inside the restore transaction. NONE image policy and a missing inactive local image omit the image while keeping the source and character reference. Missing active images fail image-inclusive saves. Session copy and pre-rebind snapshots share this package policy.
+- SaveSlot save/delete also settle registered player-avatar retirement candidates. An inline local image reference retains the original until its last owner is removed; packaged media remains independent. Do not deserialize legacy archive bodies just to discover cleanup candidates: retain through the existing streaming resource scan.
+
 - Schema 8 uses a ZIP `.cbsave`: `manifest.json`, line-delimited `messages.jsonl`, `rag.jsonl`, optional `voices.jsonl` and `voice_anchors.jsonl`, and media beneath `media/images/` or `media/audio/`. Voice anchors carry the exact written reply layout and are keyed by the archived session, message, and stable version. Importing into another session changes the outer owner and rebinds archived layout during restore. `.cbbackup` merge remaps both message and voice-anchor owners inside the package.
 - Keep manifest lists empty for v8; `SaveSlotPackageRef` owns counts and package metadata. Old schema 1–7 remains inline JSON and decode-compatible.
 - Summary listing must parse only lightweight top-level fields. Do not deserialize old Base64 media to show the SaveSlot list or export an unchanged legacy archive.

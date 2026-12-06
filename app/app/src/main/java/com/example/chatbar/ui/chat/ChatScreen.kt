@@ -694,6 +694,8 @@ fun ChatScreen(
     fun screenshotMessages(ids: Set<String>): List<ChatMessage> =
         orderedChatScreenshotMessages(messages, ids, assistantSegmentedBubblesEnabled)
 
+    val resolvedPlayerAvatarPath = com.example.chatbar.domain.chat.PlayerConfigurationPolicy.avatar(session, playerSetting, characterCard)
+
     suspend fun measureScreenshotHeight(ids: Set<String>): Int {
         val screenshotMessages = screenshotMessages(ids)
         if (screenshotMessages.isEmpty()) return 0
@@ -706,6 +708,7 @@ fun ChatScreen(
                 widthPx = screenshotWidthPx(),
                 fontScale = bubbleFontScale,
                 fileName = "measure.png",
+                playerAvatarPath = resolvedPlayerAvatarPath,
                 playerName = renderPlayerName,
                 botName = renderBotName,
                 botAvatarPath = botAvatarPath,
@@ -828,6 +831,7 @@ fun ChatScreen(
         val widthPx = screenshotWidthPx()
         val fileName = buildChatScreenshotFileName(renderedTitle)
         scope.launch {
+            val heldAvatar = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.hold(java.io.File(context.filesDir, "images"), resolvedPlayerAvatarPath)
             screenshotGenerating = true
             try {
                 val measuredHeight = measureScreenshotHeight(selectedScreenshotBlockIds)
@@ -845,6 +849,7 @@ fun ChatScreen(
                         widthPx = widthPx,
                         fontScale = bubbleFontScale,
                         fileName = fileName,
+                        playerAvatarPath = resolvedPlayerAvatarPath,
                         playerName = renderPlayerName,
                         botName = renderBotName,
                         botAvatarPath = botAvatarPath,
@@ -861,6 +866,7 @@ fun ChatScreen(
                 if (error is CancellationException) throw error
                 Toast.makeText(context, "长截图生成失败: ${error.message}", Toast.LENGTH_SHORT).show()
             } finally {
+                heldAvatar.close()
                 screenshotGenerating = false
             }
         }
@@ -902,6 +908,7 @@ fun ChatScreen(
         backgroundPath,
         bubbleFontScale,
         renderPlayerName,
+        resolvedPlayerAvatarPath,
         renderBotName,
         botAvatarPath,
         characterAvatars,
@@ -1229,6 +1236,7 @@ fun ChatScreen(
                     val screenshotSelectionEnabled = selectedScreenshotBlockCount > 0 ||
                         (!screenshotHeightMeasuring && !screenshotHeightLimitReached)
                     ChatBubble(
+                        playerAvatarPath = resolvedPlayerAvatarPath,
                         message = displayedMessage,
                         fontScale = bubbleFontScale,
                         renderPlayerName = renderPlayerName,

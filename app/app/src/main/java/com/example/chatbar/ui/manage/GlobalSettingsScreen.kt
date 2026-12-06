@@ -127,6 +127,9 @@ internal fun GlobalSettingsScreen(
 ) {
     var playerName by rememberSettingDraft(player.playerName)
     var persona by rememberSettingDraft(player.globalPersona)
+    val playerAvatarResources = com.example.chatbar.ui.components.rememberPlayerAvatarDraftResources("global-player")
+    var playerAvatar by rememberSettingDraft(player.playerAvatar)
+    var playerImageProfile by rememberSettingDraft(player.playerImageProfile)
     var modelId by rememberSettingDraft(settings.defaultModelId)
     var imageModelId by rememberSettingDraft(settings.defaultImageModelId)
     var formatRepairModelId by rememberSettingDraft(settings.formatRepairModelId)
@@ -246,7 +249,7 @@ internal fun GlobalSettingsScreen(
     val savedSettingsComparable = savedSettingsWithKey
     val settingsDirty = draftSettings != savedSettingsComparable ||
     playerName != player.playerName ||
-    persona != player.globalPersona
+    persona != player.globalPersona || playerAvatar != player.playerAvatar || playerImageProfile != player.playerImageProfile
     LaunchedEffect(settingsDirty) { onDirtyChange(settingsDirty) }
     val browser = remember { SettingsBrowserState() }
     var saving by remember { mutableStateOf(false) }
@@ -277,11 +280,21 @@ internal fun GlobalSettingsScreen(
         }
         saving = true
         saveError = null
-        scope.launch {
-            runCatching { onSave(savedSettingsWithKey, draftSettings, player, player.copy(playerName = playerName, globalPersona = persona)) }
-            .onSuccess { pendingLeave = null; after?.invoke() }
-            .onFailure { saveError = "保存失败：${it.message}"; pendingLeave = null }
-            saving = false
+        val playerAtSave = player.copy(playerName = playerName, globalPersona = persona, playerAvatar = playerAvatar, playerImageProfile = playerImageProfile)
+        val avatarLease = playerAvatarResources.beginSave(playerAtSave.playerAvatar)
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            try {
+                runCatching {
+                    if (avatarLease != null) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        onSave(savedSettingsWithKey, draftSettings, player, playerAtSave)
+                        avatarLease.committed(playerAtSave.playerAvatar)
+                    } else onSave(savedSettingsWithKey, draftSettings, player, playerAtSave)
+                }.onSuccess { pendingLeave = null; after?.invoke() }
+                    .onFailure { saveError = "保存失败：${it.message}"; pendingLeave = null }
+            } finally {
+                avatarLease?.failed() // No-op after a completed commit; failure keeps an open draft retryable.
+                saving = false
+            }
         }
     }
     val currentRequestLeave by androidx.compose.runtime.rememberUpdatedState<(() -> Unit) -> Unit> { action ->
@@ -298,7 +311,7 @@ internal fun GlobalSettingsScreen(
     pendingLeave?.let { action ->
         UnsavedSettingsDialog(
             onSave = { save(action) },
-            onDiscard = { pendingLeave = null; action() },
+            onDiscard = { playerAvatarResources.discard(); playerAvatar = player.playerAvatar; playerImageProfile = player.playerImageProfile; pendingLeave = null; action() },
             onContinue = { pendingLeave = null }, busy = saving
         )
     }
@@ -320,11 +333,15 @@ internal fun GlobalSettingsScreen(
         )
     }
     val modelOptions = effectiveModels.map { IdOption(it.id, it.displayName) }
+    fun modelOptionsFor(selectedId: String?) = listOfNotNull(auxiliaryTextModels.firstOrNull {
+        it.id == selectedId && !it.selectableForChat
+    }?.let { IdOption(it.id, "${it.displayName} · 已隐藏") }) + modelOptions
     val formatRepairModelOptions = customModels
     .filter { it.baseUrl.isNotBlank() && it.modelName.isNotBlank() }.distinctBy(ModelConfig::id)
     .map { IdOption(it.id, it.displayName) }
     val categories = listOf(
-        SettingsCategory("models", "模型与连接", effectiveModels.firstOrNull { it.id == effectiveDefaultModelId }?.displayName ?: "未选择模型"),
+        SettingsCategory("models", "模型与连接",
+            modelOptionsFor(effectiveDefaultModelId).firstOrNull { it.id == effectiveDefaultModelId }?.label ?: "未选择模型"),
         SettingsCategory("reply", "回复与记忆", "上下文 ${draftContextWindowSize} 组 · 自动格式检查${if (automaticFormatCheckEnabled) "开" else "关"}"),
         SettingsCategory("appearance", "外观与显示", "${when(themeMode) { ThemeMode.SYSTEM -> "跟随系统"; ThemeMode.LIGHT -> "浅色"; ThemeMode.DARK -> "深色" }} · 字号 ${bubbleFontScale}×"),
         SettingsCategory("player", "玩家身份", playerName.ifBlank { "未填写玩家名称" }),
@@ -416,13 +433,13 @@ internal fun GlobalSettingsScreen(
             apiTestStatus?.let { CbText(it, color = ChatBarTheme.colors.mutedForeground, style = ChatBarTheme.typography.caption) }
         },
         SettingsEntry("default-model", "models", "默认对话模型", "默认对话模型") {
-            RequiredSelect("默认对话模型", effectiveDefaultModelId, modelOptions, { modelId = it })
+            RequiredSelect("默认对话模型", effectiveDefaultModelId, modelOptionsFor(effectiveDefaultModelId), { modelId = it })
         },
         SettingsEntry("image-prompt-model", "images", "图片提示词设计模型", "默认生图模型 图片 Prompt") {
             OptionalSelect(
                 "图片提示词设计模型",
                 imageModelId,
-                modelOptions,
+                modelOptionsFor(imageModelId),
                 { imageModelId = it },
                 noneLabel = "跟随默认对话模型"
             )
@@ -576,6 +593,12 @@ internal fun GlobalSettingsScreen(
         },
         SettingsEntry("player-name", "player", "玩家名称", "玩家名称") {
             CbField("玩家名称") { CbInput(playerName, { playerName = it }, placeholder = "旅行者") }
+        },
+        SettingsEntry("player-visual", "player", "玩家头像与生图外貌", "玩家 头像 人物 外貌 Prompt") {
+            com.example.chatbar.ui.components.PlayerConfigurationFields(
+                playerAvatar, { playerAvatar = it }, playerImageProfile, { playerImageProfile = it },
+                characters, allowInherit = false, ownerKey = "global-player", avatarResources = playerAvatarResources,
+            )
         },
         SettingsEntry("player-persona", "player", "玩家全局设定", "玩家全局设定") {
             SettingsLink("玩家全局设定", persona.ifBlank { "未填写 · 点击编辑" }.replace("\n", " ")) { fullscreen = true }
