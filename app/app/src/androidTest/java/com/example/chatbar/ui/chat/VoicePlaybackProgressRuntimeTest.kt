@@ -22,12 +22,19 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -282,6 +289,117 @@ class VoicePlaybackProgressRuntimeTest {
         await { app.voicePlaybackController.state.value.currentVoiceId == null }
         assertPreserved()
     }
+
+    @Test fun pendingAutoPlaySurvivesCurrentPauseAtAdmissionGate() = pendingAdmission("pause")
+    @Test fun pendingAutoPlaySurvivesCurrentResumeAtAdmissionGate() = pendingAdmission("resume")
+    @Test fun pendingAutoPlayCancelledByStopAtAdmissionGate() = pendingAdmission("stop")
+    @Test fun pendingAutoPlayCancelledBySwitchAtAdmissionGate() = pendingAdmission("switch")
+    @Test fun pendingAutoPlayCancelledByScreenDepartureAtAdmissionGate() = pendingAdmission("leave")
+    @Test fun pendingAutoPlayRejectsStaleRowAtAdmissionGate() = pendingAdmission("stale")
+
+    /** B is complete but blocked in actual repository admission, not already in Media3's queue. */
+    private fun pendingAdmission(action: String) = runBlocking<Unit> {
+        val coordinator = app.fishAudioGenerationCoordinator
+        val c = if (action == "switch") voice("C", 4_000, 4_000, 2).also {
+            app.voiceMessageRepository.save(it)
+        } else null
+        val expectedRows = app.voiceMessageRepository.listForMessage(session.id, message.id)
+        val expectedAudio = expectedRows.associate { it.audioPath to hash(File(it.audioPath)) }
+        val bStarts = AtomicInteger()
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onMediaItemTransition(item: androidx.media3.common.MediaItem?, reason: Int) {
+                if (item?.mediaId == b.id) bStarts.incrementAndGet()
+            }
+        }
+        withContext(Dispatchers.Main) { player.addListener(listener) }
+        try {
+            coordinator.playFrom(a, listOf(a)).join()
+            await { app.voicePlaybackController.state.value.currentVoiceId == a.id &&
+                app.voicePlaybackController.state.value.isPlaying && position() >= 500 }
+            assertEquals(listOf(a.id), app.voicePlaybackController.state.value.queueVoiceIds)
+            if (action == "resume") {
+                coordinator.playFrom(a, listOf(a)).join()
+                await { app.voicePlaybackController.state.value.isPaused }
+            }
+            val before = position()
+            val batch = "synthetic-pending-${UUID.randomUUID()}"
+            val generation = (privateField(coordinator, "foregroundGeneration") as AtomicLong).get()
+            invokeCoordinatorSuspend("registerAutoPlay", batch, session.id, message.orderKey, generation)
+            val timelineGate = privateField(app.chatRepository, "messageAppendMutex") as Mutex
+            val voiceMutex = privateField(app.voiceMessageRepository, "mutex") as Mutex
+            val autoMutex = privateField(coordinator, "autoPlayMutex") as Mutex
+            @Suppress("UNCHECKED_CAST")
+            val pending = privateField(coordinator, "pendingAutoPlay") as Map<String, *>
+            coroutineScope {
+                timelineGate.lock()
+                var gateHeld = true
+                val captured = if (action == "stale") b.copy(audioPath = a.audioPath) else b
+                val finish = async(Dispatchers.IO) { invokeCoordinatorSuspend("finishAutoPlay", batch, listOf(captured)) }
+                try {
+                    // The worker owns voice+autoplay locks and is waiting on our timeline lock.
+                    // This fences the exact dequeued-but-not-yet-enqueued production window.
+                    await { autoMutex.isLocked && voiceMutex.isLocked }
+                    assertFalse(app.voicePlaybackController.state.value.queueVoiceIds.contains(b.id))
+                    val oldRequest = (privateField(coordinator, "playbackRequest") as AtomicLong).get()
+                    val manual = when (action) {
+                        "stop" -> { withContext(Dispatchers.Main) { coordinator.stopPlayback() }; null }
+                        "switch" -> withContext(Dispatchers.Main) { coordinator.playFrom(c!!, listOf(c)) }
+                        "leave" -> { compose.runOnIdle { visible = false }; null }
+                        else -> withContext(Dispatchers.Main) { coordinator.playFrom(a, listOf(a)) }
+                    }
+                    await { (privateField(coordinator, "playbackRequest") as AtomicLong).get() > oldRequest }
+                    println("VP01_ADMISSION_GATE action=$action pending=${pending.containsKey(batch)} queued=${app.voicePlaybackController.state.value.queueVoiceIds}")
+                    timelineGate.unlock(); gateHeld = false
+                    withTimeout(15_000) { finish.await(); manual?.join() }
+                    withTimeout(15_000) { autoMutex.withLock { assertFalse(pending.containsKey(batch)) } }
+                    withContext(Dispatchers.Main) { /* flush prior player-thread work */ }
+                    if (action == "pause" || action == "resume") {
+                        assertEquals("The completed auto batch must survive a current-row toggle",
+                            listOf(a.id, b.id), app.voicePlaybackController.state.value.queueVoiceIds)
+                        assertEquals(a.id, app.voicePlaybackController.state.value.currentVoiceId)
+                        assertEquals(action == "pause", app.voicePlaybackController.state.value.isPaused)
+                        assertTrue("Toggle must retain A's playhead", position() >= before - 150)
+                        assertEquals(0, bStarts.get())
+                        if (action == "pause") coordinator.playFrom(a, listOf(a)).join()
+                        await { app.voicePlaybackController.state.value.isPlaying }
+                        withContext(Dispatchers.Main) { player.seekTo(7_700) }
+                        await { app.voicePlaybackController.state.value.currentVoiceId == b.id &&
+                            app.voicePlaybackController.state.value.isPlaying }
+                        assertEquals("B must start exactly once", 1, bStarts.get())
+                        withContext(Dispatchers.Main) { player.seekTo(11_700) }
+                        await { app.voicePlaybackController.state.value.currentVoiceId == null }
+                        assertEquals(1, bStarts.get())
+                    } else {
+                        assertFalse("Cancelled or invalid B must not reappear", app.voicePlaybackController.state.value.queueVoiceIds.contains(b.id))
+                        assertEquals(0, bStarts.get())
+                        if (action == "switch") assertEquals(listOf(c!!.id), app.voicePlaybackController.state.value.queueVoiceIds)
+                        if (action == "stop" || action == "leave") assertNull(app.voicePlaybackController.state.value.currentVoiceId)
+                        if (action == "stale") assertTrue(app.voicePlaybackController.state.value.isPaused)
+                    }
+                } finally {
+                    if (gateHeld) timelineGate.unlock()
+                    withTimeout(15_000) { finish.await() }
+                }
+            }
+            assertEquals(message, app.chatRepository.getMessage(message.id, session.id))
+            assertEquals(expectedRows, app.voiceMessageRepository.listForMessage(session.id, message.id))
+            assertEquals(expectedAudio, expectedRows.associate { it.audioPath to hash(File(it.audioPath)) })
+        } finally {
+            withContext(Dispatchers.Main) { player.removeListener(listener) }
+        }
+    }
+
+    private fun privateField(owner: Any, name: String): Any = owner.javaClass.getDeclaredField(name)
+        .apply { isAccessible = true }.get(owner)
+
+    private suspend fun invokeCoordinatorSuspend(name: String, vararg args: Any?): Any? =
+        suspendCoroutineUninterceptedOrReturn { continuation ->
+            val coordinator = app.fishAudioGenerationCoordinator
+            val method = coordinator.javaClass.declaredMethods.single { it.name == name && it.parameterCount == args.size + 1 }
+                .apply { isAccessible = true }
+            try { method.invoke(coordinator, *args, continuation) }
+            catch (error: java.lang.reflect.InvocationTargetException) { throw error.targetException }
+        }
 
     private fun controls(name: String) = compose.onAllNodes(
         hasClickAction() and (hasContentDescription("语音 · Synthetic-$name", substring = true) or
