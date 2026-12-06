@@ -93,6 +93,15 @@ class PlayerAvatarArchiveGifTest {
         assertArrayEquals(bytes, source.readBytes())
     }
 
+    private suspend fun awaitCompletedReferenceScan(storage: JsonFileStorage, ctx: Context, phase: String) {
+        // A fresh unreferenced witness can disappear only after a successful reference scan.
+        // Deferral or unreadable references leave it queued instead of falsely passing the image check.
+        val witness = File(ctx.filesDir, "images/scan-witness-$phase.img").apply { writeText("synthetic-unreferenced-witness") }
+        storage.playerAvatarMedia.registerCandidates(listOf(witness.path))
+        storage.playerAvatarMedia.collectSafely()
+        kotlinx.coroutines.withTimeout(10_000) { while (witness.exists()) kotlinx.coroutines.delay(10) }
+    }
+
     @Test fun sharedGlobalAndTwoSessionsKeepTheImageUntilLastDeletion() = runBlocking<Unit> {
         val ctx = context(File(root, "shared-references")); val storage = JsonFileStorage(ctx)
         val image = File(ctx.filesDir, "images/shared.img").apply { parentFile!!.mkdirs(); writeText("synthetic-shared") }
@@ -103,8 +112,10 @@ class PlayerAvatarArchiveGifTest {
             chats.createSession(ChatSession(id=id, characterCardId="synthetic", title="Synthetic", playerAvatar=avatar, createdAt=1, updatedAt=1))
         }
         settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null))
+        awaitCompletedReferenceScan(storage, ctx, "after-global-removal")
         assertEquals("synthetic-shared", image.readText())
         chats.deleteSessionRecord("one")
+        awaitCompletedReferenceScan(storage, ctx, "after-first-session-removal")
         assertEquals("The second session still owns the image", "synthetic-shared", image.readText())
         chats.deleteSessionRecord("two")
         kotlinx.coroutines.withTimeout(10_000) { while (image.exists()) kotlinx.coroutines.delay(10) }
