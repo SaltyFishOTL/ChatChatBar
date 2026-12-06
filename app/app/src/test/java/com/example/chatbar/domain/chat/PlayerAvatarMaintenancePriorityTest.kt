@@ -34,8 +34,12 @@ class PlayerAvatarMaintenancePriorityTest {
     private fun storageMutex(storage: JsonFileStorage, type: String): Mutex =
         storage.javaClass.getDeclaredMethod("mutexFor", String::class.java)
             .apply { isAccessible = true }.invoke(storage, type) as Mutex
-    private fun flag(owner: Any, name: String): Boolean = owner.javaClass.getDeclaredField(name)
-        .apply { isAccessible = true }.getBoolean(owner)
+    private fun flag(owner: Any, name: String): Boolean {
+        val scheduling = owner.javaClass.getDeclaredField("scheduling").apply { isAccessible = true }.get(owner)
+        return synchronized(scheduling) {
+            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.getBoolean(owner)
+        }
+    }
 
     @Test fun backupAdmissionPreemptsAvatarScanAndCleanupResumes() = maintenanceGetsPriority(false)
     @Test fun restoreAdmissionPreemptsAvatarScanAndCleanupResumes() = maintenanceGetsPriority(true)
