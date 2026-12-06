@@ -143,6 +143,8 @@ class ChineseTemplateTagRetentionTest {
         for (mode in ChatNarrativeMode.entries) {
             val reply = pair(mode, story)
             val taggedSlot = pair(mode, "[正文]")
+            val reference = MessageFormatRepairService.PreparedRequest(story, "$documentation\n$taggedSlot", null)
+            assertEquals(reply, reference.historyCleanup().completedBody(reply))
             for (label in listOf("必须保留首尾标签：", "务必保留以下首尾标签：", "请逐字保留首尾标签：")) {
                 val templates = listOf(
                     label + taggedSlot.replace("\n", ""),

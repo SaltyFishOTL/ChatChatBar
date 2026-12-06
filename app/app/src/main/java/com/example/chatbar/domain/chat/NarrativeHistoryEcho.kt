@@ -2023,12 +2023,14 @@ object NarrativeHistoryEcho {
                 val lead = if (standaloneDirective == null) before else {
                     previousVisibleLine(literals.markdown, standaloneDirective.first)
                 }
-                if (literals.prohibitsWrapper(lead, matchedEnd + 1) || literals.isDocumentaryHistoryLead(lead)) {
+                val hasOutputDirective = explicitLabel || standaloneDirective != null
+                val documentaryExample = literals.isDocumentaryHistoryLead(lead)
+                if (literals.prohibitsWrapper(lead, matchedEnd + 1) || hasOutputDirective && documentaryExample) {
                     counterexampleOpenings += wrapper.opening
                     counterexampleClosingStarts += closing.range.first
                     continue
                 }
-                val hasOutputDirective = explicitLabel || standaloneDirective != null
+                if (documentaryExample) continue
                 add(wrapper.opening)
                 if (hasOutputDirective && lead != null &&
                     singlePairTemplateConstraint.matches(literals.markdown.substring(lead)) &&
@@ -2044,26 +2046,32 @@ object NarrativeHistoryEcho {
                 ) continue
                 val before = previousVisibleLine(literals.markdown, label.first)
                 val after = nextNonblankLine(literals.markdown, fence.range.last + 1)
-                val isCounterexample = literals.isCounterexampleBefore(before) ||
-                    literals.isCounterexampleBefore(label) || literals.isDocumentaryHistoryLead(before) ||
-                    literals.isDocumentaryHistoryLead(label) || literals.matchesVisibleLine(after, formatCounterexampleTail)
-
                 val labelText = literals.markdown.substring(label)
                 val precedingInstruction = literals.visibleLine(before)
                 val isReplySample = replySampleLabel.matches(labelText)
                 val contentStart = literals.markdown.indexOf('\n', fence.range.first) + 1
                 val template = formatCard.substring(contentStart, closingLine).trim()
+                val wrapper = candidates.firstOrNull {
+                    template.startsWith(it.opening) && it.closings.any(template::endsWith)
+                }
+                val explicitReplySample = isReplySample && requiresUnfencedTags(precedingInstruction)
+                val explicitOutputFormat = outputFormatLabel.matches(labelText) &&
+                    (requiresUnfencedTags(precedingInstruction) || requiresUnfencedTags(literals.visibleLine(after)))
+                val labeled = fencedTemplateLabel.matches(labelText) || formatTemplateLabel.matches(labelText) ||
+                    explicitReplySample || explicitOutputFormat
+                val declaresTemplate = wrapper != null && fence.info.lowercase() in formatTemplateFenceInfo &&
+                    (labeled || wrapper.hasTemplateSlot(template) && literals.directlyRequiresUnfencedTags(label, before))
+                val isCounterexample = literals.isCounterexampleBefore(before) ||
+                    literals.isCounterexampleBefore(label) || literals.matchesVisibleLine(after, formatCounterexampleTail) ||
+                    declaresTemplate && (literals.isDocumentaryHistoryLead(before) || literals.isDocumentaryHistoryLead(label))
                 if (isCounterexample) {
-                    val example = candidates.firstOrNull {
-                        template.startsWith(it.opening) && it.closings.any(template::endsWith)
-                    }
-                    if (example != null && cleanReply(
+                    if (wrapper != null && cleanReply(
                             template, streaming = false, interrupted = false, requirePair = true,
                         ).matchedOuterPair
                     ) {
-                        counterexampleOpenings += example.opening
-                        val templateStart = formatCard.indexOf(example.opening, contentStart)
-                        val close = example.closings.first(template::endsWith)
+                        counterexampleOpenings += wrapper.opening
+                        val templateStart = formatCard.indexOf(wrapper.opening, contentStart)
+                        val close = wrapper.closings.first(template::endsWith)
                         counterexampleClosingStarts += templateStart + template.length - close.length
                     }
                     continue
@@ -2080,18 +2088,7 @@ object NarrativeHistoryEcho {
                         trailingStatusInfos += statusInfo
                     }
                 }
-                val explicitReplySample = isReplySample && requiresUnfencedTags(precedingInstruction)
-                val explicitOutputFormat = outputFormatLabel.matches(labelText) &&
-                    (requiresUnfencedTags(precedingInstruction) || requiresUnfencedTags(literals.visibleLine(after)))
-                if (fence.info.lowercase() !in formatTemplateFenceInfo) continue
-                val labeled = fencedTemplateLabel.matches(labelText) || formatTemplateLabel.matches(labelText) ||
-                    explicitReplySample || explicitOutputFormat
-                val wrapper = candidates.firstOrNull {
-                    template.startsWith(it.opening) && it.closings.any(template::endsWith)
-                } ?: continue
-                if (!labeled && (!wrapper.hasTemplateSlot(template) || !literals.directlyRequiresUnfencedTags(label, before))) {
-                    continue
-                }
+                if (!declaresTemplate) continue
                 if (cleanReply(template, streaming = false, interrupted = false, requirePair = true).matchedOuterPair) {
                     add(wrapper.opening)
                     if (before != null && singlePairTemplateConstraint.matches(literals.markdown.substring(before)) &&
