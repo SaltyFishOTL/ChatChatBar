@@ -12,6 +12,11 @@ import com.example.chatbar.data.local.entity.PlayerAvatar
 import com.example.chatbar.data.local.entity.PlayerAvatarSource
 import com.example.chatbar.data.local.entity.SaveSlot
 import com.example.chatbar.data.local.entity.SaveSlotImagePolicy
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.ChatSession
+import com.example.chatbar.data.local.entity.PlayerSetting
+import com.example.chatbar.data.repository.ChatRepository
+import com.example.chatbar.data.repository.SettingsRepository
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -86,5 +91,25 @@ class PlayerAvatarArchiveGifTest {
         val decoded = requireNotNull(BitmapFactory.decodeFile(restored.path))
         try { assertEquals(2, decoded.width); assertEquals(2, decoded.height) } finally { decoded.recycle() }
         assertArrayEquals(bytes, source.readBytes())
+    }
+
+    @Test fun sharedGlobalAndTwoSessionsKeepTheImageUntilLastDeletion() = runBlocking<Unit> {
+        val ctx = context(File(root, "shared-references")); val storage = JsonFileStorage(ctx)
+        val image = File(ctx.filesDir, "images/shared.img").apply { parentFile!!.mkdirs(); writeText("synthetic-shared") }
+        val avatar = PlayerAvatar(PlayerAvatarSource.IMAGE, image.path)
+        val settings = SettingsRepository(storage); val chats = ChatRepository(storage)
+        settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar))
+        for (id in listOf("one", "two")) {
+            chats.createSession(ChatSession(id=id, characterCardId="synthetic", title="Synthetic", playerAvatar=avatar, createdAt=1, updatedAt=1))
+        }
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null))
+        assertEquals("synthetic-shared", image.readText())
+        chats.deleteSessionRecord("one")
+        assertEquals("The second session still owns the image", "synthetic-shared", image.readText())
+        chats.deleteSessionRecord("two")
+        kotlinx.coroutines.withTimeout(10_000) { while (image.exists()) kotlinx.coroutines.delay(10) }
+        assertNull(ChatRepository(JsonFileStorage(ctx)).getSession("one"))
+        assertNull(ChatRepository(JsonFileStorage(ctx)).getSession("two"))
+        assertFalse(image.exists())
     }
 }

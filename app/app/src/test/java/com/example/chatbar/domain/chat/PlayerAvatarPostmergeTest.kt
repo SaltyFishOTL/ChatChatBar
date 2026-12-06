@@ -95,6 +95,38 @@ class PlayerAvatarPostmergeTest {
         assertTrue("Session avatar save must not await a registered-message reference scan", completed)
     }
 
+    @Test fun trailingScanReclaimsCandidateIntroducedAfterSnapshotThenSuperseded(): Unit = runBlocking {
+        val root = temp.newFolder(); val storage = JsonFileStorage(context(root)); val settings = SettingsRepository(storage)
+        val old = image(root, "old"); val first = image(root, "first")
+        val before = PlayerSetting(playerAvatar = PlayerAvatar(PlayerAvatarSource.IMAGE, old.path))
+        storage.saveSingleton("player_setting", before, PlayerSetting.serializer())
+        val lock = storageMutex(storage, "chat_messages"); lock.lock()
+        val saving = launch(Dispatchers.Default) {
+            settings.savePlayerSetting(before.copy(playerAvatar = PlayerAvatar(PlayerAvatarSource.IMAGE, first.path)))
+        }
+        lateinit var late: File
+        lateinit var kept: File
+        try {
+            withTimeout(30_000) { settings.playerSetting.first { it.playerAvatar?.imagePath == first.path } }
+            awaitCollectorSnapshot(storage)
+            withTimeout(2_000) { saving.join() }
+            // This file does not even exist until the collector has read its first candidate rows.
+            late = image(root, "introduced-after-snapshot")
+            withTimeout(2_000) { settings.savePlayerSetting(before.copy(playerAvatar = PlayerAvatar(PlayerAvatarSource.IMAGE, late.path))) }
+            kept = image(root, "kept")
+            withTimeout(2_000) { settings.savePlayerSetting(before.copy(playerAvatar = PlayerAvatar(PlayerAvatarSource.IMAGE, kept.path))) }
+            assertTrue("The first scan is blocked; the late, now-unreferenced candidate still exists", late.isFile)
+            assertEquals(kept.path, settings.getPlayerSetting().playerAvatar!!.imagePath)
+        } finally { lock.unlock(); saving.join() }
+        val retired = withTimeoutOrNull(5_000) {
+            while (late.exists()) delay(10)
+            true
+        } ?: false
+        assertTrue("A trailing scan must reclaim the candidate introduced after the first snapshot and subsequently superseded", retired)
+        assertEquals("synthetic-kept", kept.readText())
+        assertEquals(kept.path, SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting().playerAvatar!!.imagePath)
+    }
+
     private fun animatedGif(file: File) = file.apply {
         parentFile!!.mkdirs()
         val hex = "47494638396101000100800000000000ffffff21ff0b4e45545343415045322e300301000000" +
