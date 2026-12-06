@@ -1,12 +1,14 @@
 package com.example.chatbar.domain.backup
 
 import com.example.chatbar.data.local.entity.AppSettings
+import com.example.chatbar.data.local.entity.PlayerAvatarSource
 import com.example.chatbar.domain.chat.OMITTED_SAVE_SLOT_IMAGE_PREFIX
 import com.example.chatbar.domain.model.canonicalLlmApiEndpoint
 import com.example.chatbar.domain.model.isSiliconFlowLlmEndpoint
 import java.io.File
 import java.io.StringWriter
 import java.io.Writer
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.serialization.Serializable
@@ -257,8 +259,19 @@ class BackupExportCatalog internal constructor(
                 else -> record.string("sessionId") in selection.sessions
             }
         }
+        val omittedInactiveAvatars = selectedRecords.filter { record ->
+            record.type in PLAYER_AVATAR_RECORD_TYPES &&
+                (record.string("playerAvatar.source") ?: PlayerAvatarSource.NONE.name) in INACTIVE_AVATAR_SOURCES &&
+                record.resources.any { reference ->
+                    reference.fields == PLAYER_AVATAR_PATH &&
+                        BackupDataRegistry.canonicalLocalMediaPath(root, reference.path)?.let {
+                            Files.notExists(File(it).toPath())
+                        } == true
+                }
+        }.mapTo(hashSetOf()) { it.relative }
         val replacements: (BackupExportRecord, List<String>) -> String? = { record, fields ->
             when {
+                fields == PLAYER_AVATAR_PATH && record.relative in omittedInactiveAvatars -> "null"
                 record.type == "chat_sessions" && fields.size == 1 -> sessionFallbacks(record)[fields.single()]
                 record.type == "app_settings" && fields.size == 1 -> {
                     val field = fields.single()
@@ -293,7 +306,7 @@ class BackupExportCatalog internal constructor(
             "siliconFlowApiKey" !in selection.globalOptions && it.string("siliconFlowApiKey") == null
         }?.string("siliconFlowLlmAccountId")
         return BackupExportPlan(root, selection, selectedRecords, catalogFiles + packages, replacements,
-            chats.associate { it.file.path to sessionFallbacks(it) }, inheritedDefault)
+            chats.associate { it.file.path to sessionFallbacks(it) }, inheritedDefault, omittedInactiveAvatars.size)
     }
 
     companion object {
@@ -312,7 +325,11 @@ class BackupExportCatalog internal constructor(
                 val type = relative.removePrefix("entities/").substringBefore('/').removeSuffix(".json")
                 val model = type in BACKUP_LLM_MODEL_TYPES
                 val explicitKey = if (model) StringWriter() else null
-                val captured = if (model || type == "app_settings") fields else fields - LLM_CONNECTION_FIELDS
+                val captured = when {
+                    model || type == "app_settings" -> fields
+                    type in PLAYER_AVATAR_RECORD_TYPES -> fields - LLM_CONNECTION_FIELDS + "source"
+                    else -> fields - LLM_CONNECTION_FIELDS
+                }
                 try {
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = captured,
@@ -324,6 +341,7 @@ class BackupExportCatalog internal constructor(
                                     "baseUrl" -> canonicalLlmApiEndpoint(text).takeIf {
                                         model && path.size == 1 && isSiliconFlowLlmEndpoint(text)
                                     }
+                                    "source" -> text.takeIf { path == listOf("playerAvatar", "source") }
                                     else -> text
                                 }
                                 if (value != null) values.getOrPut(path.joinToString(".")) { linkedSetOf() }.add(value)
@@ -369,7 +387,8 @@ internal class BackupExportPlan(
     val additionalFiles: List<Pair<File, String>>,
     private val replacements: (BackupExportRecord, List<String>) -> String?,
     private val additions: Map<String, Map<String, String>> = emptyMap(),
-    private val inheritedAccountId: String? = null
+    private val inheritedAccountId: String? = null,
+    val omittedInactiveAvatarCount: Int = 0
 ) {
     fun replacement(file: File, fields: List<String>): String? = replacements(recordsByPath.getValue(file.path), fields)
     private val recordsByPath = records.associateBy { it.file.path }
@@ -456,6 +475,9 @@ internal class BackupExportPlan(
 
 private val BACKUP_LLM_MODEL_TYPES = setOf("model_configs", "retrieval_model_config", "embedding_configs", "embedding_model_config")
 private val LLM_CONNECTION_FIELDS = setOf("apiKey", "baseUrl", "siliconFlowApiKey")
+private val PLAYER_AVATAR_RECORD_TYPES = setOf("player_setting", "chat_sessions", "save_slots")
+private val PLAYER_AVATAR_PATH = listOf("playerAvatar", "imagePath")
+private val INACTIVE_AVATAR_SOURCES = setOf(PlayerAvatarSource.NONE.name, PlayerAvatarSource.CHARACTER.name)
 
 /** UTF-8 byte count without allocating whole JSON strings; handles surrogate pairs across writes. */
 internal class ByteCountingWriter : Writer() {

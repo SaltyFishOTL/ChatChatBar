@@ -2,7 +2,9 @@ package com.example.chatbar.domain.chat
 
 import android.content.Context
 import android.content.ContextWrapper
+import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.*
+import com.example.chatbar.data.repository.ChatRepository
 import com.example.chatbar.domain.voice.FishAudioStorage
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -125,5 +127,71 @@ class PlayerAvatarPackageTest {
         }
         assertArrayEquals(bytes, image.readBytes())
         assertEquals("keep", unrelated.readText())
+    }
+
+    @Test fun missingInactiveAvatarDoesNotBlockImageInclusiveSlotCreation(): Unit = runBlocking {
+        val root = temporary.newFolder()
+        val missing = File(root, "missing.png")
+        val store = SaveSlotPackageStorage(context(root))
+        for (policy in listOf(SaveSlotImagePolicy.ORIGINAL, SaveSlotImagePolicy.COMPRESSED)) {
+            for (source in listOf(PlayerAvatarSource.NONE, PlayerAvatarSource.CHARACTER)) {
+                val original = base(missing).let { it.copy(playerAvatar = it.playerAvatar!!.copy(source = source)) }
+                val packaged = packageSlot(store, original, policy)
+                assertEquals(0, packaged.packageRef!!.imageCount)
+                assertEquals(missing.absolutePath, original.playerAvatar!!.imagePath)
+                assertEquals(original.playerImageProfile, packaged.playerImageProfile)
+                store.openReader(packaged).use { reader ->
+                    reader.validate()
+                    assertEquals(original.playerAvatar!!.copy(imagePath = null), reader.materializePlayerAvatar())
+                }
+            }
+            val activeError = runCatching { packageSlot(store, base(missing), policy) }.exceptionOrNull()
+            assertTrue(activeError is IllegalArgumentException)
+        }
+    }
+
+    @Test fun existingInactiveAvatarSurvivesAnOriginalImageArchive(): Unit = runBlocking {
+        val root = temporary.newFolder()
+        val image = avatar(root)
+        val store = SaveSlotPackageStorage(context(root))
+        val original = base(image).let { it.copy(playerAvatar = it.playerAvatar!!.copy(source = PlayerAvatarSource.CHARACTER)) }
+        val packaged = packageSlot(store, original, SaveSlotImagePolicy.ORIGINAL)
+        store.openReader(packaged).use { reader ->
+            reader.validate()
+            val restored = requireNotNull(reader.materializePlayerAvatar())
+            assertEquals(original.playerAvatar, restored.copy(imagePath = image.absolutePath))
+            assertArrayEquals(image.readBytes(), File(requireNotNull(restored.imagePath)).readBytes())
+        }
+    }
+
+    @Test fun packageHoldsAvatarUntilBytesAreCopiedWhenSessionDropsTheImage(): Unit = runBlocking {
+        val root = temporary.newFolder()
+        val image = avatar(File(root, "images").apply { mkdirs() })
+        val bytes = image.readBytes()
+        val ctx = context(root)
+        val storage = JsonFileStorage(ctx)
+        val chats = ChatRepository(storage)
+        val slot = base(image)
+        val session = chats.createSession(ChatSession(
+            id = slot.sessionId, characterCardId = "card", title = "fixture",
+            playerAvatar = slot.playerAvatar, createdAt = 1, updatedAt = 1
+        ))
+        val store = SaveSlotPackageStorage(ctx)
+        val packaged = store.createPackage(
+            slot, SaveSlotImagePolicy.ORIGINAL, includeAudio = false,
+            messageSource = {
+                chats.saveSessionSettingsDraft(session, session.copy(playerAvatar = null))
+                assertTrue(image.isFile)
+            },
+            ragSource = {}, voices = emptyList()
+        )
+        assertNull(chats.getSession(session.id)?.playerAvatar)
+        storage.playerAvatarMedia.collectSafely()
+        assertFalse(image.exists())
+        store.openReader(packaged).use { reader ->
+            reader.validate()
+            val path = requireNotNull(reader.materializePlayerAvatar()?.imagePath)
+            assertArrayEquals(bytes, File(path).readBytes())
+        }
     }
 }

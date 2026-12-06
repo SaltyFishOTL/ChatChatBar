@@ -39,6 +39,35 @@ class BackupExportSelectionTest {
         return File(work, "files") to restored
     }
 
+    @Test fun backupOmitsMissingInactiveAvatarButRetainsItsSettingsAndOtherAvatar(): Unit {
+        val root = fixture()
+        val reference = PlayerCharacterReference("a", "person")
+        val missing = File(root, "images/missing.png")
+        val retained = media(root, "images/retained-avatar.png", 16)
+        val global = PlayerSetting(playerAvatar = PlayerAvatar(PlayerAvatarSource.CHARACTER, missing.absolutePath, reference))
+        val sessionPath = "entities/chat_sessions/a.json"
+        val session = backupJson.decodeFromString<ChatSession>(File(root, sessionPath).readText()).copy(
+            playerAvatar = PlayerAvatar(PlayerAvatarSource.NONE, retained.absolutePath)
+        )
+        val globalPath = "entities/player_setting.json"
+        write(root, globalPath, backupJson.encodeToString(global))
+        write(root, sessionPath, backupJson.encodeToString(session))
+        val selection = AppBackupSelection(globalOptions = setOf("player"), characterIds = setOf("a"),
+            sessions = mapOf("a" to BackupSessionChoice()))
+        assertEquals(1, BackupExportCatalog.read(root) {}.plan(selection).omittedInactiveAvatarCount)
+        val (staged, _) = roundTrip(root, selection)
+        val restored = backupJson.decodeFromString<PlayerSetting>(File(staged, globalPath).readText())
+        assertEquals(PlayerAvatar(PlayerAvatarSource.CHARACTER, character = reference), restored.playerAvatar)
+        assertArrayEquals(retained.readBytes(), File(staged, "images/retained-avatar.png").readBytes())
+        assertEquals(global, backupJson.decodeFromString<PlayerSetting>(File(root, globalPath).readText()))
+
+        write(root, globalPath, backupJson.encodeToString(global.copy(
+            playerAvatar = global.playerAvatar!!.copy(source = PlayerAvatarSource.IMAGE)
+        )))
+        assertEquals(0, BackupExportCatalog.read(root) {}.plan(selection).omittedInactiveAvatarCount)
+        assertThrows(IllegalStateException::class.java) { roundTrip(root, selection) }
+    }
+
     @Test fun storyOutlineSurvivesSelectedSettingsAndSessionRoundTrip() {
         val root = fixture()
         val draft = StoryOutlineState("剧情大纲", 9, "reply", 2, stale = true, isUserEdited = true)

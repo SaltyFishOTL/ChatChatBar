@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import com.example.chatbar.data.local.entity.ChatMessage
 import com.example.chatbar.data.local.entity.GeneratedVoiceMessage
 import com.example.chatbar.data.local.entity.MessageRole
+import com.example.chatbar.data.local.entity.PlayerAvatarSource
 import com.example.chatbar.data.local.entity.SaveSlot
 import com.example.chatbar.data.local.entity.SaveSlotImagePolicy
 import com.example.chatbar.data.local.entity.SaveSlotPackageRef
@@ -399,22 +400,24 @@ class SaveSlotPackageStorage(private val context: Context) {
                 return SAVE_SLOT_IMAGE_PREFIX + resourceId
             }
 
-            val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
-                avatar.copy(imagePath = avatar.imagePath?.takeIf(String::isNotBlank)?.let { path ->
-                    if (imagePolicy == SaveSlotImagePolicy.NONE) null else packageImage(path, countedConversationReference = false)
-                })
-            }
-            val packagedBackground = baseSlot.chatBackground
-                ?.takeIf(String::isNotBlank)
-                ?.let { path ->
-                    if (imagePolicy == SaveSlotImagePolicy.NONE) {
-                        null
-                    } else {
-                        packageImage(path)
-                    }
-                }
-
+            val avatarPath = baseSlot.playerAvatar?.imagePath.takeUnless { imagePolicy == SaveSlotImagePolicy.NONE }
+            val heldAvatar = PlayerAvatarMediaRetention.hold(File(context.filesDir, "images"), avatarPath)
+            var published = false
             try {
+                val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
+                    avatar.copy(imagePath = avatarPath?.takeIf(String::isNotBlank)?.let { path ->
+                        val file = File(path)
+                        if (avatar.source != PlayerAvatarSource.IMAGE && file.isAbsolute && Files.notExists(file.toPath())) {
+                            null
+                        } else {
+                            packageImage(path, countedConversationReference = false)
+                        }
+                    })
+                }
+                val packagedBackground = baseSlot.chatBackground
+                    ?.takeIf { it.isNotBlank() && imagePolicy != SaveSlotImagePolicy.NONE }
+                    ?.let { packageImage(it) }
+
                 ZipOutputStream(tempFile.outputStream().buffered()).use { zip ->
                     zip.setLevel(Deflater.BEST_SPEED)
                     zip.putNextEntry(ZipEntry(MESSAGES_ENTRY))
@@ -527,12 +530,15 @@ class SaveSlotPackageStorage(private val context: Context) {
                 }
                 require(tempFile.length() > 0L) { "存档包为空" }
                 moveReplacing(tempFile, finalFile)
+                published = true
                 val manifest = readManifest(finalFile)
                 manifest.copy(packageRef = manifest.packageRef?.copy(byteLength = finalFile.length()))
             } catch (error: Throwable) {
                 tempFile.delete()
-                finalFile.delete()
+                if (published) finalFile.delete()
                 throw error
+            } finally {
+                heldAvatar.close()
             }
         }
     }
