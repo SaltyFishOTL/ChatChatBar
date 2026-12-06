@@ -296,6 +296,8 @@ class VoicePlaybackProgressRuntimeTest {
     @Test fun pendingAutoPlayCancelledBySwitchAtAdmissionGate() = pendingAdmission("switch")
     @Test fun pendingAutoPlayCancelledByScreenDepartureAtAdmissionGate() = pendingAdmission("leave")
     @Test fun pendingAutoPlayRejectsStaleRowAtAdmissionGate() = pendingAdmission("stale")
+    @Test fun pendingAutoPlayCancelledByDeniedManualStartAtAdmissionGate() = pendingAdmission("denied")
+    @Test fun pendingAutoPlayCancelledByInvalidManualTargetAtAdmissionGate() = pendingAdmission("invalid")
 
     /** B is complete but blocked in actual repository admission, not already in Media3's queue. */
     private fun pendingAdmission(action: String) = runBlocking<Unit> {
@@ -324,6 +326,7 @@ class VoicePlaybackProgressRuntimeTest {
             val before = position()
             val batch = "synthetic-pending-${UUID.randomUUID()}"
             val generation = (privateField(coordinator, "foregroundGeneration") as AtomicLong).get()
+            assertEquals(session.id, privateField(coordinator, "foregroundSessionId"))
             invokeCoordinatorSuspend("registerAutoPlay", batch, session.id, message.orderKey, generation)
             val timelineGate = privateField(app.chatRepository, "messageAppendMutex") as Mutex
             val voiceMutex = privateField(app.voiceMessageRepository, "mutex") as Mutex
@@ -338,20 +341,31 @@ class VoicePlaybackProgressRuntimeTest {
                 try {
                     // The worker owns voice+autoplay locks and is waiting on our timeline lock.
                     // This fences the exact dequeued-but-not-yet-enqueued production window.
-                    await { autoMutex.isLocked && voiceMutex.isLocked }
+                    await { autoMutex.isLocked && voiceMutex.isLocked &&
+                        (pending[batch] == null || privateField(pending[batch]!!, "terminal") == true) }
                     assertFalse(app.voicePlaybackController.state.value.queueVoiceIds.contains(b.id))
                     val oldRequest = (privateField(coordinator, "playbackRequest") as AtomicLong).get()
                     val manual = when (action) {
                         "stop" -> { withContext(Dispatchers.Main) { coordinator.stopPlayback() }; null }
                         "switch" -> withContext(Dispatchers.Main) { coordinator.playFrom(c!!, listOf(c)) }
                         "leave" -> { compose.runOnIdle { visible = false }; null }
+                        "denied" -> withContext(Dispatchers.Main) { coordinator.playFrom(a, listOf(a)) { false } }
+                        "invalid" -> withContext(Dispatchers.Main) {
+                            val invalid = a.copy(audioPath=b.audioPath)
+                            coordinator.playFrom(invalid, listOf(invalid))
+                        }
                         else -> withContext(Dispatchers.Main) { coordinator.playFrom(a, listOf(a)) }
                     }
                     await { (privateField(coordinator, "playbackRequest") as AtomicLong).get() > oldRequest }
                     println("VP01_ADMISSION_GATE action=$action pending=${pending.containsKey(batch)} queued=${app.voicePlaybackController.state.value.queueVoiceIds}")
                     timelineGate.unlock(); gateHeld = false
                     withTimeout(15_000) { finish.await(); manual?.join() }
-                    withTimeout(15_000) { autoMutex.withLock { assertFalse(pending.containsKey(batch)) } }
+                    withTimeout(15_000) { while (autoMutex.withLock { pending.containsKey(batch) }) delay(10) }
+                    if (action == "denied" || action == "invalid") {
+                        val later = "synthetic-later-${UUID.randomUUID()}"
+                        invokeCoordinatorSuspend("registerAutoPlay", later, session.id, message.orderKey + 1, generation)
+                        invokeCoordinatorSuspend("finishAutoPlay", later, emptyList<GeneratedVoiceMessage>())
+                    }
                     withContext(Dispatchers.Main) { /* flush prior player-thread work */ }
                     if (action == "pause" || action == "resume") {
                         assertEquals("The completed auto batch must survive a current-row toggle",
@@ -375,6 +389,7 @@ class VoicePlaybackProgressRuntimeTest {
                         if (action == "switch") assertEquals(listOf(c!!.id), app.voicePlaybackController.state.value.queueVoiceIds)
                         if (action == "stop" || action == "leave") assertNull(app.voicePlaybackController.state.value.currentVoiceId)
                         if (action == "stale") assertTrue(app.voicePlaybackController.state.value.isPaused)
+                        if (action == "denied" || action == "invalid") assertEquals(a.id, app.voicePlaybackController.state.value.currentVoiceId)
                     }
                 } finally {
                     if (gateHeld) timelineGate.unlock()
@@ -390,7 +405,7 @@ class VoicePlaybackProgressRuntimeTest {
     }
 
     private fun privateField(owner: Any, name: String): Any = owner.javaClass.getDeclaredField(name)
-        .apply { isAccessible = true }.get(owner)
+        .apply { isAccessible = true }.get(owner).let(::requireNotNull)
 
     private suspend fun invokeCoordinatorSuspend(name: String, vararg args: Any?): Any? =
         suspendCoroutineUninterceptedOrReturn { continuation ->

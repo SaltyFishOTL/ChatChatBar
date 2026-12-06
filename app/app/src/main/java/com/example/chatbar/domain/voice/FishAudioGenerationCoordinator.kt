@@ -94,7 +94,8 @@ private data class PendingAutoPlay(
     val foregroundGeneration: Long,
     val createdAt: Long,
     val terminal: Boolean = false,
-    val voices: List<GeneratedVoiceMessage>? = null
+    val voices: List<GeneratedVoiceMessage>? = null,
+    val admissionInterrupted: Boolean = false
 )
 
 class FishAudioGenerationCoordinator(
@@ -382,6 +383,7 @@ class FishAudioGenerationCoordinator(
         return scope.launch {
             autoPlayMutex.withLock {
                 if (request != playbackRequest.get()) return@withLock
+                var toggledCurrent = false
                 try {
                     voiceRepository.withCurrentPlaybackQueue(sequence, chatRepository) { playable ->
                         if (playable.firstOrNull()?.id != voice.id) return@withCurrentPlaybackQueue
@@ -390,14 +392,23 @@ class FishAudioGenerationCoordinator(
                                 if (!playback.toggleCurrent(voice.id)) {
                                     clearAutoPlayLocked()
                                     playback.playSequence(playable)
-                                }
+                                } else toggledCurrent = true
                             }
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    return@withLock
+                    // Resolve any interrupted automatic admission after this manual attempt fails.
+                }
+                if (request == playbackRequest.get()) {
+                    if (toggledCurrent) {
+                        // Revalidate after releasing voice/message locks. A newer command cannot
+                        // authorize this retry, and unrelated completions cannot revive it early.
+                        drainAutoPlayLocked(request, retryInterrupted = true)
+                    } else {
+                        pendingAutoPlay.entries.removeAll { it.value.admissionInterrupted }
+                    }
                 }
             }
         }
@@ -991,33 +1002,49 @@ class FishAudioGenerationCoordinator(
         }
     }
 
-    private suspend fun drainAutoPlayLocked() {
-        val request = playbackRequest.get()
+    private suspend fun drainAutoPlayLocked(
+        request: Long = playbackRequest.get(),
+        retryInterrupted: Boolean = false
+    ) {
         while (request == playbackRequest.get()) {
             val next = pendingAutoPlay.values.minWithOrNull(
                 compareBy<PendingAutoPlay>(PendingAutoPlay::messageOrder)
                     .thenBy(PendingAutoPlay::createdAt)
             ) ?: return
             if (!next.terminal) return
-            pendingAutoPlay.remove(next.batchId)
-            val voices = next.voices?.takeIf { it.isNotEmpty() } ?: continue
-            if (foregroundSessionId != next.sessionId || foregroundGeneration.get() != next.foregroundGeneration) continue
+            val voices = next.voices?.takeIf { it.isNotEmpty() }
+            if (voices == null || foregroundSessionId != next.sessionId ||
+                foregroundGeneration.get() != next.foregroundGeneration) {
+                pendingAutoPlay.remove(next.batchId)
+                continue
+            }
+            if (next.admissionInterrupted && !retryInterrupted) return
+            var interrupted = false
             // A later completed batch can wait behind unfinished earlier audio while its reply changes.
             try {
                 voiceRepository.withCurrentPlaybackQueue(voices, chatRepository) { playable ->
                     if (playable.isEmpty()) return@withCurrentPlaybackQueue
                     withContext(Dispatchers.Main.immediate) {
-                        if (request == playbackRequest.get() && foregroundSessionId == next.sessionId &&
+                        if (request != playbackRequest.get()) interrupted = true
+                        else if (foregroundSessionId == next.sessionId &&
                             foregroundGeneration.get() == next.foregroundGeneration) {
                             playback.enqueueSequence(playable)
                         }
                     }
                 }
             } catch (cancelled: CancellationException) {
+                pendingAutoPlay.remove(next.batchId)
                 throw cancelled
             } catch (_: Exception) {
+                pendingAutoPlay.remove(next.batchId)
                 continue
             }
+            if (interrupted) {
+                // Only the matching manual outcome may consume or retry this interrupted head.
+                pendingAutoPlay[next.batchId] = next.copy(admissionInterrupted = true)
+                return
+            }
+            pendingAutoPlay.remove(next.batchId)
         }
     }
 
