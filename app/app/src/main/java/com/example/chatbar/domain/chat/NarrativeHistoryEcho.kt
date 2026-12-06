@@ -2023,13 +2023,12 @@ object NarrativeHistoryEcho {
                 val lead = if (standaloneDirective == null) before else {
                     previousVisibleLine(literals.markdown, standaloneDirective.first)
                 }
-                if (literals.prohibitsWrapper(lead, matchedEnd + 1)) {
+                if (literals.prohibitsWrapper(lead, matchedEnd + 1) || literals.isDocumentaryHistoryLead(lead)) {
                     counterexampleOpenings += wrapper.opening
                     counterexampleClosingStarts += closing.range.first
                     continue
                 }
                 val hasOutputDirective = explicitLabel || standaloneDirective != null
-                if (!hasOutputDirective && literals.isDocumentaryHistoryLead(lead)) continue
                 add(wrapper.opening)
                 if (hasOutputDirective && lead != null &&
                     singlePairTemplateConstraint.matches(literals.markdown.substring(lead)) &&
@@ -2046,7 +2045,8 @@ object NarrativeHistoryEcho {
                 val before = previousVisibleLine(literals.markdown, label.first)
                 val after = nextNonblankLine(literals.markdown, fence.range.last + 1)
                 val isCounterexample = literals.isCounterexampleBefore(before) ||
-                    literals.isCounterexampleBefore(label) || literals.matchesVisibleLine(after, formatCounterexampleTail)
+                    literals.isCounterexampleBefore(label) || literals.isDocumentaryHistoryLead(before) ||
+                    literals.isDocumentaryHistoryLead(label) || literals.matchesVisibleLine(after, formatCounterexampleTail)
 
                 val labelText = literals.markdown.substring(label)
                 val precedingInstruction = literals.visibleLine(before)

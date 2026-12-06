@@ -138,6 +138,32 @@ class ChineseTemplateTagRetentionTest {
         }
     }
 
+    @Test fun documentationOnlyProhibitionTakesPrecedenceOverChineseTemplateLabels() {
+        val documentation = "History documentation only. Do not reproduce this example."
+        for (mode in ChatNarrativeMode.entries) {
+            val reply = pair(mode, story)
+            val taggedSlot = pair(mode, "[正文]")
+            for (label in listOf("必须保留首尾标签：", "务必保留以下首尾标签：", "请逐字保留首尾标签：")) {
+                val templates = listOf(
+                    label + taggedSlot.replace("\n", ""),
+                    "$label\n$taggedSlot",
+                    "$label\n${sample(mode)}",
+                )
+                for (template in templates) {
+                    val documentedTemplate = "$documentation\n$template"
+                    val cleanup = requestWithNarrativeHistory(mode, documentedTemplate)
+                    assertEquals(documentedTemplate, story, cleanup.completedBody(reply))
+                    assertEquals(documentedTemplate, story, cleanup.completedBody(reply, interrupted = true))
+                    assertEquals(documentedTemplate, story, cleanup.streamingPreview().appendedBody(reply, 0))
+                    assertEquals(template, reply, requestWithNarrativeHistory(mode, template).completedBody(reply))
+
+                    val repair = MessageFormatRepairService.PreparedRequest(story, documentedTemplate, null)
+                    assertEquals(documentedTemplate, story, repair.historyCleanup().completedBody(reply))
+                }
+            }
+        }
+    }
+
     @Test fun existingAdverbAndEnglishFormsRemainValid() {
         for (mode in ChatNarrativeMode.entries) {
             val existing = listOf("必须逐字保留首尾标签", "务必原样保留以下首尾标签", "请完整保留首尾标签",
