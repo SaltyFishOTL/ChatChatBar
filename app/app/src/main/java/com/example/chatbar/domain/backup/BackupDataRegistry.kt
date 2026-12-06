@@ -120,11 +120,16 @@ object BackupDataRegistry {
     }
 
     /** Read the same durable resource fields as export, including old archive path references. */
-    internal fun retainReferencedMedia(directory: File, candidates: MutableSet<String>, types: Set<String>) {
+    internal fun retainReferencedMedia(directory: File, candidates: MutableSet<String>, types: Set<String>) =
+        retainReferencedMedia(directory, candidates, types) { }
+
+    internal fun retainReferencedMedia(directory: File, candidates: MutableSet<String>, types: Set<String>, checkActive: () -> Unit) {
+        checkActive()
         if (candidates.isEmpty()) return
         for (file in entityFiles(directory, types)) {
+            checkActive()
             file.strictUtf8Reader().use { reader ->
-                BackupJsonStream(reader, BackupMergeCatalog.discardWriter, editorDraft = file.parentFile?.name == "edit_drafts") { path, _ ->
+                BackupJsonStream(reader, BackupMergeCatalog.discardWriter, editorDraft = file.parentFile?.name == "edit_drafts", checkActive = checkActive) { path, _ ->
                     canonicalLocalMediaPath(directory, path)?.let(candidates::remove)
                     path
                 }.copy()

@@ -75,14 +75,27 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     suspend fun collectSafely() {
         // Entity rollback cannot reconstruct an image deleted before a restore commits.
         // Production restore holds this process-wide barrier across journal commit/recovery.
-        if (SaveSlotRestoreJournal.recording || LocalDataMaintenance.blocked.value) {
-            if (LocalDataMaintenance.blocked.value) collectAfterMaintenance()
+        if (SaveSlotRestoreJournal.recording || LocalDataMaintenance.backgroundBlocked.value) {
+            if (LocalDataMaintenance.backgroundBlocked.value) collectAfterMaintenance()
             return
         }
-        try { collect() }
+        try {
+            coroutineScope {
+                val collector = currentCoroutineContext().job
+                val yielding = launch(start = CoroutineStart.UNDISPATCHED) {
+                    LocalDataMaintenance.backgroundBlocked.first { it }
+                    collector.cancel(LocalDataMaintenance.BackgroundMaintenanceRequested())
+                }
+                try { collect() } finally { yielding.cancel() }
+            }
+        }
+        catch (e: LocalDataMaintenance.BackgroundMaintenanceRequested) {
+            currentCoroutineContext().ensureActive()
+            collectAfterMaintenance()
+        }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            if (LocalDataMaintenance.blocked.value) collectAfterMaintenance()
+            if (LocalDataMaintenance.backgroundBlocked.value) collectAfterMaintenance()
             // Keep both file and durable candidate when references cannot be read or deletion is refused.
             System.err.println("Player avatar cleanup deferred: ${e.javaClass.simpleName}")
         }
@@ -92,7 +105,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
         if (deferred) return@synchronized
         deferred = true
         scope.launch {
-            LocalDataMaintenance.blocked.first { !it }
+            LocalDataMaintenance.backgroundBlocked.first { !it }
             delay(50)
             synchronized(scheduling) { deferred = false }
             requestCollection()
@@ -103,7 +116,7 @@ internal class PlayerAvatarMediaRetention(private val storage: JsonFileStorage, 
     private suspend fun collect() = mutations.withLock {
         val rows = storage.loadAll(TYPE,Candidate.serializer(),requireComplete=true)
         val candidates = rows.mapNotNull { managedPath(it.path) }.toSet()
-        storage.deleteUnreferencedRegisteredMedia(candidates,BackupDataRegistry.entitySerializers.keys) { path ->
+        storage.deleteUnreferencedRegisteredMediaInBackground(candidates,BackupDataRegistry.entitySerializers.keys) { path ->
             if (managedPath(path)==path) Files.deleteIfExists(File(path).toPath())
         }
         for (row in rows) {
