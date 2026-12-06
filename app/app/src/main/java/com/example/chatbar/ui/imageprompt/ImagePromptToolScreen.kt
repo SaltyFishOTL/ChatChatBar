@@ -85,7 +85,6 @@ import com.example.chatbar.domain.image.NovelAiAspectRatio
 import com.example.chatbar.domain.image.NovelAiCharacterPromptDraft
 import com.example.chatbar.domain.image.NovelAiGenerationSettings
 import com.example.chatbar.domain.image.NovelAiGenerationAction
-import com.example.chatbar.domain.image.NovelAiImageSize
 import com.example.chatbar.domain.image.NovelAiStudioDraft
 import com.example.chatbar.domain.image.NovelAiGenerationChargeKind
 import com.example.chatbar.domain.image.NovelAiHistoryApplyMode
@@ -698,9 +697,8 @@ fun ImagePromptToolScreen(
     sizeEditorSettings?.let { openedSettings ->
         NovelAiStudioSizeDialog(
             settings = openedSettings,
-            inpaintOutputSize = state.draft.imageGuidance.baseImage?.takeIf {
-                state.draft.imageGuidance.action == NovelAiGenerationAction.INPAINT && it.isUsable
-            }?.let { NovelAiImageSize(it.width, it.height, "聚焦重绘") },
+            inpaintOutputSize = state.draft.imageGuidance
+                .takeIf { it.action == NovelAiGenerationAction.INPAINT }?.inpaintCanvasSize(),
             onDismiss = { sizeEditorSettings = null },
             onConfirm = { width, height ->
                 viewModel.updateGenerationSettings {

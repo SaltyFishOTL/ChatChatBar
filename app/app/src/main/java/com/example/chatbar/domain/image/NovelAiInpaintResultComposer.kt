@@ -9,7 +9,7 @@ object NovelAiInpaintResultComposer {
     fun compose(
         generatedPng: ByteArray,
         baseImage: NovelAiStudioAssetRef,
-        focusedPlan: NovelAiFocusedInpaintPlan,
+        focusedPlan: NovelAiInpaintPlan,
         blendMaskAlpha: ByteArray
     ): ByteArray {
         val generated = BitmapFactory.decodeByteArray(generatedPng, 0, generatedPng.size)

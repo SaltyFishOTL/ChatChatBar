@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -65,6 +66,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.chatbar.domain.image.NovelAiAspectRatio
+import com.example.chatbar.domain.image.NovelAiAutomaticFocus
+import com.example.chatbar.domain.image.NovelAiAutomaticFocusIssue
 import com.example.chatbar.domain.image.NovelAiFocusedInpaintPlanner
 import com.example.chatbar.domain.image.NovelAiFocusedInpaintRegion
 import com.example.chatbar.domain.image.NovelAiGenerationAction
@@ -74,6 +77,9 @@ import com.example.chatbar.domain.image.NovelAiSizeTier
 import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
+import com.example.chatbar.domain.image.NovelAiInpaintMaskEncoder
+import com.example.chatbar.domain.image.NovelAiInpaintMode
+import com.example.chatbar.domain.image.NovelAiPixelBounds
 import com.example.chatbar.domain.image.NovelAiPreciseReferenceDraft
 import com.example.chatbar.domain.image.NovelAiPreciseReferenceType
 import com.example.chatbar.domain.image.NovelAiPreciseReferenceWirePolicy
@@ -103,19 +109,21 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 private enum class GuidanceEditorTab(val label: String, val target: NovelAiImageUseTarget) {
     I2I("图生图", NovelAiImageUseTarget.IMAGE_TO_IMAGE),
-    INPAINT("聚焦重绘", NovelAiImageUseTarget.INPAINT),
+    INPAINT("重绘", NovelAiImageUseTarget.INPAINT),
     PRECISE("精确", NovelAiImageUseTarget.PRECISE_REFERENCE),
     VIBE("氛围", NovelAiImageUseTarget.VIBE_REFERENCE)
 }
 
 private enum class CanvasTool(val label: String) {
-    HARD("画笔"), SOFT("软笔"), ERASER("橡皮"), PICKER("吸色"), CROP("裁切"), FOCUS("聚焦")
+    HARD("画笔"), SOFT("软笔"), ERASER("橡皮"), PICKER("吸色"), CROP("裁切"), FOCUS("手动框选")
 }
 
 private enum class FocusResizeHandle(val horizontal: Int, val vertical: Int) {
@@ -130,6 +138,9 @@ private enum class FocusResizeHandle(val horizontal: Int, val vertical: Int) {
 }
 
 private data class CanvasPoint(val x: Float, val y: Float, val pressure: Float = 1f)
+private fun strokeWithTap(points: List<CanvasPoint>): List<CanvasPoint> =
+    if (points.size == 1) points + points.first().copy(x = points.first().x + 0.01f) else points
+
 private data class CanvasStroke(
     val points: List<CanvasPoint>,
     val color: Color,
@@ -183,7 +194,7 @@ fun NovelAiImageGuidanceEditor(
     initialTarget: NovelAiImageUseTarget? = null
 ) {
     val model = settings.model
-    var guidance by remember(initial) { mutableStateOf(initial) }
+    var guidance by remember { mutableStateOf(initial) }
     val scope = rememberCoroutineScope()
     val startingTab = initialTarget?.takeIf { it.isAvailableFor(model) }?.let(::tabForTarget)
         ?: defaultTab(initial, model)
@@ -192,15 +203,7 @@ fun NovelAiImageGuidanceEditor(
     var activeLayer by remember { mutableIntStateOf(0) }
     val undo = remember { mutableStateListOf<CanvasEditorSnapshot>() }
     val redo = remember { mutableStateListOf<CanvasEditorSnapshot>() }
-    var tool by remember {
-        mutableStateOf(
-            if (startingTab == GuidanceEditorTab.INPAINT && initial.focusedInpaintRegion == null) {
-                CanvasTool.FOCUS
-            } else {
-                CanvasTool.HARD
-            }
-        )
-    }
+    var tool by remember { mutableStateOf(CanvasTool.HARD) }
     val activeStroke = remember { mutableStateListOf<CanvasPoint>() }
     var activeFocusResizeHandle by remember { mutableStateOf<FocusResizeHandle?>(null) }
     var focusResizePreviewRegion by remember { mutableStateOf<NovelAiFocusedInpaintRegion?>(null) }
@@ -223,6 +226,23 @@ fun NovelAiImageGuidanceEditor(
     var lastGuidanceHistoryAt by remember { mutableLongStateOf(0L) }
     val tabStates = remember { mutableMapOf<GuidanceEditorTab, CanvasTabState>() }
     val targetAsset = assetFor(tab, guidance)
+    val inpaintMode = guidance.effectiveInpaintMode
+    val trackPaint = tab == GuidanceEditorTab.INPAINT && inpaintMode != NovelAiInpaintMode.STANDARD
+    var paintedBounds by remember(trackPaint, sourceBitmap, maskSourceBitmap) {
+        mutableStateOf<NovelAiPixelBounds?>(null)
+    }
+    val autoFocus = if (tab == GuidanceEditorTab.INPAINT && inpaintMode == NovelAiInpaintMode.AUTO_FOCUS) {
+        sourceBitmap?.let { bitmap ->
+            NovelAiFocusedInpaintPlanner.fromMask(
+                bitmap.width, bitmap.height, paintedBounds, guidance.focusedInpaintMinimumContext
+            )
+        }
+    } else null
+    val displayedFocus = when (inpaintMode) {
+        NovelAiInpaintMode.AUTO_FOCUS -> autoFocus?.region
+        NovelAiInpaintMode.MANUAL_FOCUS -> guidance.focusedInpaintRegion
+        NovelAiInpaintMode.STANDARD -> null
+    }
     fun currentSnapshot() = CanvasEditorSnapshot(
         base = sourceBitmap,
         mask = maskSourceBitmap,
@@ -267,6 +287,17 @@ fun NovelAiImageGuidanceEditor(
         guidance = next
         lastGuidanceHistoryKey = historyKey
         lastGuidanceHistoryAt = now
+    }
+    fun changeInpaintMode(mode: NovelAiInpaintMode) {
+        if (mode == guidance.effectiveInpaintMode) return
+        pushCurrentUndo()
+        guidance = guidance.copy(
+            inpaintMode = mode,
+            focusedInpaintRegion = if (mode == NovelAiInpaintMode.MANUAL_FOCUS) {
+                autoFocus?.region ?: guidance.focusedInpaintRegion
+            } else guidance.focusedInpaintRegion
+        )
+        if (mode != NovelAiInpaintMode.MANUAL_FOCUS && tool == CanvasTool.FOCUS) tool = CanvasTool.HARD
     }
     fun currentTabState() = CanvasTabState(
         assetPath = assetFor(tab, guidance)?.path,
@@ -355,13 +386,18 @@ fun NovelAiImageGuidanceEditor(
             NovelAiImageUseTarget.IMAGE_TO_IMAGE -> guidance.copy(
                 action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
                 baseImage = asset,
-                maskImage = null
+                maskImage = null,
+                focusedInpaintRegion = null,
+                inpaintMaskBounds = null
             )
             NovelAiImageUseTarget.INPAINT -> guidance.copy(
                 action = NovelAiGenerationAction.INPAINT,
                 baseImage = asset,
                 maskImage = mask,
-                focusedInpaintRegion = null
+                focusedInpaintRegion = null,
+                inpaintMaskBounds = null,
+                inpaintMode = if (inpaintMode == NovelAiInpaintMode.STANDARD) inpaintMode
+                    else NovelAiInpaintMode.AUTO_FOCUS
             )
             NovelAiImageUseTarget.PRECISE_REFERENCE -> guidance.copy(
                 referenceMode = NovelAiReferenceMode.PRECISE,
@@ -383,10 +419,11 @@ fun NovelAiImageGuidanceEditor(
 
     LaunchedEffect(guidance) { onCheckpoint(guidance) }
 
-    LaunchedEffect(tab) {
-        if (tab == GuidanceEditorTab.INPAINT && tool !in setOf(CanvasTool.FOCUS, CanvasTool.HARD, CanvasTool.ERASER)) {
-            tool = if (guidance.focusedInpaintRegion == null) CanvasTool.FOCUS else CanvasTool.HARD
-        }
+    LaunchedEffect(tab, inpaintMode) {
+        if (tab != GuidanceEditorTab.INPAINT) return@LaunchedEffect
+        if (tool !in setOf(CanvasTool.FOCUS, CanvasTool.HARD, CanvasTool.ERASER) ||
+            tool == CanvasTool.FOCUS && inpaintMode != NovelAiInpaintMode.MANUAL_FOCUS
+        ) tool = CanvasTool.HARD
     }
 
     LaunchedEffect(targetAsset?.path, guidance.maskImage?.path, tab) {
@@ -421,6 +458,39 @@ fun NovelAiImageGuidanceEditor(
         brushColor = if (tab == GuidanceEditorTab.INPAINT) Color.White else Color.White
     }
 
+    LaunchedEffect(trackPaint, sourceBitmap, maskSourceBitmap) {
+        if (!trackPaint) return@LaunchedEffect
+        val bitmap = sourceBitmap ?: return@LaunchedEffect
+        val storedMask = maskSourceBitmap
+        var scratch: Bitmap? = null
+        try {
+            snapshotFlow {
+                val committed = layers.toList()
+                val pending = activeStroke.toList()
+                if (pending.isEmpty() || (tool != CanvasTool.HARD && tool != CanvasTool.ERASER)) committed
+                else committed.mapIndexed { index, layer ->
+                    if (index != activeLayer) layer
+                    else layer.copy(
+                        strokes = layer.strokes + CanvasStroke(
+                            strokeWithTap(pending), Color.White, brushSize, 1f,
+                            erase = tool == CanvasTool.ERASER, soft = false
+                        )
+                    )
+                }
+            }.conflate().collect { drawnLayers ->
+                paintedBounds = withContext(Dispatchers.Default) {
+                    val target = scratch ?: Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                        .also { scratch = it }
+                    renderCanvas(bitmap, drawnLayers, true, storedMask, target, binarizeOutput = false)
+                    NovelAiInpaintMaskEncoder.paintedBounds(target)
+                }
+                delay(48)
+            }
+        } finally {
+            scratch?.recycle()
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -436,6 +506,7 @@ fun NovelAiImageGuidanceEditor(
                                 lastGuidanceHistoryKey = null
                                 lastGuidanceHistoryAt = 0L
                                 restoreSnapshot(next)
+                                 tabStates[tab] = currentTabState()
                             }
                         }, enabled = undo.isNotEmpty())
                         CbIconButton(AppIcons.Redo, "重做", {
@@ -444,6 +515,7 @@ fun NovelAiImageGuidanceEditor(
                                 lastGuidanceHistoryKey = null
                                 lastGuidanceHistoryAt = 0L
                                 restoreSnapshot(next)
+                                 tabStates[tab] = currentTabState()
                             }
                         }, enabled = redo.isNotEmpty())
                         CbButton(if (saving) "保存中" else "完成", {
@@ -454,66 +526,72 @@ fun NovelAiImageGuidanceEditor(
                                 try {
                                     var updated = guidance
                                     GuidanceEditorTab.entries.forEach { mode ->
-                                    val state = tabStates[mode] ?: return@forEach
-                                    val original = state.snapshot.base ?: return@forEach
-                                    val hasLayerEdits = state.snapshot.layers.any {
-                                        it.fill != null || it.strokes.isNotEmpty()
-                                    }
-                                    if (!state.snapshot.sourceTransformed && !hasLayerEdits) return@forEach
-                                    if (mode == GuidanceEditorTab.INPAINT) {
-                                        val rendered = withContext(Dispatchers.Default) {
-                                            renderCanvas(
-                                                original,
-                                                state.snapshot.layers,
-                                                true,
-                                                state.snapshot.mask
+                                        val state = tabStates[mode] ?: return@forEach
+                                        val original = state.snapshot.base ?: return@forEach
+                                        if (mode == GuidanceEditorTab.INPAINT &&
+                                            (state.assetPath != guidance.baseImage?.path || state.maskPath != guidance.maskImage?.path)
+                                        ) return@forEach
+                                        val hasLayerEdits = state.snapshot.layers.any {
+                                            it.fill != null || it.strokes.isNotEmpty()
+                                        }
+                                        val canvasChanged = state.snapshot.sourceTransformed || hasLayerEdits
+                                        if (!canvasChanged && mode != GuidanceEditorTab.INPAINT) return@forEach
+                                        if (mode == GuidanceEditorTab.INPAINT) {
+                                            val rendered = if (canvasChanged) withContext(Dispatchers.Default) {
+                                                renderCanvas(original, state.snapshot.layers, true, state.snapshot.mask)
+                                            } else null
+                                            val (savedMask, bounds) = try {
+                                                val mask = rendered ?: state.snapshot.mask
+                                                val bounds = mask?.let { withContext(Dispatchers.Default) {
+                                                    NovelAiInpaintMaskEncoder.paintedBounds(it)
+                                                } }
+                                                val asset = if (rendered != null && bounds != null) persistBitmap(rendered, true)
+                                                    else updated.maskImage.takeIf { rendered == null && bounds != null }
+                                                asset?.copy(containsPaint = true) to bounds
+                                            } finally {
+                                                rendered?.recycle()
+                                            }
+                                            val savedBase = if (state.snapshot.sourceTransformed) {
+                                                persistBitmap(original, false)
+                                            } else {
+                                                updated.baseImage
+                                            }
+                                            updated = updated.copy(
+                                                baseImage = savedBase,
+                                                maskImage = savedMask,
+                                                inpaintMaskBounds = bounds
                                             )
-                                        }
-                                        val savedMask = try {
-                                            persistBitmap(rendered, true)
-                                        } finally {
-                                            rendered.recycle()
-                                        }
-                                        val savedBase = if (state.snapshot.sourceTransformed) {
-                                            persistBitmap(original, false)
                                         } else {
-                                            updated.baseImage
+                                            val rendered = withContext(Dispatchers.Default) {
+                                                renderCanvas(original, state.snapshot.layers, false)
+                                            }
+                                            val saved = try {
+                                                persistBitmap(rendered, false)
+                                            } finally {
+                                                rendered.recycle()
+                                            }
+                                            updated = when (mode) {
+                                                GuidanceEditorTab.I2I -> updated.copy(baseImage = saved)
+                                                GuidanceEditorTab.PRECISE -> updated.copy(
+                                                    preciseReference = updated.preciseReference.copy(asset = saved)
+                                                )
+                                                GuidanceEditorTab.VIBE -> updated.copy(
+                                                    vibes = updated.vibes.mapIndexed { index, vibe ->
+                                                        if (index == updated.vibes.lastIndex) {
+                                                            vibe.copy(asset = saved, encodedVibe = null)
+                                                        } else vibe
+                                                    }
+                                                )
+                                                GuidanceEditorTab.INPAINT -> updated
+                                            }
                                         }
-                                        updated = updated.copy(
-                                            baseImage = savedBase,
-                                            maskImage = savedMask.copy(containsPaint = true)
-                                        )
-                                    } else {
-                                        val rendered = withContext(Dispatchers.Default) {
-                                            renderCanvas(original, state.snapshot.layers, false)
-                                        }
-                                        val saved = try {
-                                            persistBitmap(rendered, false)
-                                        } finally {
-                                            rendered.recycle()
-                                        }
-                                        updated = when (mode) {
-                                            GuidanceEditorTab.I2I -> updated.copy(baseImage = saved)
-                                            GuidanceEditorTab.PRECISE -> updated.copy(
-                                                preciseReference = updated.preciseReference.copy(asset = saved)
-                                            )
-                                            GuidanceEditorTab.VIBE -> updated.copy(
-                                                vibes = updated.vibes.mapIndexed { index, vibe ->
-                                                    if (index == updated.vibes.lastIndex) {
-                                                        vibe.copy(asset = saved, encodedVibe = null)
-                                                    } else vibe
-                                                }
-                                            )
-                                            GuidanceEditorTab.INPAINT -> updated
-                                        }
-                                    }
                                     }
                                     onSave(updated)
                                 } finally {
                                     saving = false
                                 }
                             }
-                        }, size = ButtonSize.Xs, enabled = !saving)
+                        }, size = ButtonSize.Xs, enabled = !saving && activeStroke.isEmpty())
                     }
                 )
 
@@ -549,24 +627,28 @@ fun NovelAiImageGuidanceEditor(
                     tab,
                     settings,
                     guidance,
+                    autoFocus,
+                    hasPaint = paintedBounds != null,
+                    onInpaintMode = ::changeInpaintMode,
                     onClearMask = {
-                        sourceBitmap?.let { base ->
+                        if (sourceBitmap != null) {
                             pushCurrentUndo()
-                            val empty = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888).apply {
-                                eraseColor(AndroidColor.BLACK)
-                            }
-                            maskSourceBitmap = empty
-                            maskOverlay = createMaskOverlay(empty).asImageBitmap()
+                            maskSourceBitmap = null
+                            maskOverlay = null
                             layers.clear()
                             layers += CanvasLayer(name = "蒙版")
                             activeLayer = 0
                         }
                         guidance = guidance.copy(
                             maskImage = null,
-                            focusedInpaintRegion = null
+                            focusedInpaintRegion = null,
+                            inpaintMaskBounds = null,
+                            inpaintMode = if (inpaintMode == NovelAiInpaintMode.STANDARD) inpaintMode
+                                else NovelAiInpaintMode.AUTO_FOCUS
                         )
                         activeStroke.clear()
-                        tool = CanvasTool.FOCUS
+                        tool = CanvasTool.HARD
+                        tabStates[tab] = currentTabState()
                     },
                     onGuidance = ::applyGuidanceChange
                 )
@@ -598,6 +680,7 @@ fun NovelAiImageGuidanceEditor(
                                     tool,
                                     tab,
                                     activeLayer,
+                                    inpaintMode,
                                     guidance.focusedInpaintRegion,
                                     guidance.focusedInpaintMinimumContext
                                 ) {
@@ -682,9 +765,7 @@ fun NovelAiImageGuidanceEditor(
                                                 guidance = guidance.copy(focusedInpaintRegion = resized)
                                             }
                                         } else if (drawing && activeStroke.isNotEmpty()) {
-                                            val current = activeStroke.toList().let { points ->
-                                                if (points.size == 1) points + points.first().copy(x = points.first().x + 0.01f) else points
-                                            }
+                                            val current = strokeWithTap(activeStroke.toList())
                                             if (tool == CanvasTool.FOCUS && tab == GuidanceEditorTab.INPAINT) {
                                                 sourceBitmap?.let { bitmap ->
                                                     focusedRegionFromPoints(
@@ -726,11 +807,6 @@ fun NovelAiImageGuidanceEditor(
                                                         tool == CanvasTool.SOFT
                                                     )
                                                 )
-                                                if (tab == GuidanceEditorTab.INPAINT) {
-                                                    guidance = guidance.copy(
-                                                        maskImage = guidance.maskImage?.copy(containsPaint = true)
-                                                    )
-                                                }
                                             }
                                         }
                                         activeStroke.clear()
@@ -749,7 +825,8 @@ fun NovelAiImageGuidanceEditor(
                                 brushSize,
                                 opacity,
                                 tab == GuidanceEditorTab.INPAINT,
-                                guidance.focusedInpaintRegion,
+                                displayedFocus,
+                                inpaintMode == NovelAiInpaintMode.AUTO_FOCUS,
                                 focusResizePreviewRegion,
                                 activeFocusResizeHandle,
                                 guidance.focusedInpaintMinimumContext,
@@ -773,12 +850,16 @@ fun NovelAiImageGuidanceEditor(
                 if (source != null) {
                     CanvasToolBar(
                         tool = tool,
-                        onTool = { tool = it },
+                        onTool = {
+                            if (it == CanvasTool.FOCUS) changeInpaintMode(NovelAiInpaintMode.MANUAL_FOCUS)
+                            tool = it
+                        },
                         brushSize = brushSize,
                         onBrushSize = { brushSize = it },
                         opacity = opacity,
                         onOpacity = { opacity = it },
                         maskMode = tab == GuidanceEditorTab.INPAINT,
+                        allowFocusTool = inpaintMode != NovelAiInpaintMode.STANDARD,
                         focusedInpaintMinimumContext = guidance.focusedInpaintMinimumContext,
                         onFocusedInpaintMinimumContext = { value ->
                             applyGuidanceChange(
@@ -793,9 +874,6 @@ fun NovelAiImageGuidanceEditor(
                             layers[activeLayer] = layers[activeLayer].copy(
                                 fill = if (tab == GuidanceEditorTab.INPAINT) Color.White else brushColor
                             )
-                            if (tab == GuidanceEditorTab.INPAINT) {
-                                guidance = guidance.copy(maskImage = guidance.maskImage?.copy(containsPaint = true))
-                            }
                         },
                         onRotate = {
                             sourceBitmap?.let { current ->
@@ -855,8 +933,13 @@ fun NovelAiImageGuidanceEditor(
                                             maskSourceBitmap = resized.second
                                             maskOverlay = resized.second?.let(::createMaskOverlay)?.asImageBitmap()
                                             sourceTransformed = true
-                                            guidance = guidance.copy(focusedInpaintRegion = null)
-                                            tool = CanvasTool.FOCUS
+                                            guidance = guidance.copy(
+                                                focusedInpaintRegion = null,
+                                                inpaintMaskBounds = null,
+                                                inpaintMode = if (inpaintMode == NovelAiInpaintMode.STANDARD) inpaintMode
+                                                    else NovelAiInpaintMode.AUTO_FOCUS
+                                            )
+                                            tool = CanvasTool.HARD
                                         }
                                     }
                                 }
@@ -980,6 +1063,7 @@ private fun CanvasToolBar(
     opacity: Float,
     onOpacity: (Float) -> Unit,
     maskMode: Boolean,
+    allowFocusTool: Boolean,
     focusedInpaintMinimumContext: Int,
     onFocusedInpaintMinimumContext: (Int) -> Unit,
     brushColor: Color,
@@ -1007,7 +1091,10 @@ private fun CanvasToolBar(
                 horizontalArrangement = Arrangement.spacedBy(ChatBarSpacing.xs)
             ) {
                 CanvasTool.entries
-                    .filter { !maskMode || it in setOf(CanvasTool.FOCUS, CanvasTool.HARD, CanvasTool.ERASER) }
+                    .filter {
+                        if (maskMode) it == CanvasTool.HARD || it == CanvasTool.ERASER ||
+                            it == CanvasTool.FOCUS && allowFocusTool else it != CanvasTool.FOCUS
+                    }
                     .forEach { item -> CbChoiceChip(item.label, tool == item, { onTool(item) }) }
                 CbButton(
                     "填充",
@@ -1023,7 +1110,7 @@ private fun CanvasToolBar(
                     size = ButtonSize.Sm
                 )
             }
-            if (maskMode && tool == CanvasTool.FOCUS) {
+            if (maskMode && allowFocusTool && (tool == CanvasTool.FOCUS || showCanvasTools)) {
                 EditorSlider(
                     "最小上下文",
                     "${focusedInpaintMinimumContext}px",
@@ -1031,7 +1118,8 @@ private fun CanvasToolBar(
                     NovelAiFocusedInpaintPlanner.MINIMUM_CONTEXT_PIXELS.toFloat()..
                         NovelAiFocusedInpaintPlanner.MAXIMUM_CONTEXT_PIXELS.toFloat()
                 ) { onFocusedInpaintMinimumContext(it.toInt()) }
-            } else {
+            }
+            if (tool != CanvasTool.FOCUS) {
                 EditorSlider("笔刷大小", brushSize.toInt().toString(), brushSize, 2f..160f, onBrushSize)
             }
             if (!maskMode) {
@@ -1214,6 +1302,9 @@ private fun GuidanceParameterBar(
     tab: GuidanceEditorTab,
     settings: NovelAiGenerationSettings,
     guidance: NovelAiImageGuidanceDraft,
+    autoFocus: NovelAiAutomaticFocus?,
+    hasPaint: Boolean,
+    onInpaintMode: (NovelAiInpaintMode) -> Unit,
     onClearMask: () -> Unit,
     onGuidance: (String, NovelAiImageGuidanceDraft) -> Unit
 ) {
@@ -1232,18 +1323,38 @@ private fun GuidanceParameterBar(
                 EditorSlider("重绘强度", "%.2f".format(guidance.inpaintStrength), guidance.inpaintStrength, 0f..1f) {
                     onGuidance("inpaint:strength", guidance.copy(inpaintStrength = it))
                 }
+                val mode = guidance.effectiveInpaintMode
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        SettingsSwitch(mode != NovelAiInpaintMode.STANDARD, { checked ->
+                            onInpaintMode(if (checked) NovelAiInpaintMode.AUTO_FOCUS else NovelAiInpaintMode.STANDARD)
+                        }, label = "免费聚焦")
+                    }
+                    CbButton("清空蒙版", onClearMask, size = ButtonSize.Sm, variant = ButtonVariant.Ghost)
+                }
+                val warning = autoFocus?.issue?.takeUnless { it == NovelAiAutomaticFocusIssue.EMPTY_MASK }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     CbText(
                         when {
-                            guidance.focusedInpaintRegion == null -> "请使用“聚焦”工具框选重绘范围"
-                            guidance.hasMask -> "蓝色蒙版会被重绘；橙框内保留最小上下文"
-                            else -> "蒙版为空；橙框内部会被整体重绘"
+                            warning != null -> warning.message
+                            mode == NovelAiInpaintMode.STANDARD -> "普通重绘 · 整张画布作为上下文"
+                            mode == NovelAiInpaintMode.AUTO_FOCUS -> if (hasPaint) "已按蒙版自动框选"
+                                else "涂抹要重绘的位置，聚焦框自动更新"
+                            guidance.focusedInpaintRegion == null -> "拖动画布框选聚焦范围"
+                            hasPaint -> "按手动聚焦框重绘蓝色蒙版"
+                            else -> "手动框内无蒙版时重绘整块"
                         },
                         Modifier.weight(1f),
-                        color = ChatBarTheme.colors.mutedForeground,
+                        color = if (warning != null) ChatBarTheme.colors.destructive else ChatBarTheme.colors.mutedForeground,
                         style = ChatBarTheme.typography.caption
                     )
-                    CbButton("清空蒙版", onClearMask, size = ButtonSize.Sm, variant = ButtonVariant.Ghost)
+                    if (warning != null) {
+                        CbButton("切换普通重绘", { onInpaintMode(NovelAiInpaintMode.STANDARD) },
+                            size = ButtonSize.Sm, variant = ButtonVariant.Outline)
+                    } else if (mode == NovelAiInpaintMode.MANUAL_FOCUS) {
+                        CbButton("自动框选", { onInpaintMode(NovelAiInpaintMode.AUTO_FOCUS) },
+                            size = ButtonSize.Sm, variant = ButtonVariant.Ghost)
+                    }
                 }
             }
             GuidanceEditorTab.PRECISE -> {
@@ -1541,6 +1652,7 @@ private fun DrawScope.drawEditorCanvas(
     opacity: Float,
     maskMode: Boolean,
     focusedInpaintRegion: NovelAiFocusedInpaintRegion?,
+    automaticFocus: Boolean,
     focusResizePreviewRegion: NovelAiFocusedInpaintRegion?,
     activeFocusResizeHandle: FocusResizeHandle?,
     focusedInpaintMinimumContext: Int,
@@ -1627,7 +1739,7 @@ private fun DrawScope.drawEditorCanvas(
                 val imageBottom = top + image.height * scale
                 val saved = canvas.save()
                 canvas.clipRect(left, top, imageRight, imageBottom)
-                val shade = AndroidPaint().apply { color = AndroidColor.argb(112, 0, 0, 0) }
+                val shade = AndroidPaint().apply { color = AndroidColor.argb(if (automaticFocus) 40 else 112, 0, 0, 0) }
                 canvas.drawRect(left, top, imageRight, focusTop, shade)
                 canvas.drawRect(left, focusBottom, imageRight, imageBottom, shade)
                 canvas.drawRect(left, focusTop, focusLeft, focusBottom, shade)
@@ -1720,9 +1832,10 @@ private fun renderCanvas(
     original: Bitmap,
     layers: List<CanvasLayer>,
     maskMode: Boolean,
-    existingMask: Bitmap? = null
+    existingMask: Bitmap? = null,
+    output: Bitmap = Bitmap.createBitmap(original.width, original.height, Bitmap.Config.ARGB_8888),
+    binarizeOutput: Boolean = true
 ): Bitmap {
-    val output = Bitmap.createBitmap(original.width, original.height, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(output)
     if (maskMode) {
         canvas.drawColor(AndroidColor.BLACK)
@@ -1763,7 +1876,7 @@ private fun renderCanvas(
         }
         checkpoint?.let(canvas::restoreToCount)
     }
-    if (maskMode) binarizeMask(output)
+    if (maskMode && binarizeOutput) binarizeMask(output)
     return output
 }
 

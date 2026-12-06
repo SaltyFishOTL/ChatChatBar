@@ -44,10 +44,11 @@ import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiImageModelResolution
 import com.example.chatbar.domain.image.NovelAiImageCostEstimator
 import com.example.chatbar.domain.image.NovelAiGenerationAction
-import com.example.chatbar.domain.image.NovelAiFocusedInpaintPlan
-import com.example.chatbar.domain.image.NovelAiFocusedInpaintProcessor
 import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
+import com.example.chatbar.domain.image.NovelAiInpaintMode
+import com.example.chatbar.domain.image.NovelAiInpaintPlan
+import com.example.chatbar.domain.image.NovelAiInpaintProcessor
 import com.example.chatbar.domain.image.NovelAiInpaintResultComposer
 import com.example.chatbar.domain.image.NovelAiPreparedImageGuidance
 import com.example.chatbar.domain.image.NovelAiPreparedPreciseReference
@@ -103,8 +104,8 @@ import kotlinx.coroutines.withContext
 private data class PreparedImageGuidanceResult(
     val guidance: NovelAiPreparedImageGuidance,
     val updatedDraft: NovelAiImageGuidanceDraft,
-    val focusedInpaintPlan: NovelAiFocusedInpaintPlan? = null,
-    val focusedInpaintBlendMask: ByteArray? = null
+    val inpaintPlan: NovelAiInpaintPlan? = null,
+    val inpaintBlendMask: ByteArray? = null
 )
 
 enum class ImagePromptToolPhase {
@@ -700,6 +701,8 @@ class ImagePromptToolViewModel : ViewModel() {
                         imageGuidance = applied.imageGuidance.copy(
                             baseImage = base,
                             maskImage = mask,
+                            focusedInpaintRegion = null,
+                            inpaintMaskBounds = null,
                             action = embedded.action.takeIf {
                                 base != null && (it != NovelAiGenerationAction.INPAINT || mask != null)
                             } ?: NovelAiGenerationAction.TEXT_TO_IMAGE,
@@ -1177,12 +1180,16 @@ class ImagePromptToolViewModel : ViewModel() {
                     NovelAiImageUseTarget.IMAGE_TO_IMAGE -> snapshot.draft.imageGuidance.copy(
                         action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
                         baseImage = asset,
-                        maskImage = null
+                        maskImage = null,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.INPAINT -> snapshot.draft.imageGuidance.copy(
                         action = NovelAiGenerationAction.INPAINT,
                         baseImage = asset,
-                        maskImage = mask
+                        maskImage = mask,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.PRECISE_REFERENCE -> snapshot.draft.imageGuidance.copy(
                         referenceMode = NovelAiReferenceMode.PRECISE,
@@ -1405,7 +1412,7 @@ class ImagePromptToolViewModel : ViewModel() {
                         val preparedGuidance = preparedResult.guidance
                         val generationDraft = draft.copy(imageGuidance = preparedResult.updatedDraft)
                         generationSource = generationDraft
-                        val requestImageSize = preparedResult.focusedInpaintPlan?.requestSize
+                        val requestImageSize = preparedResult.inpaintPlan?.requestSize
                             ?: requestSettings.imageSize()
                         val images = mutableListOf<ByteArray>()
                         var streamError: String? = null
@@ -1441,13 +1448,13 @@ class ImagePromptToolViewModel : ViewModel() {
                                     )
                                 }
                                 is NovelAiImageEvent.Final -> {
-                                    val finalImage = if (preparedResult.focusedInpaintPlan != null) {
+                                    val finalImage = if (preparedResult.inpaintPlan != null) {
                                         withContext(Dispatchers.Default) {
                                             NovelAiInpaintResultComposer.compose(
                                                 generatedPng = event.image,
                                                 baseImage = requireNotNull(generationDraft.imageGuidance.baseImage),
-                                                focusedPlan = preparedResult.focusedInpaintPlan,
-                                                blendMaskAlpha = requireNotNull(preparedResult.focusedInpaintBlendMask)
+                                                focusedPlan = preparedResult.inpaintPlan,
+                                                blendMaskAlpha = requireNotNull(preparedResult.inpaintBlendMask)
                                             )
                                         }
                                     } else {
@@ -1800,12 +1807,15 @@ class ImagePromptToolViewModel : ViewModel() {
                 encodedById[vibe.id]?.let { vibe.copy(encodedVibe = com.example.chatbar.domain.image.NovelAiInlinePayloadStore(ChatBarApp.instance.filesDir).retain(it)) } ?: vibe
             }
         )
-        val focusedInpaint = if (guidance.action == NovelAiGenerationAction.INPAINT) {
-            NovelAiFocusedInpaintProcessor.prepare(
-                baseImage = requireNotNull(guidance.baseImage) { "聚焦重绘缺少原图" },
+        val inpaint = if (guidance.action == NovelAiGenerationAction.INPAINT) {
+            NovelAiInpaintProcessor.prepare(
+                baseImage = requireNotNull(guidance.baseImage) { "重绘缺少原图" },
                 originalMask = guidance.maskImage,
-                region = requireNotNull(guidance.focusedInpaintRegion) { "聚焦重绘缺少聚焦区域" },
-                minimumContextPixels = guidance.focusedInpaintMinimumContext
+                region = if (guidance.usesFocusedInpaint) {
+                    requireNotNull(guidance.resolvedFocusRegion()) { "聚焦重绘缺少有效聚焦区域" }
+                } else null,
+                minimumContextPixels = guidance.focusedInpaintMinimumContext,
+                allowUnpaintedRegion = guidance.effectiveInpaintMode == NovelAiInpaintMode.MANUAL_FOCUS
             )
         } else {
             null
@@ -1813,8 +1823,8 @@ class ImagePromptToolViewModel : ViewModel() {
         PreparedImageGuidanceResult(
             guidance = NovelAiPreparedImageGuidance(
                 action = guidance.action,
-                imageBase64 = focusedInpaint?.imageBase64 ?: encodedFile(guidance.baseImage),
-                maskBase64 = focusedInpaint?.maskBase64,
+                imageBase64 = inpaint?.imageBase64 ?: encodedFile(guidance.baseImage),
+                maskBase64 = inpaint?.maskBase64,
                 imageToImageStrength = guidance.imageToImageStrength,
                 imageToImageNoise = guidance.imageToImageNoise,
                 inpaintStrength = guidance.inpaintStrength,
@@ -1831,8 +1841,8 @@ class ImagePromptToolViewModel : ViewModel() {
                 vibes = preparedVibes
             ),
             updatedDraft = updated,
-            focusedInpaintPlan = focusedInpaint?.plan,
-            focusedInpaintBlendMask = focusedInpaint?.blendMaskAlpha
+            inpaintPlan = inpaint?.plan,
+            inpaintBlendMask = inpaint?.blendMaskAlpha
         )
     }
 

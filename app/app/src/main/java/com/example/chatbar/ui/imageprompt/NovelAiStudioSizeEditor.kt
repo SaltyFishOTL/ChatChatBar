@@ -99,12 +99,12 @@ internal fun NovelAiStudioSizeDialog(
                 val divisor = greatestCommonDivisor(preview.width, preview.height)
                 val label = "${preview.width} × ${preview.height} · ${preview.width / divisor}:${preview.height / divisor}"
                 CbText(
-                    if (inpaintOutputSize != null) "聚焦重绘最终画布 · $label" else "最终尺寸 · $label",
+                    if (inpaintOutputSize != null) "重绘最终画布 · $label" else "最终尺寸 · $label",
                     style = ChatBarTheme.typography.caption
                 )
                 if (inpaintOutputSize != null) {
                     CbText(
-                        "聚焦重绘保留原图尺寸；上方宽高用于普通生图。",
+                        "重绘保留原图尺寸。上方宽高用于其他生图模式。",
                         style = ChatBarTheme.typography.caption,
                         color = ChatBarTheme.colors.mutedForeground
                     )

@@ -7,6 +7,23 @@ import org.junit.Test
 
 class NovelAiFocusedInpaintPlannerTest {
     @Test
+    fun automaticFocusUsesAllPaintPlusContextAndRecoversAfterErasing() {
+        val edge = NovelAiPixelBounds(0, 400, 560, 620)
+        val scattered = NovelAiPixelBounds(96, 96, 928, 928)
+        val corrected = NovelAiPixelBounds(410, 400, 560, 620)
+        fun auto(bounds: NovelAiPixelBounds?) = NovelAiFocusedInpaintPlanner.fromMask(1024, 1024, bounds, 96)
+
+        assertEquals(NovelAiAutomaticFocusIssue.EMPTY_MASK, auto(null).issue)
+        assertEquals(NovelAiAutomaticFocusIssue.TOO_CLOSE_TO_EDGE, auto(edge).issue)
+        assertEquals(NovelAiAutomaticFocusIssue.TOO_WIDE, auto(scattered).issue)
+        val region = requireNotNull(auto(corrected).region)
+        val plan = NovelAiFocusedInpaintPlanner.plan(1024, 1024, region, 96)
+        assertEquals(NovelAiPixelBounds(314, 304, 656, 716), plan.crop)
+        assertEquals(corrected.width, plan.innerMaskBounds.width)
+        assertEquals(corrected.height, plan.innerMaskBounds.height)
+    }
+
+    @Test
     fun explicitSelectionBecomesExactFocusedCrop() {
         val selection = NovelAiPixelBounds(800, 600, 1200, 1000)
         val plan = NovelAiFocusedInpaintPlanner.plan(2000, 1600, selection, 96)

@@ -353,12 +353,16 @@ class NovelAiHistoryViewModel : ViewModel() {
                     NovelAiImageUseTarget.IMAGE_TO_IMAGE -> current.imageGuidance.copy(
                         action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
                         baseImage = asset,
-                        maskImage = null
+                        maskImage = null,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.INPAINT -> current.imageGuidance.copy(
                         action = NovelAiGenerationAction.INPAINT,
                         baseImage = asset,
-                        maskImage = mask
+                        maskImage = mask,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.PRECISE_REFERENCE -> current.imageGuidance.copy(
                         referenceMode = NovelAiReferenceMode.PRECISE,

@@ -30,7 +30,6 @@ import androidx.compose.ui.unit.dp
 import com.example.chatbar.domain.image.DesignedCharacterCenter
 import com.example.chatbar.domain.image.NovelAiCharacterPositionPolicy
 import com.example.chatbar.domain.image.NovelAiGenerationAction
-import com.example.chatbar.domain.image.NovelAiFocusedInpaintPlanner
 import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiStudioDraft
 import com.example.chatbar.ui.kit.ButtonVariant
@@ -72,24 +71,24 @@ internal fun NovelAiCharacterPositionDialog(
     val selected = characters.first { it.id == selectedId }
     val raw = values.getValue(selectedId)
     val settingsSize = draft.activeSettings.imageSize()
-    val inpaint = draft.imageGuidance.action == NovelAiGenerationAction.INPAINT
-    val inpaintSize = if (inpaint) runCatching {
-        val base = requireNotNull(draft.imageGuidance.baseImage) { "请先设置聚焦重绘基图" }
-        NovelAiFocusedInpaintPlanner.plan(
-            base.width, base.height,
-            requireNotNull(draft.imageGuidance.focusedInpaintRegion) { "请先设置聚焦区域" },
-            draft.imageGuidance.focusedInpaintMinimumContext
-        ).requestSize
-    } else null
-    val previewSize = inpaintSize?.getOrNull() ?: settingsSize
+    val guidance = draft.imageGuidance
+    val inpaintSize = when {
+        guidance.usesFocusedInpaint -> guidance.focusedRequestSize()
+        guidance.action == NovelAiGenerationAction.INPAINT -> guidance.inpaintCanvasSize()
+        else -> null
+    }
+    val previewSize = inpaintSize ?: settingsSize
     val ratio = previewSize.width.toFloat() / previewSize.height
+    val inpaintError = if (guidance.action == NovelAiGenerationAction.INPAINT && inpaintSize == null) {
+        guidance.validationError(draft.activeSettings) ?: "请先设置重绘基图和范围"
+    } else null
 
     CbDialog(
         title = "角色位置",
         onDismissRequest = onDismiss,
         confirm = {
             CbButton("确认", { onConfirm(enabled, if (valid) centers else emptyMap()) },
-                enabled = !enabled || valid && inpaintSize?.isFailure != true)
+                enabled = !enabled || valid && inpaintError == null)
         },
         dismiss = { CbButton("取消", onDismiss, variant = ButtonVariant.Ghost) }
     ) {
@@ -105,10 +104,11 @@ internal fun NovelAiCharacterPositionDialog(
                 else "由 AI 安排角色位置。切回自定义可继续编辑已保存的位置。",
                 style = ChatBarTheme.typography.caption, color = ChatBarTheme.colors.mutedForeground
             )
-            if (inpaint) CbText(
-                inpaintSize?.exceptionOrNull()?.message ?: "聚焦重绘：位置相对于选中的聚焦区域，而非整张原图。",
+            if (guidance.action == NovelAiGenerationAction.INPAINT) CbText(
+                inpaintError ?: if (guidance.usesFocusedInpaint) "角色位置相对于聚焦框。"
+                    else "角色位置相对于整张基图。",
                 style = ChatBarTheme.typography.caption,
-                color = if (inpaintSize?.isFailure == true) ChatBarTheme.colors.destructive else ChatBarTheme.colors.mutedForeground
+                color = if (inpaintError != null) ChatBarTheme.colors.destructive else ChatBarTheme.colors.mutedForeground
             )
             CbField("当前角色") {
                 CbSelect(

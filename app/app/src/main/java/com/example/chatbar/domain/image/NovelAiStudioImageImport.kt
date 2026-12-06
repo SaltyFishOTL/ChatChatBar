@@ -196,6 +196,8 @@ fun NovelAiStudioDraft.applyImportedMetadata(
         result = result.copy(
             imageGuidance = result.imageGuidance.copy(
                 action = activeAction,
+                inpaintMode = if (activeAction == NovelAiGenerationAction.INPAINT) NovelAiInpaintMode.STANDARD
+                    else result.imageGuidance.inpaintMode,
                 imageToImageStrength = imported.imageToImageStrength ?: result.imageGuidance.imageToImageStrength,
                 imageToImageNoise = imported.imageToImageNoise ?: result.imageGuidance.imageToImageNoise,
                 inpaintStrength = imported.inpaintStrength ?: result.imageGuidance.inpaintStrength,
