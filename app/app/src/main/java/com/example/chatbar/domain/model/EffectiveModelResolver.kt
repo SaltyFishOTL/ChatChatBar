@@ -107,10 +107,22 @@ class EffectiveModelResolver(
     suspend fun auxiliaryChatModel(id: String?, appSettings: AppSettings): ModelConfig? {
         if (id == null) return null
         return models.getModel(id)?.withEffectiveApiKey(appSettings)
-            ?: id.removePrefix(PresetModelCatalogService.PRESET_REF_PREFIX)
-                .let { key -> presets.catalog.chatModels.firstOrNull { it.modelKey == key && isConfigured(it) } }
-                ?.toModelConfig(appSettings)
+            ?: auxiliaryPresetModel(id, appSettings)
     }
+
+    private fun auxiliaryPresetModel(id: String, appSettings: AppSettings): ModelConfig? =
+        id.removePrefix(PresetModelCatalogService.PRESET_REF_PREFIX)
+            .let { key -> presets.catalog.chatModels.firstOrNull { it.modelKey == key && isConfigured(it) } }
+            ?.toModelConfig(appSettings)
+
+    suspend fun boundVisionModel(id: String?, appSettings: AppSettings): ModelConfig? {
+        return auxiliaryChatModel(id, appSettings)?.takeIf {
+            it.isMultimodal && visionApiBase(it.baseUrl) != null && it.hasConfiguredAuthentication(appSettings)
+        }
+    }
+
+    suspend fun boundVisionModel(id: String?): ModelConfig? =
+        boundVisionModel(id, settings.getAppSettings())
 
     suspend fun auxiliaryChatModel(id: String?): ModelConfig? =
         auxiliaryChatModel(id, settings.getAppSettings())
@@ -205,12 +217,16 @@ class EffectiveModelResolver(
     private fun isConfigured(model: PresetChatModel): Boolean = PresetModelPolicy.isConfigured(model.modelName)
     private fun presetRef(key: String): String = PresetModelCatalogService.PRESET_REF_PREFIX + key
 
-    private fun ModelConfig.withEffectiveApiKey(appSettings: AppSettings): ModelConfig {
-        val accountId = llmAccountId ?: return copy(apiKey = unboundLlmApiKey(apiKey, baseUrl, appSettings))
+    private fun ModelConfig.withEffectiveApiKey(appSettings: AppSettings): ModelConfig =
+        resolveChatConnection(this, appSettings)
+
+    internal fun resolveChatConnection(model: ModelConfig, appSettings: AppSettings): ModelConfig = with(model) {
+        val accountId = llmAccountId
+            ?: return@with copy(apiKey = if (requiresExplicitApiKey) apiKey.trim() else unboundLlmApiKey(apiKey, baseUrl, appSettings))
         val account = llmAccounts?.connection(accountId)?.takeIf {
             canonicalLlmApiEndpoint(baseUrl) == it.account.baseUrl
         }
-        return if (account != null) copy(baseUrl = account.account.baseUrl, apiKey = account.apiKey)
+        if (account != null) copy(baseUrl = account.account.baseUrl, apiKey = account.apiKey)
         else copy(baseUrl = "", apiKey = "")
     }
 
@@ -231,7 +247,7 @@ internal fun ModelConfig.hasConfiguredAuthentication(appSettings: AppSettings): 
     hasConfiguredAuthentication(appSettings.allowCleartextModelApi)
 
 internal fun ModelConfig.hasConfiguredAuthentication(allowCleartextModelApi: Boolean): Boolean =
-    isModelAuthenticationConfigured(baseUrl, apiKey, allowCleartextModelApi)
+    (!requiresExplicitApiKey || apiKey.isNotBlank()) && isModelAuthenticationConfigured(baseUrl, apiKey, allowCleartextModelApi)
 
 internal fun selectFormatRepairModel(
     requestedId: String?,
@@ -246,25 +262,28 @@ internal fun selectFormatRepairModel(
 internal fun selectChatModel(
     requestedId: String?,
     appSettings: AppSettings,
-    available: List<ModelConfig>
-): ModelConfig? = available.firstOrNull { it.id == requestedId }
-    ?: selectDefaultChatModel(appSettings, available)
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
+): ModelConfig? = resolvable.firstOrNull { it.id == requestedId }
+    ?: selectDefaultChatModel(appSettings, available, resolvable)
 
 internal fun selectDefaultChatModel(
     appSettings: AppSettings,
-    available: List<ModelConfig>
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
 ): ModelConfig? {
     val id = appSettings.defaultModelId
         ?: appSettings.presetDefaultModelKey?.let { PresetModelCatalogService.PRESET_REF_PREFIX + it }
-    return available.firstOrNull { it.id == id } ?: available.firstOrNull()
+    return resolvable.firstOrNull { it.id == id } ?: available.firstOrNull()
 }
 
 internal fun selectDefaultImageModel(
     appSettings: AppSettings,
-    available: List<ModelConfig>
+    available: List<ModelConfig>,
+    resolvable: List<ModelConfig> = available
 ): ModelConfig? {
     val id = appSettings.defaultImageModelId
-    return available.firstOrNull { it.id == id } ?: selectDefaultChatModel(appSettings, available)
+    return resolvable.firstOrNull { it.id == id } ?: selectDefaultChatModel(appSettings, available, resolvable)
 }
 
 internal fun modelConfigurationStatus(
@@ -274,7 +293,7 @@ internal fun modelConfigurationStatus(
 ): ModelConfigurationStatus {
     val errors = buildList {
         if (default == null) add("未配置可用默认对话模型")
-        else if (!isModelAuthenticationConfigured(default.baseUrl, default.apiKey, allowCleartextModelApi)) {
+        else if (!default.hasConfiguredAuthentication(allowCleartextModelApi)) {
             add("默认对话模型/API Key 未配置")
         }
     }

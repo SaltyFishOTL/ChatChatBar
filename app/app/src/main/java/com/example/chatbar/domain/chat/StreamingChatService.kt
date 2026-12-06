@@ -191,10 +191,10 @@ class StreamingChatService(
         .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
         .writeTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
         .build()
-    private val accountClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val scopedEndpointClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     private fun requestClient(model: ModelConfig, readTimeoutSeconds: Long? = null): OkHttpClient {
-        val selected = if (model.llmAccountId != null) accountClient else client
+        val selected = if (model.llmAccountId != null || model.requiresExplicitApiKey) scopedEndpointClient else client
         return readTimeoutSeconds?.let { selected.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: selected
     }
 
@@ -248,7 +248,8 @@ class StreamingChatService(
             systemPrompt = systemPrompt,
             ragChunks = ragChunks,
             taskContext = if (storyOutlineRequest) AiTaskContext(AiTaskKind.STORY_OUTLINE).forRequest() else null,
-            secrets = listOf(modelConfig.apiKey)
+            secrets = listOf(modelConfig.apiKey),
+            streamingResponse = true
         )
 
         while (!shouldStop && retryCount <= maxRetries) {
@@ -556,7 +557,8 @@ class StreamingChatService(
             modelName = modelConfig.displayName, apiUrl = url, requestBodyJson = requestBody,
             systemPrompt = "", ragChunks = emptyList(), taskContext = context,
             confirmationText = context?.let { AiTaskMessageAssembler.addedText(messages, it) }.orEmpty(),
-            secrets = listOf(modelConfig.apiKey)
+            secrets = listOf(modelConfig.apiKey),
+            streamingResponse = true
         )
         val request = Request.Builder().url(url).addModelApiAuthorization(modelConfig.apiKey)
             .addHeader("Content-Type", "application/json").addHeader("Accept", "text/event-stream")

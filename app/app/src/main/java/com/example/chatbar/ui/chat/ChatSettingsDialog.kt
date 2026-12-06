@@ -125,6 +125,7 @@ fun ChatSettingsDialog(
 ) {
     val session by viewModel.session.collectAsState()
     val models by viewModel.availableModels.collectAsState()
+    val hiddenModelNames by viewModel.hiddenModelNames.collectAsState()
     val formats by viewModel.availableFormats.collectAsState()
     val worldBooks by viewModel.availableWorldBooks.collectAsState()
     val characterCard by viewModel.characterCard.collectAsState()
@@ -385,7 +386,7 @@ fun ChatSettingsDialog(
                     when (tabs[tab]) {
                         "参数与设定" -> SessionSettingsContent(
                             browser, fullscreenField == null && ragEditor == null,
-                            modelId, { modelId = it }, defaultModelId, models,
+                            modelId, { modelId = it }, defaultModelId, models, hiddenModelNames,
                             imageModelId, { imageModelId = it }, defaultImageModelId,
                             novelAiImageModel, { novelAiImageModel = it },
                             characterCard?.defaultNovelAiImageModel ?: globalAppSettings.novelAiImageModel,

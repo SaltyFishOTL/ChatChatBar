@@ -8,6 +8,7 @@
         <exclude domain="file" path="entities/model_configs.json" />
         <exclude domain="file" path="entities/retrieval_model_config" />
         <exclude domain="file" path="entities/retrieval_model_config.json" />
+        <exclude domain="file" path="entities/model_vision_links_pending" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="entities/app_settings.json" />
@@ -16,5 +17,6 @@
         <exclude domain="file" path="entities/model_configs.json" />
         <exclude domain="file" path="entities/retrieval_model_config" />
         <exclude domain="file" path="entities/retrieval_model_config.json" />
+        <exclude domain="file" path="entities/model_vision_links_pending" />
     </device-transfer>
 </data-extraction-rules>

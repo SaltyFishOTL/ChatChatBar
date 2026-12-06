@@ -5,11 +5,9 @@ import android.app.backup.BackupDataInput
 import android.app.backup.BackupDataOutput
 import android.app.backup.FullBackupDataOutput
 import android.os.ParcelFileDescriptor
-import android.util.AtomicFile
 import java.io.DataInputStream
 import java.io.File
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 class ChatBarAndroidBackupAgent : BackupAgent() {
@@ -31,8 +29,8 @@ class ChatBarAndroidBackupAgent : BackupAgent() {
     override fun onRestoreFile(
         data: ParcelFileDescriptor, size: Long, destination: File, type: Int, mode: Long, mtime: Long
     ) {
-        val relative = destination.relativeToOrNull(filesDir)?.invariantSeparatorsPath
-        if (relative == null || !AndroidBackupModelMetadata.contains(relative)) {
+        val relative = AndroidBackupModelMetadata.legacyPath(filesDir, destination)
+        if (relative == null) {
             super.onRestoreFile(data, size, destination, type, mode, mtime)
             return
         }
@@ -41,28 +39,12 @@ class ChatBarAndroidBackupAgent : BackupAgent() {
         val bytes = ByteArray(size.toInt())
         DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(data.fileDescriptor)))
             .use { it.readFully(bytes) }
-        restoreRecord(relative, Json.parseToJsonElement(bytes.decodeToString()).jsonObject)
+        AndroidBackupModelMetadata.restoreRecord(
+            filesDir, relative, Json.parseToJsonElement(bytes.decodeToString()).jsonObject, AppBackupBootstrap::syncDirectory
+        )
     }
 
     override fun onRestoreFinished() {
-        val snapshot = File(filesDir, AndroidBackupModelMetadata.SNAPSHOT_NAME)
-        if (!snapshot.isFile) return
-        val records = Json.decodeFromString<Map<String, JsonObject>>(snapshot.readText())
-        require(records.keys.all(AndroidBackupModelMetadata::contains)) { "无效的模型配置备份路径" }
-        records.forEach(::restoreRecord)
-        check(snapshot.delete()) { "无法清理已恢复的模型配置备份" }
-    }
-
-    private fun restoreRecord(relative: String, record: JsonObject) {
-        val file = AtomicFile(BackupDataRegistry.target(filesDir, relative))
-        val content = AndroidBackupModelMetadata.redact(relative, record).toString().encodeToByteArray()
-        val output = file.startWrite()
-        try {
-            output.write(content)
-            file.finishWrite(output)
-        } catch (error: Exception) {
-            file.failWrite(output)
-            throw error
-        }
+        AndroidBackupModelMetadata.restoreSnapshot(filesDir, AppBackupBootstrap::syncDirectory)
     }
 }

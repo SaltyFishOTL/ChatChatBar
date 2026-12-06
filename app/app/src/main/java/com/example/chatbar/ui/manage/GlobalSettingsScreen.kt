@@ -333,11 +333,15 @@ internal fun GlobalSettingsScreen(
         )
     }
     val modelOptions = effectiveModels.map { IdOption(it.id, it.displayName) }
+    fun modelOptionsFor(selectedId: String?) = listOfNotNull(auxiliaryTextModels.firstOrNull {
+        it.id == selectedId && !it.selectableForChat
+    }?.let { IdOption(it.id, "${it.displayName} · 已隐藏") }) + modelOptions
     val formatRepairModelOptions = customModels
     .filter { it.baseUrl.isNotBlank() && it.modelName.isNotBlank() }.distinctBy(ModelConfig::id)
     .map { IdOption(it.id, it.displayName) }
     val categories = listOf(
-        SettingsCategory("models", "模型与连接", effectiveModels.firstOrNull { it.id == effectiveDefaultModelId }?.displayName ?: "未选择模型"),
+        SettingsCategory("models", "模型与连接",
+            modelOptionsFor(effectiveDefaultModelId).firstOrNull { it.id == effectiveDefaultModelId }?.label ?: "未选择模型"),
         SettingsCategory("reply", "回复与记忆", "上下文 ${draftContextWindowSize} 组 · 自动格式检查${if (automaticFormatCheckEnabled) "开" else "关"}"),
         SettingsCategory("appearance", "外观与显示", "${when(themeMode) { ThemeMode.SYSTEM -> "跟随系统"; ThemeMode.LIGHT -> "浅色"; ThemeMode.DARK -> "深色" }} · 字号 ${bubbleFontScale}×"),
         SettingsCategory("player", "玩家身份", playerName.ifBlank { "未填写玩家名称" }),
@@ -429,13 +433,13 @@ internal fun GlobalSettingsScreen(
             apiTestStatus?.let { CbText(it, color = ChatBarTheme.colors.mutedForeground, style = ChatBarTheme.typography.caption) }
         },
         SettingsEntry("default-model", "models", "默认对话模型", "默认对话模型") {
-            RequiredSelect("默认对话模型", effectiveDefaultModelId, modelOptions, { modelId = it })
+            RequiredSelect("默认对话模型", effectiveDefaultModelId, modelOptionsFor(effectiveDefaultModelId), { modelId = it })
         },
         SettingsEntry("image-prompt-model", "images", "图片提示词设计模型", "默认生图模型 图片 Prompt") {
             OptionalSelect(
                 "图片提示词设计模型",
                 imageModelId,
-                modelOptions,
+                modelOptionsFor(imageModelId),
                 { imageModelId = it },
                 noneLabel = "跟随默认对话模型"
             )

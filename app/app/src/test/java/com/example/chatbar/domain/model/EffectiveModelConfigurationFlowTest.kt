@@ -112,6 +112,24 @@ class EffectiveModelConfigurationFlowTest {
         ))
     }
 
+    @Test
+    fun `hiding a model keeps explicit session and default bindings`() = runTest {
+        val (repository, settings, resolver) = fixture()
+        val vision = model("vision", multimodal = true)
+        repository.saveModel(vision)
+        repository.saveModel(vision.copy(selectableForChat = false))
+        assertEquals(listOf("anchor"), resolver.availableChatModels().map { it.id })
+        assertEquals("vision", resolver.resolveChatModel(vision.id)?.id)
+        assertEquals("anchor", resolver.resolveChatModel(null)?.id)
+        settings.updateAppSettings { it.copy(defaultModelId = vision.id, defaultImageModelId = vision.id) }
+        val configured = resolver.configuration()
+        assertEquals("vision", configured.defaultChatModel?.id)
+        assertEquals("vision", configured.defaultImageModel?.id)
+        assertEquals("vision", configured.imageDesignModel(vision.id)?.id)
+        repository.deleteModel(vision.id)
+        assertEquals("anchor", resolver.resolveChatModel(vision.id)?.id)
+    }
+
     private fun model(id: String, multimodal: Boolean = false) = ModelConfig(
         id = id, displayName = id, baseUrl = "https://example.test/v1", apiKey = "key",
         modelName = "test-model", isMultimodal = multimodal, createdAt = 1L

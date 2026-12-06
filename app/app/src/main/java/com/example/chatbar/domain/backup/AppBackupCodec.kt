@@ -70,7 +70,7 @@ internal object AppBackupCodec {
             ?.newEncryptingStream(output, magic + header) ?: output
     }
 
-    fun decrypting(input: InputStream, password: CharArray?): InputStream {
+    fun decrypting(input: InputStream, password: CharArray?, onEncrypted: (Boolean) -> Unit = {}): InputStream {
         val source = DataInputStream(input)
         require(ByteArray(magic.size).also(source::readFully).contentEquals(magic)) {
             "该文件不是 ChatBar 全量存档"
@@ -80,6 +80,7 @@ internal object AppBackupCodec {
         val header = ByteArray(length).also(source::readFully)
         val envelope = backupJson.decodeFromString<AppBackupEnvelope>(header.toString(Charsets.UTF_8))
         require(envelope.version in 1..2) { "存档格式不支持，请升级 APP" }
+        onEncrypted(envelope.encrypted)
         if (!envelope.encrypted) {
             require(envelope.salt == null && envelope.wrappedKey == null) { "存档头无效" }
             return source
