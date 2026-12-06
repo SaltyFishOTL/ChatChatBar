@@ -238,19 +238,20 @@ class NovelAiImageService(
         require(settings.count in 1..NOVEL_AI_MAX_BATCH_SIZE) {
             "NovelAI 批量生图数量必须在 1..$NOVEL_AI_MAX_BATCH_SIZE 之间"
         }
-        require(imageGuidance.preciseReferenceBase64 == null || imageGuidance.vibes.isEmpty()) {
+        val preciseReferences = imageGuidance.preciseReferences
+        require(preciseReferences.isEmpty() || imageGuidance.vibes.isEmpty()) {
             "精确参考与氛围参考不能同时启用"
         }
         require(imageGuidance.vibes.isEmpty() || NovelAiImageUseTarget.VIBE_REFERENCE.isAvailableFor(settings.model)) {
             "V5 Full 暂不支持氛围参考"
         }
-        if (imageGuidance.preciseReferenceBase64 != null) {
+        if (preciseReferences.isNotEmpty()) {
             NovelAiPreciseReferenceWirePolicy.unavailableReason(settings, imageGuidance.action)?.let {
                 throw IllegalArgumentException(it)
             }
             require(settings.model == NovelAiImageModel.V5_FULL ||
-                imageGuidance.preciseReferenceType != NovelAiPreciseReferenceType.OUTFIT) {
-                "服装参考仅支持 V5 Full"
+                preciseReferences.size == 1 && preciseReferences.single().type != NovelAiPreciseReferenceType.OUTFIT) {
+                "多张精确参考与服装参考仅支持 V5 Full"
             }
         }
         settings.validationError(prompt.characterCaptions.size)?.let { error(it) }
@@ -383,33 +384,38 @@ class NovelAiImageService(
                     }
                     NovelAiGenerationAction.TEXT_TO_IMAGE -> Unit
                 }
-                imageGuidance.preciseReferenceBase64?.let { reference ->
-                    put("director_reference_images", buildJsonArray { add(reference) })
-                    put("director_reference_descriptions", buildJsonArray {
-                        add(buildJsonObject {
-                            put("caption", buildJsonObject {
-                                put(
-                                    "base_caption",
-                                    NovelAiPreciseReferenceWirePolicy.caption(
-                                        settings.model,
-                                        imageGuidance.preciseReferenceType,
-                                        imageGuidance.preciseReferencePreferSameOutfit
-                                    )
-                                )
-                                put("char_captions", buildJsonArray { })
-                            })
-                            put("legacy_uc", false)
-                        })
+                if (preciseReferences.isNotEmpty()) {
+                    put("director_reference_images", buildJsonArray {
+                        preciseReferences.forEach { add(it.imageBase64) }
                     })
-                    put("director_reference_information_extracted", buildJsonArray { add(1f) })
+                    put("director_reference_descriptions", buildJsonArray {
+                        preciseReferences.forEach { reference ->
+                            add(buildJsonObject {
+                                put("caption", buildJsonObject {
+                                    put(
+                                        "base_caption",
+                                        NovelAiPreciseReferenceWirePolicy.caption(
+                                            settings.model, reference.type, reference.preferSameOutfit
+                                        )
+                                    )
+                                    put("char_captions", buildJsonArray { })
+                                })
+                                put("legacy_uc", false)
+                            })
+                        }
+                    })
+                    put("director_reference_information_extracted", buildJsonArray {
+                        preciseReferences.forEach { add(1f) }
+                    })
                     put("director_reference_strength_values", buildJsonArray {
-                        add(imageGuidance.preciseReferenceStrength.coerceIn(
-                            NovelAiPreciseReferenceWirePolicy.strengthRange(settings.model)
-                        ))
+                        val range = NovelAiPreciseReferenceWirePolicy.strengthRange(settings.model)
+                        preciseReferences.forEach { add(it.strength.coerceIn(range)) }
                     })
                     put("director_reference_secondary_strength_values", buildJsonArray {
-                        add(if (settings.model == NovelAiImageModel.V5_FULL) 0f else
-                            NovelAiPreciseReferenceWirePolicy.secondaryStrength(imageGuidance.preciseReferenceFidelity))
+                        preciseReferences.forEach { reference ->
+                            add(if (settings.model == NovelAiImageModel.V5_FULL) 0f else
+                                NovelAiPreciseReferenceWirePolicy.secondaryStrength(reference.fidelity))
+                        }
                     })
                 }
                 if (imageGuidance.vibes.isNotEmpty()) {

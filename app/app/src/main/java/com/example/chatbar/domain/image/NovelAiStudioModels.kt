@@ -440,6 +440,10 @@ private fun NovelAiImageGuidanceDraft.toHistoryRecipe(settings: NovelAiGeneratio
                 preciseReference.strengthFor(settings.model)
             } else preciseReference.v5Strength
         ),
+        additionalPreciseReferences = if (
+            settings.model == NovelAiImageModel.V5_FULL && mode == NovelAiReferenceMode.PRECISE
+        ) additionalPreciseReferences.map { it.copy(asset = null, v5Strength = it.strengthFor(settings.model)) }
+        else emptyList(),
         vibes = vibes.map { it.copy(asset = null) }.filter { !it.encodedVibe.isNullOrBlank() }
     )
 }
@@ -449,6 +453,7 @@ private fun NovelAiImageGuidanceDraft.restoredFromHistory(): NovelAiImageGuidanc
     baseImage = null,
     maskImage = null,
     preciseReference = preciseReference.copy(asset = null),
+    additionalPreciseReferences = emptyList(),
     referenceMode = when {
         referenceMode == NovelAiReferenceMode.VIBE && vibes.any { !it.encodedVibe.isNullOrBlank() } ->
             NovelAiReferenceMode.VIBE

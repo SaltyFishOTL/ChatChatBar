@@ -102,10 +102,20 @@ data class NovelAiImageGuidanceDraft(
     val referenceMode: NovelAiReferenceMode = NovelAiReferenceMode.NONE,
     val preciseReference: NovelAiPreciseReferenceDraft = NovelAiPreciseReferenceDraft(),
     val vibes: List<NovelAiVibeReferenceDraft> = emptyList(),
-    val normalizeVibeStrengths: Boolean = true
+    val normalizeVibeStrengths: Boolean = true,
+    val additionalPreciseReferences: List<NovelAiPreciseReferenceDraft> = emptyList()
 ) {
     val hasBaseImage: Boolean get() = baseImage?.isUsable == true
     val hasMask: Boolean get() = maskImage?.isUsable == true && maskImage.containsPaint
+
+    fun preciseReferencesFor(model: NovelAiImageModel): List<NovelAiPreciseReferenceDraft> =
+        if (model == NovelAiImageModel.V5_FULL) listOf(preciseReference) + additionalPreciseReferences
+        else listOf(preciseReference)
+
+    fun activePreciseReferences(settings: NovelAiGenerationSettings): List<NovelAiPreciseReferenceDraft> =
+        if (effectiveReferenceMode(settings) == NovelAiReferenceMode.PRECISE) {
+            preciseReferencesFor(settings.model).filter { it.asset?.isUsable == true }
+        } else emptyList()
 
     fun effectiveReferenceMode(settings: NovelAiGenerationSettings): NovelAiReferenceMode = when (referenceMode) {
         NovelAiReferenceMode.PRECISE -> referenceMode.takeIf {
@@ -124,7 +134,10 @@ data class NovelAiImageGuidanceDraft(
             NovelAiGenerationAction.TEXT_TO_IMAGE -> Unit
         }
         when (effectiveReferenceMode(settings)) {
-            NovelAiReferenceMode.PRECISE -> add("精确参考")
+            NovelAiReferenceMode.PRECISE -> {
+                val count = preciseReferencesFor(settings.model).size
+                add(if (count > 1) "精确参考×$count" else "精确参考")
+            }
             NovelAiReferenceMode.VIBE -> vibes.count(NovelAiVibeReferenceDraft::isUsable)
                 .takeIf { it > 0 }?.let { add("氛围×$it") }
             NovelAiReferenceMode.NONE -> Unit
@@ -134,6 +147,7 @@ data class NovelAiImageGuidanceDraft(
     fun validationError(settings: NovelAiGenerationSettings): String? {
         val model = settings.model
         val mode = effectiveReferenceMode(settings)
+        val preciseSources = activePreciseReferences(settings)
         return when {
             action != NovelAiGenerationAction.TEXT_TO_IMAGE && !hasBaseImage -> "请先选择图生图基图"
             action == NovelAiGenerationAction.INPAINT && focusedInpaintRegion?.isValid != true ->
@@ -154,10 +168,10 @@ data class NovelAiImageGuidanceDraft(
             imageToImageStrength !in 0f..1f -> "图生图 Strength 必须在 0.0–1.0 之间"
             imageToImageNoise !in 0f..1f -> "图生图 Noise 必须在 0.0–1.0 之间"
             inpaintStrength !in 0f..1f -> "Focused Inpainting Strength 必须在 0.0–1.0 之间"
-            mode == NovelAiReferenceMode.PRECISE && preciseReference.asset?.isUsable != true ->
+            mode == NovelAiReferenceMode.PRECISE && preciseSources.isEmpty() ->
                 "精确参考图片不可用"
             mode == NovelAiReferenceMode.PRECISE && model == NovelAiImageModel.V5_FULL &&
-                preciseReference.strengthFor(model) !in NovelAiPreciseReferenceWirePolicy.strengthRange(model) ->
+                preciseSources.any { it.strengthFor(model) !in NovelAiPreciseReferenceWirePolicy.strengthRange(model) } ->
                 "精确参考强度必须在 0.0–5.0 之间"
             mode == NovelAiReferenceMode.VIBE && vibes.none(NovelAiVibeReferenceDraft::isUsable) ->
                 "氛围参考图片不可用"
@@ -226,7 +240,8 @@ fun NovelAiImageGuidanceDraft.withoutImageSource(target: NovelAiImageUseTarget):
             } else {
                 referenceMode
             },
-            preciseReference = preciseReference.copy(asset = null)
+            preciseReference = preciseReference.copy(asset = null),
+            additionalPreciseReferences = emptyList()
         )
         NovelAiImageUseTarget.VIBE_REFERENCE -> copy(
             referenceMode = if (referenceMode == NovelAiReferenceMode.VIBE) {
@@ -244,6 +259,14 @@ data class NovelAiPreparedVibeReference(
     val strength: Float
 )
 
+data class NovelAiPreparedPreciseReference(
+    val imageBase64: String,
+    val type: NovelAiPreciseReferenceType,
+    val strength: Float,
+    val fidelity: Float = 1f,
+    val preferSameOutfit: Boolean = false
+)
+
 data class NovelAiPreparedImageGuidance(
     val action: NovelAiGenerationAction,
     val imageBase64: String? = null,
@@ -251,12 +274,8 @@ data class NovelAiPreparedImageGuidance(
     val imageToImageStrength: Float = 0.5f,
     val imageToImageNoise: Float = 0.1f,
     val inpaintStrength: Float = 1f,
-    val preciseReferenceBase64: String? = null,
-    val preciseReferenceType: NovelAiPreciseReferenceType = NovelAiPreciseReferenceType.CHARACTER,
-    val preciseReferenceStrength: Float = 1f,
-    val preciseReferenceFidelity: Float = 1f,
-    val vibes: List<NovelAiPreparedVibeReference> = emptyList(),
-    val preciseReferencePreferSameOutfit: Boolean = false
+    val preciseReferences: List<NovelAiPreparedPreciseReference> = emptyList(),
+    val vibes: List<NovelAiPreparedVibeReference> = emptyList()
 ) {
     companion object {
         val NONE = NovelAiPreparedImageGuidance(NovelAiGenerationAction.TEXT_TO_IMAGE)
@@ -342,5 +361,8 @@ fun NovelAiImageGuidanceDraft.ownedAssetPaths(): Set<String> = buildSet {
     baseImage?.path?.takeIf(String::isNotBlank)?.let(::add)
     maskImage?.path?.takeIf(String::isNotBlank)?.let(::add)
     preciseReference.asset?.path?.takeIf(String::isNotBlank)?.let(::add)
+    additionalPreciseReferences.forEach { reference ->
+        reference.asset?.path?.takeIf(String::isNotBlank)?.let(::add)
+    }
     vibes.forEach { vibe -> vibe.asset?.path?.takeIf(String::isNotBlank)?.let(::add) }
 }

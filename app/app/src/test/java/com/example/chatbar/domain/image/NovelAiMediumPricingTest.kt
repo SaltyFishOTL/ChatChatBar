@@ -58,9 +58,9 @@ class NovelAiMediumPricingTest {
             opus.copy(v5AllowancePercent = null), opus.copy(v5AllowanceExhausted = true))) {
             assertEquals(15, NovelAiImageCostEstimator.estimate(settings(), account).anlas)
         }
-        assertEquals(30, NovelAiImageCostEstimator.estimate(settings(count = 2), opus).anlas)
+        assertEquals(15, NovelAiImageCostEstimator.estimate(settings(count = 2), opus).anlas)
         assertEquals(16, NovelAiImageCostEstimator.estimate(settings(1024, 1088), opus).anlas)
-        assertEquals(8, NovelAiImageCostEstimator.estimate(settings(), opus,
+        assertEquals(0, NovelAiImageCostEstimator.estimate(settings(), opus,
             NovelAiImageGuidanceDraft(action = NovelAiGenerationAction.IMAGE_TO_IMAGE)).anlas)
         val source = NovelAiEnhanceSource(NovelAiPromptPlan("scene", emptyList()), settings(), JsonObject(emptyMap()))
         assertEquals(NovelAiGenerationChargeKind.V5_ALLOWANCE,

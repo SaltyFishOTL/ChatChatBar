@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +63,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.chatbar.domain.image.NovelAiAspectRatio
 import com.example.chatbar.domain.image.NovelAiFocusedInpaintPlanner
 import com.example.chatbar.domain.image.NovelAiFocusedInpaintRegion
@@ -71,6 +74,7 @@ import com.example.chatbar.domain.image.NovelAiSizeTier
 import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
+import com.example.chatbar.domain.image.NovelAiPreciseReferenceDraft
 import com.example.chatbar.domain.image.NovelAiPreciseReferenceType
 import com.example.chatbar.domain.image.NovelAiPreciseReferenceWirePolicy
 import com.example.chatbar.domain.image.NovelAiReferenceMode
@@ -82,6 +86,7 @@ import com.example.chatbar.ui.kit.ButtonSize
 import com.example.chatbar.ui.kit.ButtonVariant
 import com.example.chatbar.ui.kit.CbButton
 import com.example.chatbar.ui.kit.CbChoiceChip
+import com.example.chatbar.ui.kit.CbDialog
 import com.example.chatbar.ui.kit.CbIconButton
 import com.example.chatbar.ui.kit.CbSlider
 import com.example.chatbar.ui.kit.CbSurface
@@ -212,6 +217,8 @@ fun NovelAiImageGuidanceEditor(
     var sourceTransformed by remember { mutableStateOf(false) }
     var showCanvasTools by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var showAdditionalReferences by remember { mutableStateOf(false) }
+    var pickingAdditionalReference by remember { mutableStateOf(false) }
     var lastGuidanceHistoryKey by remember { mutableStateOf<String?>(null) }
     var lastGuidanceHistoryAt by remember { mutableLongStateOf(0L) }
     val tabStates = remember { mutableMapOf<GuidanceEditorTab, CanvasTabState>() }
@@ -276,7 +283,25 @@ fun NovelAiImageGuidanceEditor(
         pan = pan
     )
     fun clearCurrentSource() {
-        val nextGuidance = guidance.withoutImageSource(tab.target)
+        val nextGuidance = if (tab == GuidanceEditorTab.PRECISE && model == NovelAiImageModel.V5_FULL &&
+            guidance.additionalPreciseReferences.isNotEmpty()
+        ) {
+            val next = guidance.additionalPreciseReferences.first()
+            guidance.copy(
+                preciseReference = guidance.preciseReference.copy(
+                    asset = next.asset,
+                    v5Type = next.typeFor(model),
+                    v5Strength = next.strengthFor(model),
+                    v5PreferSameOutfit = next.v5PreferSameOutfit
+                ),
+                additionalPreciseReferences = guidance.additionalPreciseReferences.drop(1)
+            )
+        } else {
+            val cleared = guidance.withoutImageSource(tab.target)
+            if (tab == GuidanceEditorTab.PRECISE) {
+                cleared.copy(additionalPreciseReferences = guidance.additionalPreciseReferences)
+            } else cleared
+        }
         if (nextGuidance == guidance) return
         pushCurrentUndo()
         guidance = nextGuidance
@@ -315,6 +340,16 @@ fun NovelAiImageGuidanceEditor(
     LaunchedEffect(stagedAsset) {
         val staged = stagedAsset ?: return@LaunchedEffect
         val (asset, mask) = staged.second
+        if (staged.first == NovelAiImageUseTarget.PRECISE_REFERENCE && pickingAdditionalReference) {
+            pickingAdditionalReference = false
+            applyGuidanceChange("precise:add:${asset.id}", guidance.copy(
+                referenceMode = NovelAiReferenceMode.PRECISE,
+                additionalPreciseReferences = guidance.additionalPreciseReferences +
+                    NovelAiPreciseReferenceDraft(asset = asset)
+            ))
+            onConsumeStagedAsset()
+            return@LaunchedEffect
+        }
         tabStates.remove(tabForTarget(staged.first))
         val nextGuidance = when (staged.first) {
             NovelAiImageUseTarget.IMAGE_TO_IMAGE -> guidance.copy(
@@ -492,10 +527,24 @@ fun NovelAiImageGuidanceEditor(
                     tab = tab,
                     guidance = guidance,
                     settings = settings,
-                    onPickImage = onPickImage,
+                    onPickImage = {
+                        pickingAdditionalReference = false
+                        onPickImage(it)
+                    },
                     onClearImage = ::clearCurrentSource,
                     onGuidance = ::applyGuidanceChange
                 )
+                if (tab == GuidanceEditorTab.PRECISE && model == NovelAiImageModel.V5_FULL &&
+                    (guidance.preciseReference.asset?.isUsable == true || guidance.additionalPreciseReferences.isNotEmpty())
+                ) {
+                    CbButton(
+                        "其他精确参考 · ${guidance.additionalPreciseReferences.size} 张",
+                        { showAdditionalReferences = true },
+                        modifier = Modifier.padding(horizontal = ChatBarSpacing.md),
+                        size = ButtonSize.Sm,
+                        variant = ButtonVariant.Outline
+                    )
+                }
                 GuidanceParameterBar(
                     tab,
                     settings,
@@ -830,6 +879,96 @@ fun NovelAiImageGuidanceEditor(
             }
         }
     }
+    if (showAdditionalReferences) {
+        AdditionalPreciseReferencesDialog(
+            model = model,
+            references = guidance.additionalPreciseReferences,
+            onDismiss = { showAdditionalReferences = false },
+            onAdd = {
+                pickingAdditionalReference = true
+                onPickImage(NovelAiImageUseTarget.PRECISE_REFERENCE)
+            },
+            onEdit = { index, field, updated ->
+                applyGuidanceChange("precise:${updated.asset?.id ?: index}:$field", guidance.copy(
+                    additionalPreciseReferences = guidance.additionalPreciseReferences
+                        .mapIndexed { position, item -> if (index == position) updated else item }
+                ))
+            },
+            onRemove = { index ->
+                applyGuidanceChange("precise:remove:${guidance.additionalPreciseReferences[index].asset?.id}", guidance.copy(
+                    additionalPreciseReferences = guidance.additionalPreciseReferences
+                        .filterIndexed { position, _ -> index != position }
+                ))
+            }
+        )
+    }
+}
+
+@Composable
+private fun AdditionalPreciseReferencesDialog(
+    model: NovelAiImageModel,
+    references: List<NovelAiPreciseReferenceDraft>,
+    onDismiss: () -> Unit,
+    onAdd: () -> Unit,
+    onEdit: (Int, String, NovelAiPreciseReferenceDraft) -> Unit,
+    onRemove: (Int) -> Unit
+) {
+    CbDialog(
+        onDismissRequest = onDismiss,
+        title = "其他精确参考",
+        titleActions = { CbButton("添加图片", onAdd, size = ButtonSize.Sm, variant = ButtonVariant.Outline) },
+        confirm = { CbButton("完成", onDismiss) }
+    ) {
+        LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ChatBarSpacing.sm)) {
+            itemsIndexed(references, key = { index, reference -> reference.asset?.id ?: index }) { index, reference ->
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        AsyncImage(
+                            model = reference.asset?.path,
+                            contentDescription = "参考图 ${index + 2}",
+                            modifier = Modifier.size(56.dp)
+                        )
+                        CbText("参考图 ${index + 2}", Modifier.weight(1f).padding(start = ChatBarSpacing.sm))
+                        CbButton("移除", { onRemove(index) }, size = ButtonSize.Sm, variant = ButtonVariant.Destructive)
+                    }
+                    PreciseReferenceControls(model, reference) { field, updated -> onEdit(index, field, updated) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreciseReferenceControls(
+    model: NovelAiImageModel,
+    reference: NovelAiPreciseReferenceDraft,
+    onChange: (String, NovelAiPreciseReferenceDraft) -> Unit
+) {
+    val isV5 = model == NovelAiImageModel.V5_FULL
+    val selectedType = reference.typeFor(model)
+    val strength = reference.strengthFor(model)
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(ChatBarSpacing.xs)
+    ) {
+        NovelAiPreciseReferenceType.entries.filter { isV5 || it != NovelAiPreciseReferenceType.OUTFIT }.forEach { type ->
+            CbChoiceChip(type.displayName, selectedType == type, {
+                onChange("type", if (isV5) reference.copy(v5Type = type) else reference.copy(type = type))
+            })
+        }
+    }
+    EditorSlider("参考强度", "%.2f".format(strength), strength, NovelAiPreciseReferenceWirePolicy.strengthRange(model)) {
+        onChange("strength", if (isV5) reference.copy(v5Strength = it) else reference.copy(strength = it))
+    }
+    if (!isV5) {
+        EditorSlider("保真度", "%.2f".format(reference.fidelity), reference.fidelity, 0f..1f) {
+            onChange("fidelity", reference.copy(fidelity = it))
+        }
+    } else if (selectedType.includesCharacter) {
+        SettingsSwitch(reference.v5PreferSameOutfit, { checked ->
+            onChange("outfit", reference.copy(v5PreferSameOutfit = checked))
+        }, label = "优先相同服装")
+    }
 }
 
 @Composable
@@ -1010,6 +1149,7 @@ private fun GuidanceSourceBar(
     val asset = assetFor(tab, guidance)
     val sourceAvailable = when (tab) {
         GuidanceEditorTab.VIBE -> guidance.vibes.any(NovelAiVibeReferenceDraft::isUsable)
+        GuidanceEditorTab.PRECISE -> guidance.preciseReferencesFor(settings.model).any { it.asset?.isUsable == true }
         else -> asset?.isUsable == true
     }
     val detail = when {
@@ -1107,36 +1247,11 @@ private fun GuidanceParameterBar(
                 }
             }
             GuidanceEditorTab.PRECISE -> {
-                val reference = guidance.preciseReference
-                val isV5 = model == NovelAiImageModel.V5_FULL
-                val selectedType = reference.typeFor(model)
-                val strength = reference.strengthFor(model)
                 NovelAiPreciseReferenceWirePolicy.unavailableReason(settings, guidance.action)?.let { reason ->
                     CbText(reason, color = ChatBarTheme.colors.mutedForeground, style = ChatBarTheme.typography.caption)
                 }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(ChatBarSpacing.xs)) {
-                    NovelAiPreciseReferenceType.entries.filter { isV5 || it != NovelAiPreciseReferenceType.OUTFIT }.forEach { type ->
-                        CbChoiceChip(type.displayName, selectedType == type, {
-                            val updated = if (isV5) reference.copy(v5Type = type) else reference.copy(type = type)
-                            onGuidance("precise:type", guidance.copy(preciseReference = updated))
-                        })
-                    }
-                }
-                EditorSlider("参考强度", "%.2f".format(strength), strength, NovelAiPreciseReferenceWirePolicy.strengthRange(model)) {
-                    val updated = if (isV5) reference.copy(v5Strength = it) else reference.copy(strength = it)
-                    onGuidance("precise:strength", guidance.copy(preciseReference = updated))
-                }
-                if (!isV5) {
-                    EditorSlider("保真度", "%.2f".format(reference.fidelity), reference.fidelity, 0f..1f) {
-                        onGuidance("precise:fidelity", guidance.copy(preciseReference = reference.copy(fidelity = it)))
-                    }
-                } else if (selectedType.includesCharacter) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        CbText("优先相同服装", Modifier.weight(1f), style = ChatBarTheme.typography.caption)
-                        SettingsSwitch(reference.v5PreferSameOutfit, { checked ->
-                            onGuidance("precise:outfit", guidance.copy(preciseReference = reference.copy(v5PreferSameOutfit = checked)))
-                        }, label = "优先相同服装")
-                    }
+                PreciseReferenceControls(model, guidance.preciseReference) { field, updated ->
+                    onGuidance("precise:$field", guidance.copy(preciseReference = updated))
                 }
             }
             GuidanceEditorTab.VIBE -> if (model == NovelAiImageModel.V4_5_FULL) {

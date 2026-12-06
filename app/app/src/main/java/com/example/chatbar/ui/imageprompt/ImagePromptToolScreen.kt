@@ -206,7 +206,6 @@ fun ImagePromptToolScreen(
         }
     }
     val previewPaths = (state.recentHistoryItems.map { it.image.path } + state.imagePaths).distinct()
-    val accountUsage = state.account.usage
     val anlasLabel = state.account.displayAnlas?.toString()
         ?: if (state.account.loading) "…" else if (state.account.error != null) "获取失败" else "—"
     val v5Label = state.account.approximateV5Images?.let { "约${it}张" }
@@ -341,8 +340,15 @@ fun ImagePromptToolScreen(
             title = "",
             navigation = {
                 CbIconButton(AppIcons.ArrowBack, "返回", { viewModel.persistDraftNow(); onBack() })
-                Column(Modifier.padding(start = ChatBarSpacing.xs)) {
-                    CbText("Anlas · $anlasLabel", style = ChatBarTheme.typography.label)
+                Column(Modifier.clickable(onClickLabel = "刷新 NovelAI 账户", onClick = viewModel::refreshAccountUsage)
+                    .padding(start = ChatBarSpacing.xs)) {
+                    val pending = when {
+                        state.account.usage == null -> ""
+                        state.account.loading -> " · 刷新中"
+                        state.account.error != null -> " · 待刷新"
+                        else -> ""
+                    }
+                    CbText("Anlas · $anlasLabel$pending", style = ChatBarTheme.typography.label)
                     CbText(
                         "V5 · $v5Label",
                         color = ChatBarTheme.colors.mutedForeground,
@@ -522,13 +528,13 @@ fun ImagePromptToolScreen(
                             state.isBusy -> "停止当前任务"
                             !configured -> "未配置 Token"
                             generationCost.anlas > 0 -> buildString {
-                                append("生成消耗 ${generationCost.anlas} Anlas")
+                                append("预计 ${generationCost.anlas} Anlas")
                                 if (generationCost.encodingAnlas > 0) append("（含编码 ${generationCost.encodingAnlas}）")
                                 if (generationCost.extraVibeAnlas > 0) append("（含额外 Vibe ${generationCost.extraVibeAnlas}）")
                             }
-                            generationCost.kind == NovelAiGenerationChargeKind.V5_ALLOWANCE -> "生成免费"
+                            generationCost.kind == NovelAiGenerationChargeKind.V5_ALLOWANCE -> "生成 · 0 Anlas"
                             generationCost.kind == NovelAiGenerationChargeKind.FREE -> "生成免费"
-                            else -> "生成消耗 ${generationCost.anlas} Anlas"
+                            else -> "生成"
                         },
                         onClick = when {
                             state.applyingHistory -> ({})
@@ -790,7 +796,7 @@ fun ImagePromptToolScreen(
         NovelAiPostProcessScreen(
             source = importedSource,
             state = state.postProcess,
-            account = state.account.effectiveUsage,
+            account = state.account.usage,
             onTab = viewModel::selectPostProcessTab,
             onOptions = viewModel::updateEnhanceOptions,
             onStart = viewModel::startPostProcess,

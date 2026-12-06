@@ -11,6 +11,7 @@ import java.io.File
 import java.util.zip.InflaterInputStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.floatOrNull
@@ -276,18 +277,32 @@ object NovelAiPngMetadataReader {
             NovelAiGenerationAction.INPAINT.apiId -> NovelAiGenerationAction.INPAINT
             else -> NovelAiGenerationAction.TEXT_TO_IMAGE
         }
-        val preciseImage = this["director_reference_images"]?.jsonArrayOrNull()
-            ?.firstOrNull()?.jsonPrimitive?.contentOrNull
-        val preciseCaption = this["director_reference_descriptions"]?.jsonArrayOrNull()
-            ?.firstOrNull()?.jsonObjectOrNull()
-            ?.get("caption")?.jsonObjectOrNull()
-            ?.get("base_caption")?.jsonPrimitive?.contentOrNull
+        val preciseImages = this["director_reference_images"]?.jsonArrayOrNull().orEmpty()
+        val preciseCaptions = this["director_reference_descriptions"]?.jsonArrayOrNull().orEmpty()
+        val preciseStrengths = this["director_reference_strength_values"]?.jsonArrayOrNull().orEmpty()
+        fun preciseCaptionAt(index: Int): String? = preciseCaptions.getOrNull(index)?.jsonObjectOrNull()
+            ?.get("caption")?.jsonObjectOrNull()?.get("base_caption")?.jsonPrimitive?.contentOrNull
+        val preciseImage = preciseImages.firstOrNull()?.jsonPrimitive?.contentOrNull
+        val preciseCaption = preciseCaptionAt(0)
         val preciseType = NovelAiPreciseReferenceWirePolicy.readType(preciseCaption)
-        val preciseStrength = this["director_reference_strength_values"]?.jsonArrayOrNull()
-            ?.firstOrNull()?.jsonPrimitive?.floatOrNull
+        val preciseStrength = preciseStrengths.firstOrNull()?.jsonPrimitive?.floatOrNull
         val preciseFidelity = this["director_reference_secondary_strength_values"]?.jsonArrayOrNull()
             ?.firstOrNull()?.jsonPrimitive?.floatOrNull
             ?.let(NovelAiPreciseReferenceWirePolicy::fidelity)
+        val additionalPreciseReferences = preciseImages.mapIndexedNotNull { index, image ->
+            if (index == 0) return@mapIndexedNotNull null
+            val encoded = (image as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+                ?: return@mapIndexedNotNull null
+            val caption = preciseCaptionAt(index)
+            NovelAiImportedPreciseReference(
+                encoded,
+                NovelAiPreciseReferenceDraft(
+                    v5Type = NovelAiPreciseReferenceWirePolicy.readType(caption),
+                    v5Strength = (preciseStrengths.getOrNull(index) as? JsonPrimitive)?.floatOrNull,
+                    v5PreferSameOutfit = NovelAiPreciseReferenceWirePolicy.readV5PreferSameOutfit(caption)
+                )
+            )
+        }
         val vibeEncodings = this["reference_image_multiple"]?.jsonArrayOrNull().orEmpty()
             .mapNotNull { it.jsonPrimitive.contentOrNull }
         val vibeInformation = this["reference_information_extracted_multiple"]?.jsonArrayOrNull().orEmpty()
@@ -355,6 +370,7 @@ object NovelAiPngMetadataReader {
                 precisePreferSameOutfit = preciseType?.takeIf { it.includesCharacter }?.let {
                     NovelAiPreciseReferenceWirePolicy.readV5PreferSameOutfit(preciseCaption)
                 },
+                additionalPreciseReferences = additionalPreciseReferences,
                 vibes = importedVibes
             ),
             seed = this["seed"]?.jsonPrimitive?.longOrNull

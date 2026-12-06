@@ -72,21 +72,25 @@ class NovelAiHighActionPricingTest {
         for (model in models) {
             val high = settings(model)
             val expected = if (model == NovelAiImageModel.V5_FULL) 15 else 10
-            // Ordinary Img2Img remains paid; a smaller strength must not make it a free sample.
-            assertEquals(expected, NovelAiImageCostEstimator.estimate(high, opus,
-                guidance(NovelAiGenerationAction.IMAGE_TO_IMAGE, 0.5f)).anlas)
+            val img2img = guidance(NovelAiGenerationAction.IMAGE_TO_IMAGE, 0.5f)
+            assertEquals(0, NovelAiImageCostEstimator.estimate(high, opus, img2img).anlas)
+            assertEquals(expected, NovelAiImageCostEstimator.estimate(high.copy(count = 2), opus, img2img).anlas)
+            assertTrue(NovelAiImageCostEstimator.estimate(high.copy(steps = 29), opus, img2img).anlas > 0)
+            assertTrue(NovelAiImageCostEstimator.estimate(high.copy(customHeight = 1088), opus, img2img).anlas > 0)
             val focused = guidance(NovelAiGenerationAction.INPAINT, 0.5f)
             val free = NovelAiImageCostEstimator.estimate(high, opus, focused)
             assertEquals(if (model == NovelAiImageModel.V5_FULL) NovelAiGenerationChargeKind.V5_ALLOWANCE
                 else NovelAiGenerationChargeKind.FREE, free.kind)
             assertEquals(0, free.anlas)
             assertEquals(expected, NovelAiImageCostEstimator.estimate(high, opus.copy(active = false), focused).anlas)
-            assertEquals(expected * 2, NovelAiImageCostEstimator.estimate(high.copy(count = 2), opus, focused).anlas)
+            assertEquals(expected, NovelAiImageCostEstimator.estimate(high.copy(count = 2), opus, focused).anlas)
             if (model == NovelAiImageModel.V5_FULL) {
                 assertEquals(expected, NovelAiImageCostEstimator.estimate(high,
                     opus.copy(v5AllowancePercent = null), focused).anlas)
                 assertEquals(expected, NovelAiImageCostEstimator.estimate(high,
                     opus.copy(v5AllowanceExhausted = true), focused).anlas)
+                assertEquals(expected, NovelAiImageCostEstimator.estimate(high,
+                    opus.copy(v5AllowanceExhausted = true), img2img).anlas)
             }
         }
     }

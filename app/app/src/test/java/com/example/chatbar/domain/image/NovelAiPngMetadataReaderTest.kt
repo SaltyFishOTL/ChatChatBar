@@ -103,10 +103,13 @@ class NovelAiPngMetadataReaderTest {
             {
               "prompt":"scene", "uc":"bad", "width":1024, "height":1024,
               "model":"nai-diffusion-5-full", "steps":23, "sampler":"k_euler_ancestral", "seed":7,
-              "director_reference_images":["precise"],
-              "director_reference_descriptions":[{"caption":{"base_caption":"character_mainoutfit","char_captions":[]}}],
-              "director_reference_strength_values":[3.5],
-              "director_reference_secondary_strength_values":[0.0]
+              "director_reference_images":["precise","outfit"],
+              "director_reference_descriptions":[
+                {"caption":{"base_caption":"character_mainoutfit","char_captions":[]}},
+                {"caption":{"base_caption":"costume","char_captions":[]}}
+              ],
+              "director_reference_strength_values":[3.5,1.75],
+              "director_reference_secondary_strength_values":[0.0,0.0]
             }
         """.trimIndent()
         val metadata = requireNotNull(NovelAiPngMetadataReader.parseStudioComment(comment, "/tmp/guided.png"))
@@ -117,5 +120,9 @@ class NovelAiPngMetadataReaderTest {
         assertEquals(NovelAiImageModel.V4_5_FULL, merged.selectedModel)
         assertEquals(v45.copy(v5Type = NovelAiPreciseReferenceType.CHARACTER, v5Strength = 3.5f, v5PreferSameOutfit = true),
             merged.imageGuidance.preciseReference)
+        val outfit = metadata.imageGuidance.additionalPreciseReferences.single()
+        assertEquals("outfit", outfit.imageBase64)
+        assertEquals(NovelAiPreciseReferenceType.OUTFIT, outfit.settings.v5Type)
+        assertEquals(1.75f, outfit.settings.v5Strength)
     }
 }

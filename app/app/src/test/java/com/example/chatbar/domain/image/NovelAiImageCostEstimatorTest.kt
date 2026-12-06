@@ -38,14 +38,14 @@ class NovelAiImageCostEstimatorTest {
     }
 
     @Test
-    fun opusBatchChargesEverySample() {
+    fun opusBatchIncludesOneFreeSample() {
         val cost = NovelAiImageCostEstimator.estimate(
             NovelAiGenerationSettings(model = NovelAiImageModel.V5_FULL, count = 3),
             account = opus(v5Percent = 50.0)
         )
 
         assertEquals(NovelAiGenerationChargeKind.ANLAS, cost.kind)
-        assertEquals(90, cost.anlas)
+        assertEquals(60, cost.anlas)
     }
 
     @Test
@@ -60,7 +60,7 @@ class NovelAiImageCostEstimatorTest {
     }
 
     @Test
-    fun imageToImageDisablesOpusFreeSample() {
+    fun v45ImageToImageUsesOpusFreeSample() {
         val asset = NovelAiStudioAssetRef(path = "base.png", sha256 = "hash", width = 832, height = 1216)
         val cost = NovelAiImageCostEstimator.estimate(
             settings = NovelAiGenerationSettings(model = NovelAiImageModel.V4_5_FULL),
@@ -71,8 +71,8 @@ class NovelAiImageCostEstimatorTest {
             )
         )
 
-        assertEquals(NovelAiGenerationChargeKind.ANLAS, cost.kind)
-        assertEquals(10, cost.anlas)
+        assertEquals(NovelAiGenerationChargeKind.FREE, cost.kind)
+        assertEquals(0, cost.anlas)
     }
 
     @Test
@@ -126,6 +126,7 @@ class NovelAiImageCostEstimatorTest {
 
         assertEquals(50, cost.anlas)
         assertEquals(0, cost.encodingAnlas)
+        assertEquals(30, NovelAiImageCostEstimator.estimate(NovelAiGenerationSettings(count = 2), opus(), precise).anlas)
         val v5 = NovelAiGenerationSettings(model = NovelAiImageModel.V5_FULL, count = 2)
         val baseline = NovelAiImageCostEstimator.estimate(v5, account = null)
         assertEquals(baseline.anlas + 10, NovelAiImageCostEstimator.estimate(v5, null, precise).anlas)
@@ -134,6 +135,29 @@ class NovelAiImageCostEstimatorTest {
             NovelAiImageCostEstimator.estimate(medium, null),
             NovelAiImageCostEstimator.estimate(medium, null, precise)
         )
+    }
+
+    @Test
+    fun v5MultiplePreciseReferencesAddEachFeeToTheOpusBatch() {
+        val settings = NovelAiGenerationSettings(
+            model = NovelAiImageModel.V5_FULL, count = 2, customWidth = 1024, customHeight = 1024
+        )
+        val guidance = NovelAiImageGuidanceDraft(
+            action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
+            referenceMode = NovelAiReferenceMode.PRECISE,
+            preciseReference = NovelAiPreciseReferenceDraft(
+                asset = NovelAiStudioAssetRef(path = "character.png", width = 1024, height = 1024)
+            ),
+            additionalPreciseReferences = listOf(NovelAiPreciseReferenceDraft(
+                asset = NovelAiStudioAssetRef(path = "outfit.png", width = 1024, height = 1024),
+                v5Type = NovelAiPreciseReferenceType.OUTFIT
+            ))
+        )
+        assertEquals(35, NovelAiImageCostEstimator.estimate(settings, opus(50.0), guidance).anlas)
+        assertEquals(50, NovelAiImageCostEstimator.estimate(settings, null, guidance).anlas)
+        assertEquals(8, NovelAiImageCostEstimator.estimate(
+            settings.copy(effort = NovelAiEffort.MEDIUM), opus(50.0), guidance
+        ).anlas)
     }
 
     @Test
@@ -171,6 +195,11 @@ class NovelAiImageCostEstimatorTest {
 
         assertEquals(44, cost.anlas)
         assertEquals(4, cost.extraVibeAnlas)
+        val cachedVibes = NovelAiImageGuidanceDraft(referenceMode = NovelAiReferenceMode.VIBE, vibes = vibes.take(4))
+        assertEquals(0, NovelAiImageCostEstimator.estimate(NovelAiGenerationSettings(), opus(), cachedVibes).anlas)
+        assertEquals(2, NovelAiImageCostEstimator.estimate(
+            NovelAiGenerationSettings(), opus(), cachedVibes, vibeCacheMisses = 1
+        ).anlas)
     }
 
     private fun opus(

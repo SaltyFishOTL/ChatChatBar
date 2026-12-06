@@ -10,15 +10,35 @@ import org.junit.Test
 
 class NovelAiStudioRequestTest {
     @Test
+    fun `v5 precise reference arrays preserve image caption and strength order`() {
+        val settings = NovelAiGenerationSettings(model = NovelAiImageModel.V5_FULL)
+        val guidance = NovelAiPreparedImageGuidance(
+            action = NovelAiGenerationAction.TEXT_TO_IMAGE,
+            preciseReferences = listOf(
+                NovelAiPreparedPreciseReference("one", NovelAiPreciseReferenceType.CHARACTER, 1.2f, preferSameOutfit = true),
+                NovelAiPreparedPreciseReference("two", NovelAiPreciseReferenceType.OUTFIT, 3.4f)
+            )
+        )
+        val parameters = Json.parseToJsonElement(NovelAiImageService().buildRequestBody(
+            NovelAiPromptPlan("scene", emptyList()), settings.imageSize(), settings, guidance
+        )).jsonObject.getValue("parameters").jsonObject
+        assertEquals(listOf("one", "two"), parameters.getValue("director_reference_images").jsonArray
+            .map { it.jsonPrimitive.content })
+        assertEquals(listOf("character_mainoutfit", "costume"), parameters.getValue("director_reference_descriptions")
+            .jsonArray.map { it.jsonObject.getValue("caption").jsonObject.getValue("base_caption").jsonPrimitive.content })
+        assertEquals(listOf("1.2", "3.4"), parameters.getValue("director_reference_strength_values").jsonArray
+            .map { it.jsonPrimitive.content })
+    }
+
+    @Test
     fun `v5 precise request sends outfit captions and strength above one`() {
         val settings = NovelAiGenerationSettings(model = NovelAiImageModel.V5_FULL)
         val reference = NovelAiPreparedImageGuidance(
             action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
             imageBase64 = "base",
-            preciseReferenceBase64 = "reference",
-            preciseReferenceStrength = 3.2f,
-            preciseReferenceFidelity = 0.2f,
-            preciseReferencePreferSameOutfit = true
+            preciseReferences = listOf(NovelAiPreparedPreciseReference(
+                "reference", NovelAiPreciseReferenceType.CHARACTER, 3.2f, 0.2f, preferSameOutfit = true
+            ))
         )
         val service = NovelAiImageService()
         val prompt = NovelAiPromptPlan("scene", emptyList())
@@ -30,7 +50,8 @@ class NovelAiStudioRequestTest {
         )
         for ((type, caption) in cases) {
             val parameters = Json.parseToJsonElement(service.buildRequestBody(
-                prompt, settings.imageSize(), settings, reference.copy(preciseReferenceType = type)
+                prompt, settings.imageSize(), settings,
+                reference.copy(preciseReferences = listOf(reference.preciseReferences.single().copy(type = type)))
             )).jsonObject.getValue("parameters").jsonObject
             assertEquals("reference", parameters.getValue("director_reference_images").jsonArray.single().jsonPrimitive.content)
             assertEquals(caption, parameters.getValue("director_reference_descriptions").jsonArray.single().jsonObject
@@ -257,10 +278,9 @@ class NovelAiStudioRequestTest {
                 settings = NovelAiGenerationSettings(),
                 imageGuidance = NovelAiPreparedImageGuidance(
                     action = NovelAiGenerationAction.TEXT_TO_IMAGE,
-                    preciseReferenceBase64 = "precise-reference-base64",
-                    preciseReferenceType = NovelAiPreciseReferenceType.CHARACTER_AND_STYLE,
-                    preciseReferenceStrength = 0.8f,
-                    preciseReferenceFidelity = 0.75f
+                    preciseReferences = listOf(NovelAiPreparedPreciseReference(
+                        "precise-reference-base64", NovelAiPreciseReferenceType.CHARACTER_AND_STYLE, 0.8f, 0.75f
+                    ))
                 )
             )
         ).jsonObject.getValue("parameters").jsonObject

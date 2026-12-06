@@ -50,6 +50,7 @@ import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
 import com.example.chatbar.domain.image.NovelAiInpaintResultComposer
 import com.example.chatbar.domain.image.NovelAiPreparedImageGuidance
+import com.example.chatbar.domain.image.NovelAiPreparedPreciseReference
 import com.example.chatbar.domain.image.NovelAiPreparedVibeReference
 import com.example.chatbar.domain.image.NovelAiReferenceMode
 import com.example.chatbar.domain.image.NovelAiStudioAssetRef
@@ -157,60 +158,13 @@ data class NovelAiPromptTokenState(
 data class NovelAiAccountUiState(
     val usage: NovelAiAccountUsage? = null,
     val loading: Boolean = true,
-    val error: String? = null,
-    val localAnlasSpent: Long = 0L,
-    val anlasBaseline: Long? = null,
-    val localV5AllowanceSpent: Int = 0,
-    val allowanceBaselineImages: Int? = null
+    val error: String? = null
 ) {
     val displayAnlas: Long?
-        get() = usage?.anlas?.minus(localAnlasSpent)?.coerceAtLeast(0L)
+        get() = usage?.anlas
 
     val approximateV5Images: Int?
-        get() = usage?.approximateV5Images?.let { (it - localV5AllowanceSpent).coerceAtLeast(0) }
-
-    val effectiveUsage: NovelAiAccountUsage?
-        get() = usage?.copy(
-            anlas = displayAnlas ?: usage.anlas,
-            v5AllowanceExhausted = usage.v5AllowanceExhausted || approximateV5Images == 0
-        )
-
-    fun recordAnlasGeneration(cost: Long): NovelAiAccountUiState {
-        val current = usage?.anlas ?: return this
-        return copy(
-            localAnlasSpent = localAnlasSpent + cost.coerceAtLeast(0L),
-            anlasBaseline = anlasBaseline ?: current
-        )
-    }
-
-    fun recordV5Generation(count: Int): NovelAiAccountUiState {
-        val current = usage?.approximateV5Images ?: return this
-        return copy(
-            localV5AllowanceSpent = localV5AllowanceSpent + count.coerceAtLeast(0),
-            allowanceBaselineImages = allowanceBaselineImages ?: current
-        )
-    }
-
-    fun reconcile(serverUsage: NovelAiAccountUsage): NovelAiAccountUiState {
-        val acknowledgedAnlas = anlasBaseline?.let { baseline ->
-            (baseline - serverUsage.anlas).coerceAtLeast(0L)
-        } ?: 0L
-        val remainingLocalAnlas = (localAnlasSpent - acknowledgedAnlas).coerceAtLeast(0L)
-        val serverImages = serverUsage.approximateV5Images
-        val acknowledged = if (allowanceBaselineImages != null && serverImages != null) {
-            (allowanceBaselineImages - serverImages).coerceAtLeast(0)
-        } else 0
-        val remainingLocal = (localV5AllowanceSpent - acknowledged).coerceAtLeast(0)
-        return copy(
-            usage = serverUsage,
-            loading = false,
-            error = null,
-            localAnlasSpent = remainingLocalAnlas,
-            anlasBaseline = serverUsage.anlas.takeIf { remainingLocalAnlas > 0L },
-            localV5AllowanceSpent = remainingLocal,
-            allowanceBaselineImages = serverImages.takeIf { remainingLocal > 0 }
-        )
-    }
+        get() = usage?.approximateV5Images
 }
 
 data class NovelAiStudioImageImportUiState(
@@ -288,7 +242,7 @@ data class ImagePromptToolUiState(
     val generationCost: NovelAiGenerationCost
         get() = NovelAiImageCostEstimator.estimate(
             draft.activeSettings,
-            account.effectiveUsage,
+            account.usage,
             draft.imageGuidance,
             vibeCacheMisses
         )
@@ -596,7 +550,7 @@ class ImagePromptToolViewModel : ViewModel() {
                 operation.enhanceSource == null -> "缺少可用生成元数据，请使用 Upscale"
                 operation.options.scale !in NovelAiPostProcessPolicy.scales(source.width, source.height, operation.enhanceSource.settings.model) ->
                     "当前尺寸不支持所选增强倍率"
-                NovelAiPostProcessPolicy.enhanceCost(operation.enhanceSource, source.width, source.height, operation.options, snapshot.account.effectiveUsage).anlas > 140 ->
+                NovelAiPostProcessPolicy.enhanceCost(operation.enhanceSource, source.width, source.height, operation.options, snapshot.account.usage).anlas > 140 ->
                     "本次增强预计超过 140 Anlas，请降低增强强度或倍率"
                 else -> null
             }
@@ -615,11 +569,6 @@ class ImagePromptToolViewModel : ViewModel() {
                     GlobalImageGenerationConcurrencyGate.instance.run {
                         val token = withContext(Dispatchers.IO) { credentials.load() } ?: error("缺少 NovelAI Token，请先在设置中配置")
                         val enhance = operation.enhanceSource
-                        val estimatedCost = if (operation.tab == NovelAiPostProcessTab.UPSCALE) {
-                            NovelAiGenerationCost(com.example.chatbar.domain.image.NovelAiGenerationChargeKind.ANLAS,
-                                requireNotNull(NovelAiPostProcessPolicy.upscaleCost(source.width, source.height)))
-                        } else NovelAiPostProcessPolicy.enhanceCost(requireNotNull(enhance), source.width, source.height,
-                            operation.options, _uiState.value.account.effectiveUsage)
                         val requestSize = if (operation.tab == NovelAiPostProcessTab.ENHANCE) {
                             NovelAiPostProcessPolicy.requestSize(source.width, source.height, operation.options.scale)
                         } else null
@@ -675,11 +624,6 @@ class ImagePromptToolViewModel : ViewModel() {
                             else it.copy(upscaleResult = result, status = "处理完成")
                         }) }
                         pendingFile = null
-                        _uiState.update { state ->
-                            val account = state.account.recordAnlasGeneration(estimatedCost.anlas.toLong())
-                            state.copy(account = if (estimatedCost.kind == com.example.chatbar.domain.image.NovelAiGenerationChargeKind.V5_ALLOWANCE)
-                                account.recordV5Generation(1) else account)
-                        }
                     }
                 }
             } catch (error: CancellationException) {
@@ -727,19 +671,31 @@ class ImagePromptToolViewModel : ViewModel() {
         val current = repository.draft.value ?: state.draft
         _uiState.update { it.copy(guidanceBusy = true, error = null) }
         viewModelScope.launch {
+            val importedAssets = mutableListOf<NovelAiStudioAssetRef>()
+            var draftSaved = false
             try {
                 var applied = current.applyImportedMetadata(metadata, selection)
                 if (importEmbeddedImages) {
                     val tier = applied.activeSettings.sizeTier
+                    suspend fun importImage(image: String, asCanvas: Boolean): NovelAiStudioAssetRef =
+                        withContext(Dispatchers.IO) {
+                            guidanceAssets.importBase64(image, tier, asCanvas).also(importedAssets::add)
+                        }
                     val base = embedded.baseImageBase64?.let { encoded ->
-                        withContext(Dispatchers.IO) { guidanceAssets.importBase64(encoded, tier, true) }
+                        importImage(encoded, true)
                     }
                     val mask = embedded.maskBase64?.let { encoded ->
-                        withContext(Dispatchers.IO) { guidanceAssets.importBase64(encoded, tier, true).copy(containsPaint = true) }
+                        importImage(encoded, true).copy(containsPaint = true)
                     }
                     val precise = embedded.preciseImageBase64?.let { encoded ->
-                        withContext(Dispatchers.IO) { guidanceAssets.importBase64(encoded, tier, false) }
+                        importImage(encoded, false)
                     }
+                    val sourceModel = metadata.settings.model ?: applied.selectedModel
+                    val additional = if (sourceModel == NovelAiImageModel.V5_FULL && precise != null) {
+                        embedded.additionalPreciseReferences.map { reference ->
+                            reference.settings.copy(asset = importImage(reference.imageBase64, false))
+                        }
+                    } else applied.imageGuidance.additionalPreciseReferences
                     applied = applied.copy(
                         imageGuidance = applied.imageGuidance.copy(
                             baseImage = base,
@@ -748,6 +704,7 @@ class ImagePromptToolViewModel : ViewModel() {
                                 base != null && (it != NovelAiGenerationAction.INPAINT || mask != null)
                             } ?: NovelAiGenerationAction.TEXT_TO_IMAGE,
                             preciseReference = applied.imageGuidance.preciseReference.copy(asset = precise),
+                            additionalPreciseReferences = additional,
                             referenceMode = when {
                                 precise != null -> NovelAiReferenceMode.PRECISE
                                 applied.imageGuidance.vibes.isNotEmpty() -> NovelAiReferenceMode.VIBE
@@ -757,6 +714,7 @@ class ImagePromptToolViewModel : ViewModel() {
                     )
                 }
                 val saved = repository.updateDraft(resetPromptEditors = true) { applied }
+                draftSaved = true
                 if (importEmbeddedImages) repository.clearGuidanceCheckpoint()
                 if (saved != current) recordDraftChange(current, null)
                 resetDraftCoalescing()
@@ -779,9 +737,11 @@ class ImagePromptToolViewModel : ViewModel() {
                 scheduleTokenCount(saved)
                 onApplied()
             } catch (error: CancellationException) {
+                if (!draftSaved) discardGuidanceAssets(*importedAssets.toTypedArray())
                 _uiState.update { it.copy(guidanceBusy = false) }
                 throw error
             } catch (error: Throwable) {
+                if (!draftSaved) discardGuidanceAssets(*importedAssets.toTypedArray())
                 _uiState.update {
                     it.copy(guidanceBusy = false, error = "元数据填入失败：${error.message ?: "未知错误"}")
                 }
@@ -1432,10 +1392,6 @@ class ImagePromptToolViewModel : ViewModel() {
                     while (completed < target) {
                         currentCoroutineContext().ensureActive()
                         val batchSettings = configured.copy(count = minOf(configured.count, target - completed))
-                        val estimatedCost = NovelAiImageCostEstimator.estimate(
-                            batchSettings, _uiState.value.account.effectiveUsage,
-                            generationSource.imageGuidance, countVibeCacheMisses(generationSource)
-                        )
                         _uiState.update { it.copy(phase = ImagePromptToolPhase.GENERATING,
                             completedPreviews = emptyList(), imageProgress = 0f, rateLimitStatus = null) }
                         val seed = if (configured.seedMode == NovelAiSeedMode.RANDOM) {
@@ -1546,18 +1502,6 @@ class ImagePromptToolViewModel : ViewModel() {
                                 vibeCacheMisses = countVibeCacheMisses(it.draft)
                             )
                         }
-                        if (estimatedCost.anlas > 0) {
-                            _uiState.update { state ->
-                                state.copy(account = state.account.recordAnlasGeneration(estimatedCost.anlas.toLong()))
-                            }
-                        }
-                        if (generationDraft.selectedModel == NovelAiImageModel.V5_FULL &&
-                            estimatedCost.kind == com.example.chatbar.domain.image.NovelAiGenerationChargeKind.V5_ALLOWANCE
-                        ) {
-                            _uiState.update { state ->
-                                state.copy(account = state.account.recordV5Generation(requestSettings.count))
-                            }
-                        }
                         refreshAccountUsage()
                     }
                     if (automatic) {
@@ -1588,6 +1532,7 @@ class ImagePromptToolViewModel : ViewModel() {
                         )
                     }
                 }
+                refreshAccountUsage()
                 if (error is CancellationException) throw error
             }
         }
@@ -1873,16 +1818,17 @@ class ImagePromptToolViewModel : ViewModel() {
                 imageToImageStrength = guidance.imageToImageStrength,
                 imageToImageNoise = guidance.imageToImageNoise,
                 inpaintStrength = guidance.inpaintStrength,
-                preciseReferenceBase64 = if (effectiveMode == NovelAiReferenceMode.PRECISE) {
-                    guidanceAssets.encodePreciseReference(
-                        requireNotNull(guidance.preciseReference.asset) { "精确参考图片不可用" }, model
+                preciseReferences = guidance.activePreciseReferences(settings).map { reference ->
+                    currentCoroutineContext().ensureActive()
+                    NovelAiPreparedPreciseReference(
+                        imageBase64 = guidanceAssets.encodePreciseReference(requireNotNull(reference.asset), model),
+                        type = reference.typeFor(model),
+                        strength = reference.strengthFor(model),
+                        fidelity = reference.fidelity,
+                        preferSameOutfit = reference.v5PreferSameOutfit
                     )
-                } else null,
-                preciseReferenceType = guidance.preciseReference.typeFor(model),
-                preciseReferenceStrength = guidance.preciseReference.strengthFor(model),
-                preciseReferenceFidelity = guidance.preciseReference.fidelity,
-                vibes = preparedVibes,
-                preciseReferencePreferSameOutfit = guidance.preciseReference.v5PreferSameOutfit
+                },
+                vibes = preparedVibes
             ),
             updatedDraft = updated,
             focusedInpaintPlan = focusedInpaint?.plan,
@@ -2185,7 +2131,9 @@ class ImagePromptToolViewModel : ViewModel() {
                 }
             }
             result.onSuccess { usage ->
-                _uiState.update { state -> state.copy(account = state.account.reconcile(usage)) }
+                _uiState.update { state ->
+                    state.copy(account = NovelAiAccountUiState(usage = usage, loading = false))
+                }
             }.onFailure { error ->
                 if (error is CancellationException) return@onFailure
                 _uiState.update { state ->

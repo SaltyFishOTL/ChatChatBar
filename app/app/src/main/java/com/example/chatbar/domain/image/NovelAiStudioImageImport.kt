@@ -41,11 +41,17 @@ data class NovelAiImportedImageGuidance(
     val preciseStrength: Float? = null,
     val preciseFidelity: Float? = null,
     val vibes: List<NovelAiVibeReferenceDraft> = emptyList(),
-    val precisePreferSameOutfit: Boolean? = null
+    val precisePreferSameOutfit: Boolean? = null,
+    val additionalPreciseReferences: List<NovelAiImportedPreciseReference> = emptyList()
 ) {
     val hasAny: Boolean get() = action != NovelAiGenerationAction.TEXT_TO_IMAGE ||
         baseImageBase64 != null || maskBase64 != null || preciseImageBase64 != null || vibes.isNotEmpty()
 }
+
+data class NovelAiImportedPreciseReference(
+    val imageBase64: String,
+    val settings: NovelAiPreciseReferenceDraft
+)
 
 data class NovelAiStudioPngMetadata(
     val imagePath: String,

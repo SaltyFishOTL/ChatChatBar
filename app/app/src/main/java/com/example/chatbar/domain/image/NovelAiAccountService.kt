@@ -27,7 +27,7 @@ data class NovelAiAccountUsage(
 
     val approximateV5Images: Int?
         get() = if (v5AllowanceExhausted) 0 else v5AllowancePercent
-            ?.coerceIn(0.0, 100.0)
+            ?.coerceAtLeast(0.0)
             ?.times(V5_IMAGES_PER_PERCENT)
             ?.roundToInt()
             ?.coerceAtLeast(0)
@@ -124,17 +124,11 @@ object NovelAiImageCostEstimator {
 
         val referenceMode = imageGuidance.effectiveReferenceMode(settings)
         val freeSampleEligible = account?.isActiveOpus == true &&
-            settings.count == 1 &&
-            (imageGuidance.action == NovelAiGenerationAction.INPAINT || sourcePixels <= NORMAL_MAX_PIXELS) &&
+            requestPixels <= NORMAL_MAX_PIXELS &&
             settings.effectiveSteps <= FREE_MAX_STEPS &&
-            imageGuidance.action != NovelAiGenerationAction.IMAGE_TO_IMAGE &&
-            referenceMode == NovelAiReferenceMode.NONE &&
             (settings.model != NovelAiImageModel.V5_FULL ||
                 account.v5AllowancePercent != null && !account.v5AllowanceExhausted)
-        val preciseCost = if (
-            referenceMode == NovelAiReferenceMode.PRECISE &&
-            imageGuidance.preciseReference.asset?.isUsable == true
-        ) PRECISE_REFERENCE_COST * settings.count else 0
+        val preciseCost = imageGuidance.activePreciseReferences(settings).size * PRECISE_REFERENCE_COST * settings.count
         val activeVibeCount = if (
             referenceMode == NovelAiReferenceMode.VIBE
         ) {
@@ -145,21 +139,15 @@ object NovelAiImageCostEstimator {
         val extraVibeCost = (activeVibeCount - FREE_VIBE_COUNT).coerceAtLeast(0) *
             EXTRA_VIBE_COST * settings.count
         val encodingCost = vibeCacheMisses.coerceAtLeast(0) * VIBE_ENCODING_COST
-        if (freeSampleEligible) {
-            return NovelAiGenerationCost(
-                kind = if (settings.model == NovelAiImageModel.V5_FULL) {
-                    NovelAiGenerationChargeKind.V5_ALLOWANCE
-                } else {
-                    NovelAiGenerationChargeKind.FREE
-                },
-                anlas = preciseCost + extraVibeCost + encodingCost,
-                encodingAnlas = encodingCost,
-                extraVibeAnlas = extraVibeCost
-            )
-        }
+        val paidSamples = settings.count - if (freeSampleEligible) 1 else 0
+        val totalAnlas = modelCost * paidSamples + preciseCost + extraVibeCost + encodingCost
         return NovelAiGenerationCost(
-            kind = NovelAiGenerationChargeKind.ANLAS,
-            anlas = modelCost * settings.count + preciseCost + extraVibeCost + encodingCost,
+            kind = when {
+                totalAnlas > 0 -> NovelAiGenerationChargeKind.ANLAS
+                settings.model == NovelAiImageModel.V5_FULL -> NovelAiGenerationChargeKind.V5_ALLOWANCE
+                else -> NovelAiGenerationChargeKind.FREE
+            },
+            anlas = totalAnlas,
             encodingAnlas = encodingCost,
             extraVibeAnlas = extraVibeCost
         )
