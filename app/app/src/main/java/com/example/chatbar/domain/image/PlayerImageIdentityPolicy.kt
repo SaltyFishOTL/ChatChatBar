@@ -44,6 +44,33 @@ object PlayerImageIdentityPolicy {
         }
     }
 
+    /** A format-only repair cannot silently redesign established scene/person choices. */
+    fun validateRepair(original: DesignedImagePrompt, repaired: DesignedImagePrompt, identity: PlayerImageIdentity) {
+        val originalPlayerCount = original.characters.count { it.sourceId == PLAYER }
+        val clearPresence = original.playerInScene?.takeIf {
+            originalPlayerCount == if (it) 1 else 0
+        }
+        require(clearPresence == null || repaired.playerInScene == clearPresence) {
+            "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"
+        }
+        require(original.effectiveBaseCaption == repaired.effectiveBaseCaption &&
+            original.sizePreset == repaired.sizePreset && original.characters.size == repaired.characters.size) {
+            "身份修正改动了原场景或人物数量，未发送图片请求；请重新设计。"
+        }
+        val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
+        original.characters.zip(repaired.characters).forEach { (before, after) ->
+            require(before.caption == after.caption && before.adjustment == after.adjustment && before.center == after.center) {
+                "身份修正改动了原人物槽，未发送图片请求；请重新设计。"
+            }
+            val source = before.sourceId
+            if (source in known && (source == NEW_PERSON || original.characters.count { it.sourceId == source } == 1)) {
+                require(after.sourceId == source) {
+                    "身份修正改动了已明确的人物身份，未发送图片请求；请重新设计。"
+                }
+            }
+        }
+    }
+
     /** After design/postprocessing, before style assembly and HTTP. No name-based guessing. */
     fun apply(designed: DesignedImagePrompt, identity: PlayerImageIdentity, maxCharacters: Int): DesignedImagePrompt {
         validateDesign(designed, identity, maxCharacters)

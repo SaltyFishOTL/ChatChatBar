@@ -184,10 +184,48 @@ class PlayerImageDesignRepairTest {
         }
     }
 
-    @Test fun inconsistentPresenceCanRepairToAbsentWithoutAddingPlayer() = runBlocking {
-        withResponses(listOf(visible.replace("\"playerInScene\":true", "\"playerInScene\":false"), absent)) { server ->
-            assertEquals(listOf("brown_hair, standing"), captions(designWire(server, direct)))
+    @Test fun inconsistentPresenceRepairsWithoutDroppingKnownPersonSlots() = runBlocking {
+        withResponses(listOf(visible.replace("\"playerInScene\":true", "\"playerInScene\":false"), visible)) { server ->
+            assertEquals(listOf("brown_hair, standing", "silver_hair, walking"), captions(designWire(server, direct)))
             assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun repairCannotRemoveClearlyPresentPlayerWhileFillingOtherIdentity() = runBlocking {
+        val original = visible.replace(",\"sourceId\":\"character:other\"", "")
+        withResponses(listOf(original, absent)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun repairCannotAddPlayerToClearlyAbsentScene() = runBlocking {
+        val original = absent.replace(",\"sourceId\":\"character:other\"", "")
+        withResponses(listOf(original, visible)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun repairCannotRelabelKnownCompanionOrChangeTheirCaption() = runBlocking {
+        for (changed in listOf(visible.replace("character:other", "new"), visible.replace("brown_hair", "blond_hair"))) {
+            withResponses(listOf(missing, changed)) { server ->
+                assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+                assertEquals(2, server.requests.size)
+                assertEquals(0, server.serializedImageRequests.get())
+            }
+        }
+    }
+
+    @Test fun repairCannotDropUnidentifiedCompanionEvenWhenPlayerIsKept() = runBlocking {
+        val original = visible.replace(",\"sourceId\":\"character:other\"", "")
+        val playerOnly = """{"baseCaption":"outdoors","playerInScene":true,"characters":[{"caption":"walking","sourceId":"player"}]}"""
+        withResponses(listOf(original, playerOnly)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
         }
     }
 

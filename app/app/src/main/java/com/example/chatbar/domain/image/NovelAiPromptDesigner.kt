@@ -199,7 +199,10 @@ class NovelAiPromptDesigner(
             validateDesign = playerIdentity?.let { identity ->
                 { prompt -> PlayerImageIdentityPolicy.validateDesign(prompt, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS) }
             },
-            repairContext = if (playerIdentity == null) emptyList() else finalRequestMessages
+            repairContext = if (playerIdentity == null) emptyList() else finalRequestMessages,
+            validateRepair = playerIdentity?.let { identity ->
+                { original, repaired -> PlayerImageIdentityPolicy.validateRepair(original, repaired, identity) }
+            }
         )
         val processed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt
         return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
@@ -771,7 +774,8 @@ class NovelAiPromptDesigner(
         repairSystemPrompt: String = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM,
         onFinalResponse: (String) -> Unit = {},
         validateDesign: ((DesignedImagePrompt) -> Unit)? = null,
-        repairContext: List<ChatApiMessage> = emptyList()
+        repairContext: List<ChatApiMessage> = emptyList(),
+        validateRepair: ((DesignedImagePrompt, DesignedImagePrompt) -> Unit)? = null
     ): DesignedImagePrompt {
         val initial = parse(raw)
         val identityFailure = initial?.let { prompt ->
@@ -804,6 +808,7 @@ class NovelAiPromptDesigner(
             ?: error("对话 AI 返回的生图 Prompt JSON 无法解析，原始内容: ${raw.take(500)}")
         try {
             validateDesign?.invoke(parsed)
+            if (initial != null) validateRepair?.invoke(initial, parsed)
         } catch (error: IllegalArgumentException) {
             throw IllegalArgumentException("已尝试修正一次，${error.message}", error)
         }
