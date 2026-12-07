@@ -65,6 +65,9 @@ Also read `chatbar-novelai-prompt` before changing NovelAI prompt construction, 
 
 ## Image Rules
 
+- New scheduled/debug/retry/on-demand designs snapshot `MomentPlayerImagePolicy.resolve` from the owning card, its reliable source session and global player setting. A missing or other-card source cannot supply overrides; on-demand falls back to global, retry requires its own matching source, scheduler may use its existing same-card active-session fallback. Disabled profiles suspend inheritance. Card-person references remain card-scoped.
+- Both `designForMoment` paths send the optional `momentPlayerImageIdentitySystem` reference to the design AI, then reuse local identity validation and fixed player-slot injection. No configured profile keeps the old protocol. Completed checkpoint plans and editable existing-image regeneration retain saved captions and do not read a new profile.
+
 - Moment AI outputs image intent/brief only.
 - If NovelAI token is not configured, save text-only moment instead of failing image generation.
 - NovelAI prompt design uses shared `NOVELAI_IMAGE_PROMPT_SYSTEM` via `PromptTemplates.novelAiImagePromptSystem(...)`.

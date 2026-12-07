@@ -150,7 +150,8 @@ class MomentScheduler(
             momentRepository.updateTask(task.copy(status = MomentTaskStatus.SKIPPED, failureReason = "角色未开启朋友圈或已删除"))
             return
         }
-        val session = chatRepository.getSession(task.sessionId) ?: latestActiveSession(card, now)
+        val session = MomentPlayerImagePolicy.sourceSession(card, chatRepository.getSession(task.sessionId))
+            ?: latestActiveSession(card, now)
         if (session == null) {
             momentRepository.updateTask(task.copy(status = MomentTaskStatus.SKIPPED, failureReason = "会话已删除或 48 小时内无交流"))
             return
@@ -161,7 +162,8 @@ class MomentScheduler(
             return
         }
         val imageModel = modelResolver.resolveImageModel(session.imageModelId, settings)
-        val globalPlayerName = settingsRepository.getPlayerSetting().playerName
+        val playerSetting = settingsRepository.getPlayerSetting()
+        val globalPlayerName = playerSetting.playerName
             .takeIf(String::isNotBlank)
         val playerName = session.playerName?.takeIf(String::isNotBlank) ?: globalPlayerName
 
@@ -185,6 +187,7 @@ class MomentScheduler(
                     scheduledAt = task.scheduledAt,
                     finalPromptRequirement = settings.imagePromptToolPreference,
                     playerName = playerName,
+                    playerIdentity = MomentPlayerImagePolicy.resolve(card, session, playerSetting),
                     allowCleartextModelApi = settings.allowCleartextModelApi,
                     autoGenerateImages = settings.momentsImagesEnabled,
                     imageAspectRatio = settings.novelAiImageAspectRatio,

@@ -18,6 +18,7 @@ import com.example.chatbar.domain.image.NovelAiImageSize
 import com.example.chatbar.domain.image.NovelAiImageSizePolicy
 import com.example.chatbar.domain.image.NovelAiImageSizePreset
 import com.example.chatbar.domain.image.NovelAiImageStorage
+import com.example.chatbar.domain.image.PlayerImageIdentity
 import com.example.chatbar.domain.image.NovelAiPromptPlan
 import com.example.chatbar.domain.image.NovelAiPromptDesigner
 import com.example.chatbar.domain.image.toGeneratedImageMetadata
@@ -111,6 +112,7 @@ class MomentGenerationService(
         scheduledAt: Long,
         finalPromptRequirement: String = "",
         playerName: String? = session.playerName,
+        playerIdentity: PlayerImageIdentity? = null,
         allowCleartextModelApi: Boolean = false,
         autoGenerateImages: Boolean = true,
         imageAspectRatio: String = "",
@@ -127,6 +129,7 @@ class MomentGenerationService(
         scheduledAt = scheduledAt,
         finalPromptRequirement = finalPromptRequirement,
         playerName = playerName,
+        playerIdentity = playerIdentity,
         allowCleartextModelApi = allowCleartextModelApi,
         autoGenerateImages = autoGenerateImages,
         imageAspectRatio = imageAspectRatio,
@@ -147,6 +150,7 @@ class MomentGenerationService(
         scheduledAt: Long,
         finalPromptRequirement: String = "",
         playerName: String? = session.playerName,
+        playerIdentity: PlayerImageIdentity? = null,
         allowCleartextModelApi: Boolean = false,
         autoGenerateImages: Boolean = true,
         imageAspectRatio: String = "",
@@ -164,6 +168,7 @@ class MomentGenerationService(
         scheduledAt = scheduledAt,
         finalPromptRequirement = finalPromptRequirement,
         playerName = playerName,
+        playerIdentity = playerIdentity,
         allowCleartextModelApi = allowCleartextModelApi,
         autoGenerateImages = autoGenerateImages,
         imageAspectRatio = imageAspectRatio,
@@ -184,6 +189,7 @@ class MomentGenerationService(
         scheduledAt: Long,
         finalPromptRequirement: String,
         playerName: String?,
+        playerIdentity: PlayerImageIdentity?,
         allowCleartextModelApi: Boolean,
         autoGenerateImages: Boolean,
         imageAspectRatio: String,
@@ -241,6 +247,7 @@ class MomentGenerationService(
                 finalPromptRequirement = finalPromptRequirement,
                 playerName = playerName,
                 targetImageModel = novelAiImageModel,
+                playerIdentity = playerIdentity,
                 onDelta = { transcript ->
                     onProgress(
                         MomentGenerationProgress(
@@ -324,6 +331,7 @@ class MomentGenerationService(
         scheduledAt: Long = System.currentTimeMillis(),
         finalPromptRequirement: String = "",
         playerName: String? = session.playerName,
+        playerIdentity: PlayerImageIdentity? = null,
         allowCleartextModelApi: Boolean = false,
         imageAspectRatio: String = ""
     ): MomentDebugGenerationResult = withAiTaskRun() {
@@ -366,7 +374,8 @@ class MomentGenerationService(
                 model = imageModel,
                 finalPromptRequirement = finalPromptRequirement,
                 playerName = playerName,
-                targetImageModel = novelAiImageModel
+                targetImageModel = novelAiImageModel,
+                playerIdentity = playerIdentity
             )
             exchanges += promptDebug.exchanges.map { exchange ->
                 MomentDebugExchange(

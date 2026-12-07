@@ -143,6 +143,7 @@ data class NovelAiCodexEvidence(
  *   `novelAiImageNaturalLanguagePromptRevisionUser`
  * - 对话场景输入：`novelAiImagePromptAssistantScene`、`novelAiImagePromptConversation`
  * - 对话玩家身份与固定外貌协议：`playerImageIdentitySystem`
+ * - 朋友圈玩家身份及固定外貌参考：`momentPlayerImageIdentitySystem`
  *
  * ### 5. 长期记忆、RAG 与语音标签
  * - 记忆分层 system：`MEMORY_EPISODE_SYSTEM`、`MEMORY_COMPRESSION_PLANNER_SYSTEM`、
@@ -183,6 +184,18 @@ object PromptTemplates {
         """.trimIndent()
     }
 
+
+    /** Moment-only context; fixed words are still injected locally into the player slot. */
+    fun momentPlayerImageIdentitySystem(
+        playerName: String?, playerCharacterName: String?, characters: List<Pair<String, String>>,
+        positivePrompt: String, negativePrompt: String,
+    ): String = playerImageIdentitySystem(playerName, playerCharacterName, characters) + "\n\n" +
+        "朋友圈图片的玩家固定外貌参考（不是出场要求；只用于理解玩家，不要复制到场景或其他人物；玩家槽仍只写动态内容）：\n" +
+        buildJsonObject {
+            put("sourceId", "player")
+            put("positivePrompt", positivePrompt)
+            put("negativePrompt", negativePrompt)
+        }.toString()
 
     // 单次请求中的通用消息结构；具体任务与输出协议来自各功能原有 System Prompt。
     const val GENERAL_SYSTEM_PROMPT = """
