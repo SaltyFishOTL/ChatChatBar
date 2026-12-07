@@ -3,6 +3,12 @@ package com.example.chatbar.domain.image
 import com.example.chatbar.data.local.entity.CharacterCard
 import com.example.chatbar.data.local.entity.PlayerImageProfile
 import com.example.chatbar.domain.chat.PlayerConfigurationPolicy
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.floatOrNull
 
 data class PlayerImageIdentity(
     val positivePrompt: String,
@@ -45,31 +51,50 @@ object PlayerImageIdentityPolicy {
     }
 
     /** A format-only repair cannot silently redesign established scene/person choices. */
-    fun validateRepair(original: DesignedImagePrompt, repaired: DesignedImagePrompt, identity: PlayerImageIdentity) {
-        val originalPlayerCount = original.characters.count { it.sourceId == PLAYER }
-        val clearPresence = original.playerInScene?.takeIf {
+    fun validateRepair(original: JsonObject, repaired: DesignedImagePrompt, identity: PlayerImageIdentity) {
+        val slots = original["characters"] as? JsonArray
+        val sources = slots.orEmpty().map { (it as? JsonObject)?.string("sourceId") }
+        val originalPlayerCount = sources.count { it == PLAYER }
+        val presence = (original["playerInScene"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+        val clearPresence = presence?.takeIf {
             originalPlayerCount == if (it) 1 else 0
         }
         require(clearPresence == null || repaired.playerInScene == clearPresence) {
             "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"
         }
-        require(original.effectiveBaseCaption == repaired.effectiveBaseCaption &&
-            original.sizePreset == repaired.sizePreset && original.characters.size == repaired.characters.size) {
+        val scene = original.string("baseCaption")?.takeIf(String::isNotBlank)
+            ?: original.string("scenePrompt")?.takeIf(String::isNotBlank)
+        val size = original.string("sizePreset")
+        require((scene == null || scene == repaired.effectiveBaseCaption) &&
+            (size == null || size == repaired.sizePreset) && (slots == null || slots.size == repaired.characters.size)) {
             "身份修正改动了原场景或人物数量，未发送图片请求；请重新设计。"
         }
         val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
-        original.characters.zip(repaired.characters).forEach { (before, after) ->
-            require(before.caption == after.caption && before.adjustment == after.adjustment && before.center == after.center) {
+        slots.orEmpty().forEachIndexed { index, element ->
+            val before = element as? JsonObject ?: return@forEachIndexed
+            val after = repaired.characters[index]
+            val caption = before.string("caption")?.takeIf(String::isNotBlank)
+                ?: before.string("adjustment")?.takeIf(String::isNotBlank)
+            val center = before["center"] as? JsonObject
+            val x = (center?.get("x") as? JsonPrimitive)?.floatOrNull
+            val y = (center?.get("y") as? JsonPrimitive)?.floatOrNull
+            val knownCenter = if (x != null && y != null && x.isFinite() && y.isFinite()) DesignedCharacterCenter(x, y) else null
+            require((caption == null || caption == after.effectiveCaption) &&
+                (before["center"] != JsonNull || after.center == null) &&
+                (knownCenter == null || after.center == knownCenter)) {
                 "身份修正改动了原人物槽，未发送图片请求；请重新设计。"
             }
-            val source = before.sourceId
-            if (source in known && (source == NEW_PERSON || original.characters.count { it.sourceId == source } == 1)) {
+            val source = before.string("sourceId")
+            if (source in known && (source == NEW_PERSON || sources.count { it == source } == 1)) {
                 require(after.sourceId == source) {
                     "身份修正改动了已明确的人物身份，未发送图片请求；请重新设计。"
                 }
             }
         }
     }
+
+    private fun JsonObject.string(key: String): String? =
+        (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     /** After design/postprocessing, before style assembly and HTTP. No name-based guessing. */
     fun apply(designed: DesignedImagePrompt, identity: PlayerImageIdentity, maxCharacters: Int): DesignedImagePrompt {

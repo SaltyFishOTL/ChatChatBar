@@ -229,6 +229,64 @@ class PlayerImageDesignRepairTest {
         }
     }
 
+    @Test fun blankBaseStillRetainsClearlyPresentPlayerBeforeRepair() = runBlocking {
+        val original = visible.replace("\"outdoors\"", "\"\"")
+        withResponses(listOf(original, absent)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun blankBaseCanBeFilledWithoutChangingKnownPeople() = runBlocking {
+        withResponses(listOf(visible.replace("\"outdoors\"", "\"\""), visible)) { server ->
+            assertEquals(listOf("brown_hair, standing", "silver_hair, walking"), captions(designWire(server, direct)))
+            assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun emptyObjectCanStillBeRepairedFromOriginalScene() = runBlocking {
+        withResponses(listOf("{}", visible)) { server ->
+            assertEquals(listOf("brown_hair, standing", "silver_hair, walking"), captions(designWire(server, direct)))
+            assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun blankBaseWithClearlyEmptyCastCannotGainCompanion() = runBlocking {
+        val original = """{"baseCaption":"","playerInScene":false,"characters":[]}"""
+        withResponses(listOf(original, absent)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun blankBaseWithClearlyEmptyCastCanKeepEmptyCast() = runBlocking {
+        val original = """{"baseCaption":"","playerInScene":false,"characters":[]}"""
+        val repaired = """{"baseCaption":"outdoors","playerInScene":false,"characters":[]}"""
+        withResponses(listOf(original, repaired)) { server ->
+            assertTrue(captions(designWire(server, direct)).isEmpty())
+            assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun unrelatedInvalidFieldCannotHideKnownPlayerFromRepairProtection() = runBlocking {
+        val original = visible.replace("\"baseCaption\":\"outdoors\"", "\"baseCaption\":{}")
+        withResponses(listOf(original, absent)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+            assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun unrelatedInvalidFieldCanBeFixedWhileKeepingKnownPlayer() = runBlocking {
+        val original = visible.replace("\"baseCaption\":\"outdoors\"", "\"baseCaption\":{}")
+        withResponses(listOf(original, visible)) { server ->
+            assertEquals(listOf("brown_hair, standing", "silver_hair, walking"), captions(designWire(server, direct)))
+            assertEquals(2, server.requests.size)
+        }
+    }
+
     @Test fun stillOverCapacityFailsWithoutTruncationOrThirdAttempt() = runBlocking {
         val raw = buildJsonObject {
             put("baseCaption", "outdoors"); put("playerInScene", false)
