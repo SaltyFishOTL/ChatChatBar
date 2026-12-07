@@ -7,6 +7,7 @@ import com.example.chatbar.domain.prompt.rethrowIfAiTaskTerminalFailure
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 /** One design owns one repair budget. Appearance is never exposed to the scene writer. */
 internal class MomentPlayerImageDesign(
@@ -29,7 +30,15 @@ internal class MomentPlayerImageDesign(
             ))
             val result = parse(response) ?: error("朋友圈生图设计修复后仍无法解析；请重试设计。")
             PlayerImageIdentityPolicy.validateDesign(result, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS)
-            objectOrNull(raw)?.let { PlayerImageIdentityPolicy.validateRepair(it, result, identity) }
+            objectOrNull(raw)?.let { original ->
+                // Missing source IDs do not make an explicit presence decision unknown.
+                val presence = (original["playerInScene"] as? JsonPrimitive)
+                    ?.takeUnless { it.isString }?.booleanOrNull
+                require(presence == null || result.playerInScene == presence) {
+                    "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"
+                }
+                PlayerImageIdentityPolicy.validateRepair(original, result, identity)
+            }
             result
         }
         if (designed.playerInScene != true) return designed

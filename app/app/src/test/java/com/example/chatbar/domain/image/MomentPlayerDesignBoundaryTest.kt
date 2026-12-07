@@ -93,6 +93,16 @@ class MomentPlayerDesignBoundaryTest {
         }
     }
 
+    @Test fun missingIdentityMustNotEraseExplicitPlayerPresenceDuringRepair() = runBlocking {
+        val missing = visible.replace(",\"sourceId\":\"player\"", "")
+        val erased = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        for (debug in listOf(false, true)) mock({ n, _ -> if (n == 0) missing else erased }) { server ->
+            assertNotNull(runCatching { design(server, debug) }.exceptionOrNull())
+            assertEquals(2, server.requests.size)
+        }
+    }
+
     @Test fun captionRepairUsesRemainingBudgetButCannotSpendItTwice() = runBlocking {
         for (rootNeedsRepair in listOf(false, true)) mock({ n, request ->
             if (isCaption(request)) if (n == 1 || rootNeedsRepair) "bad caption json" else caption
