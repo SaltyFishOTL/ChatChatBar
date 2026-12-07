@@ -25,9 +25,11 @@ class MomentPlayerImageRequestTest {
     @Test fun normalAndDebugDesignSendFixedReferenceToActualAiAndOnlyInjectPlayerSlot() = runBlocking {
         for (debug in listOf(false, true)) withResponses(listOf(visible)) { server ->
             val plan = design(server, direct, debug)
-            assertTrue(server.requests.single().toString().contains("silver_hair, blue_eyes"))
-            assertTrue(server.requests.single().toString().contains("red_eyes"))
-            assertTrue(server.requests.single().toString().contains("playerInScene"))
+            assertEquals(2, server.requests.size)
+            assertFalse(server.requests.first().toString().contains("silver_hair, blue_eyes"))
+            assertTrue(server.requests.last().toString().contains("silver_hair, blue_eyes"))
+            assertTrue(server.requests.last().toString().contains("red_eyes"))
+            assertTrue(server.requests.first().toString().contains("playerInScene"))
             for (model in NovelAiImageModel.entries) {
                 val wire = wire(plan, model).also { server.imageWires += it }
                 assertEquals(listOf("brown_hair, standing", "silver_hair, blue_eyes, walking"), captions(wire, "v4_prompt"))
@@ -45,7 +47,7 @@ class MomentPlayerImageRequestTest {
             withResponses(listOf(visible)) { server ->
                 val body = wire(design(server, profile))
                 assertEquals("$word, walking", captions(body, "v4_prompt")[1])
-                assertTrue(server.requests.single().toString().contains(word))
+                assertTrue(server.requests.last().toString().contains(word))
             }
         }
         assertEquals("green_eyes", card.characters.first().imagePrompt)
@@ -58,7 +60,7 @@ class MomentPlayerImageRequestTest {
                 val body = wire(design(server, profile, debug))
                 assertEquals(listOf("walking"), captions(body, "v4_prompt"))
                 assertFalse(server.requests.single().toString().contains("silver_hair"))
-                assertFalse(server.requests.single().toString().contains("playerInScene"))
+                assertFalse(server.requests.first().toString().contains("playerInScene"))
             }
         }
     }
@@ -77,8 +79,9 @@ class MomentPlayerImageRequestTest {
     @Test fun syntaxRepairRetainsMomentIdentityContextForNormalAndDebugPaths() = runBlocking {
         for (debug in listOf(false, true)) withResponses(listOf("not json", visible)) { server ->
             val body = wire(design(server, direct, debug))
-            assertEquals(2, server.requests.size)
-            assertTrue(server.requests[1].toString().contains("silver_hair, blue_eyes"))
+            assertEquals(3, server.requests.size)
+            assertFalse(server.requests[1].toString().contains("silver_hair, blue_eyes"))
+            assertTrue(server.requests[2].toString().contains("silver_hair, blue_eyes"))
             assertTrue(server.requests[1].toString().contains("playerInScene"))
             assertEquals("silver_hair, blue_eyes, walking", captions(body, "v4_prompt")[1])
         }
@@ -114,7 +117,7 @@ class MomentPlayerImageRequestTest {
             assertEquals(plan.characterCaptions, replay.characterCaptions)
             assertEquals(wire(plan), wire(decoded))
             assertEquals(post, cold)
-            assertEquals(1, server.requests.size)
+            assertEquals(2, server.requests.size)
             assertFalse(wire(replay).toString().contains("NEW_CONFIG_WORDS"))
         }
     }
@@ -165,11 +168,14 @@ class MomentPlayerImageRequestTest {
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val requests: MutableList<JsonObject> = Collections.synchronizedList(mutableListOf())
         val imageWires = mutableListOf<JsonObject>()
+        var rootResponses = 0
         val baseUrl get() = "http://127.0.0.1:${server.address.port}/v1"
         init {
             server.createContext("/v1/chat/completions") { exchange ->
                 requests += Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject
-                val raw = replies.getOrElse(requests.size - 1) { "unexpected extra request" }
+                val raw = if (requests.last().toString().contains("moment_player_caption"))
+                    """{"playerCaption":"walking"}"""
+                else replies.getOrElse(rootResponses++) { "unexpected extra request" }
                 val event = buildJsonObject { putJsonArray("choices") { addJsonObject {
                     putJsonObject("delta") { put("content", raw) }; put("finish_reason", "stop")
                 } } }

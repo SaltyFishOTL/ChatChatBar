@@ -303,8 +303,7 @@ class NovelAiPromptDesigner(
             botName = card.effectiveBotName
         )
         val identitySystem = playerIdentity?.let {
-            PromptTemplates.momentPlayerImageIdentitySystem(it.playerName, it.playerCharacterName,
-                it.characters, it.positivePrompt, it.negativePrompt)
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
         }
         val requestMessages = listOfNotNull(
             ChatApiMessage.text("system", systemPrompt),
@@ -334,13 +333,9 @@ class NovelAiPromptDesigner(
             model = model,
             onDelta = { text -> progress.updateStage(PROMPT_DESIGN_STAGE, text) }
         )
-        val designed = parseOrRepair(
-            raw = raw, model = model,
-            onContentDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
-            onReasoningDelta = {},
-            repairSystemPrompt = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM +
-                identitySystem?.let { "\n\n$it" }.orEmpty()
-        )
+        val designed = if (playerIdentity == null) parseOrRepair(raw, model) { text ->
+            progress.updateStage(PROMPT_REPAIR_STAGE, text)
+        } else momentPlayerDesign(progress, model).complete(raw, userPrompt, playerIdentity)
         val processed = promptPostProcessor.process(designed).prompt
         return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
             PlayerImageIdentityPolicy.apply(processed, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS))
@@ -378,8 +373,7 @@ class NovelAiPromptDesigner(
             botName = card.effectiveBotName
         )
         val identitySystem = playerIdentity?.let {
-            PromptTemplates.momentPlayerImageIdentitySystem(it.playerName, it.playerCharacterName,
-                it.characters, it.positivePrompt, it.negativePrompt)
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
         }
         val requestMessages = listOfNotNull(
             ChatApiMessage.text("system", systemPrompt),
@@ -417,14 +411,11 @@ class NovelAiPromptDesigner(
             input = debugMessages(finalRequestMessages),
             output = raw
         )
-        val designed = parseOrRepairDebug(
-            raw = raw,
-            model = model,
+        val designed = if (playerIdentity == null) parseOrRepairDebug(
+            raw = raw, model = model,
             onDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
             exchanges = exchanges,
-            repairSystemPrompt = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM +
-                identitySystem?.let { "\n\n$it" }.orEmpty()
-        )
+        ) else momentPlayerDesign(progress, model, exchanges).complete(raw, userPrompt, playerIdentity)
         val processed = promptPostProcessor.process(designed)
         exchanges += postProcessDebugExchange(processed)
         return@withAiTaskRun NovelAiPromptDebugResult(
@@ -766,6 +757,18 @@ class NovelAiPromptDesigner(
             designed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt,
             maxCharacters = targetImageModel.maxCharacters
         )
+    }
+
+    private fun momentPlayerDesign(
+        progress: NovelAiPromptProgress,
+        model: ModelConfig,
+        exchanges: MutableList<NovelAiPromptDebugExchange>? = null,
+    ) = MomentPlayerImageDesign(json, ::parse) { stage, messages, title ->
+        val raw = streamCompletion(stage, messages, model) { text ->
+            progress.updateStage(if (stage == AiTaskStage.REPAIR) PROMPT_REPAIR_STAGE else PROMPT_DESIGN_STAGE, text)
+        }
+        exchanges?.add(NovelAiPromptDebugExchange(title, debugMessages(messages), raw))
+        raw
     }
 
     private suspend fun parseOrRepair(
