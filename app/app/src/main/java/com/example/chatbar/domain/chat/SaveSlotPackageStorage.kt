@@ -26,6 +26,7 @@ import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
@@ -59,6 +60,29 @@ class SaveSlotPackageStorage(private val context: Context) {
         private const val VOICE_ANCHORS_ENTRY = "voice_anchors.jsonl"
         private const val IMAGE_DIR = "media/images/"
         private const val AUDIO_DIR = "media/audio/"
+
+        // Storage instances can share a filesDir. Register before opening a stage and keep
+        // ownership through validation/publication, including windows where no stream is open.
+        private val partialFilesMonitor = Any()
+        private val activePartialFiles = mutableMapOf<Path, Int>()
+
+        private fun holdPartialFile(file: File): Closeable {
+            val path = file.canonicalFile.toPath()
+            synchronized(partialFilesMonitor) {
+                activePartialFiles[path] = activePartialFiles.getOrDefault(path, 0) + 1
+            }
+            var closed = false
+            return Closeable {
+                synchronized(partialFilesMonitor) {
+                    if (!closed) {
+                        closed = true
+                        val remaining = activePartialFiles.getValue(path) - 1
+                        if (remaining == 0) activePartialFiles.remove(path)
+                        else activePartialFiles[path] = remaining
+                    }
+                }
+            }
+        }
     }
 
     private val root = File(context.filesDir, "save_slot_packages").also(File::mkdirs)
@@ -403,7 +427,9 @@ class SaveSlotPackageStorage(private val context: Context) {
             val avatarPath = baseSlot.playerAvatar?.imagePath.takeUnless { imagePolicy == SaveSlotImagePolicy.NONE }
             val heldAvatar = PlayerAvatarMediaRetention.hold(File(context.filesDir, "images"), avatarPath)
             var published = false
+            var heldPartial: Closeable? = null
             try {
+                heldPartial = holdPartialFile(tempFile)
                 val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
                     avatar.copy(imagePath = avatarPath?.takeIf(String::isNotBlank)?.let { path ->
                         val file = File(path)
@@ -538,7 +564,11 @@ class SaveSlotPackageStorage(private val context: Context) {
                 if (published) finalFile.delete()
                 throw error
             } finally {
-                heldAvatar.close()
+                try {
+                    heldAvatar.close()
+                } finally {
+                    heldPartial?.close()
+                }
             }
         }
     }
@@ -557,7 +587,9 @@ class SaveSlotPackageStorage(private val context: Context) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             root.mkdirs()
             val staged = File(root, ".import-${UUID.randomUUID()}.part")
+            var heldPartial: Closeable? = null
             try {
+                heldPartial = holdPartialFile(staged)
                 staged.outputStream().buffered().use { output -> copyCancellable(input, output) }
                 require(staged.length() > 0L) { "存档包为空" }
                 val decoded = readManifest(staged)
@@ -582,6 +614,8 @@ class SaveSlotPackageStorage(private val context: Context) {
             } catch (error: Throwable) {
                 staged.delete()
                 throw error
+            } finally {
+                heldPartial?.close()
             }
         }
     }
@@ -616,9 +650,13 @@ class SaveSlotPackageStorage(private val context: Context) {
 
     fun cleanupPartialFiles() {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            root.listFiles { file -> file.isFile && (file.extension == "part" || file.name.startsWith(".")) }
+            root.listFiles { file -> file.isFile && file.extension == "part" }
                 .orEmpty()
-                .forEach(File::delete)
+                .forEach { file ->
+                    synchronized(partialFilesMonitor) {
+                        if (file.canonicalFile.toPath() !in activePartialFiles) file.delete()
+                    }
+                }
         }
     }
 
