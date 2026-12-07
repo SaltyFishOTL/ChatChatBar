@@ -195,7 +195,11 @@ class NovelAiPromptDesigner(
                 PromptTemplates.NOVELAI_IMAGE_NATURAL_LANGUAGE_PROMPT_REPAIR_SYSTEM_V5
             } else {
                 PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
-            }) + identitySystem?.let { "\n\n$it" }.orEmpty()
+            }) + identitySystem?.let { "\n\n$it" }.orEmpty(),
+            validateDesign = playerIdentity?.let { identity ->
+                { prompt -> PlayerImageIdentityPolicy.validateDesign(prompt, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS) }
+            },
+            repairContext = if (playerIdentity == null) emptyList() else finalRequestMessages
         )
         val processed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt
         return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
@@ -765,16 +769,27 @@ class NovelAiPromptDesigner(
         onContentDelta: (String) -> Unit,
         onReasoningDelta: (String) -> Unit,
         repairSystemPrompt: String = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM,
-        onFinalResponse: (String) -> Unit = {}
+        onFinalResponse: (String) -> Unit = {},
+        validateDesign: ((DesignedImagePrompt) -> Unit)? = null,
+        repairContext: List<ChatApiMessage> = emptyList()
     ): DesignedImagePrompt {
-        parse(raw)?.let {
-            onFinalResponse(raw)
-            return it
+        val initial = parse(raw)
+        val identityFailure = initial?.let { prompt ->
+            try {
+                validateDesign?.invoke(prompt)
+                null
+            } catch (error: IllegalArgumentException) {
+                error
+            }
         }
-        onContentDelta(WAITING_FOR_AI_TEXT)
+        if (initial != null && identityFailure == null) {
+            onFinalResponse(raw)
+            return initial
+        }
+        onContentDelta(if (identityFailure == null) WAITING_FOR_AI_TEXT else "正在修正玩家出场与人物身份…")
         val repaired = streamCompletion(
             stage = AiTaskStage.REPAIR,
-            messages = listOf(
+            messages = repairContext + listOf(
                 ChatApiMessage.text(
                     "system",
                     repairSystemPrompt
@@ -787,6 +802,11 @@ class NovelAiPromptDesigner(
         )
         val parsed = parse(repaired)
             ?: error("对话 AI 返回的生图 Prompt JSON 无法解析，原始内容: ${raw.take(500)}")
+        try {
+            validateDesign?.invoke(parsed)
+        } catch (error: IllegalArgumentException) {
+            throw IllegalArgumentException("已尝试修正一次，${error.message}", error)
+        }
         onFinalResponse(repaired)
         return parsed
     }

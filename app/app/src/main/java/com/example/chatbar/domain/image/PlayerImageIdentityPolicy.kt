@@ -26,8 +26,8 @@ object PlayerImageIdentityPolicy {
             card.characters.filter { it.id != person?.id }.map { characterSource(it.id) to it.name })
     }
 
-    /** After design/postprocessing, before style assembly and HTTP. No name-based guessing. */
-    fun apply(designed: DesignedImagePrompt, identity: PlayerImageIdentity, maxCharacters: Int): DesignedImagePrompt {
+    /** Model-owned protocol only; unavailable configured appearance is not a model-format error. */
+    fun validateDesign(designed: DesignedImagePrompt, identity: PlayerImageIdentity, maxCharacters: Int) {
         val playerVisible = requireNotNull(designed.playerInScene) {
             "生图设计未明确玩家是否出场，未发送图片请求；请重试设计。"
         }
@@ -42,7 +42,12 @@ object PlayerImageIdentityPolicy {
         require(playerCount == if (playerVisible) 1 else 0) {
             "生图设计的玩家出场标记和人物槽不一致，未发送图片请求。"
         }
-        require(!playerVisible || identity.positivePrompt.isNotBlank()) {
+    }
+
+    /** After design/postprocessing, before style assembly and HTTP. No name-based guessing. */
+    fun apply(designed: DesignedImagePrompt, identity: PlayerImageIdentity, maxCharacters: Int): DesignedImagePrompt {
+        validateDesign(designed, identity, maxCharacters)
+        require(designed.playerInScene != true || identity.positivePrompt.isNotBlank()) {
             "玩家已出场但没有可用外貌：请填写专用 Prompt，或重新选择当前卡内有外貌 Prompt 的人物。"
         }
         return designed.copy(characters = designed.characters.map { character ->
