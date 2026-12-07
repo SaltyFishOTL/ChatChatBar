@@ -287,6 +287,65 @@ class PlayerImageDesignRepairTest {
         }
     }
 
+    @Test fun knownXCannotChangeWhenYIsMissingOrInvalid() = runBlocking {
+        for (center in listOf("""{"x":0.2}""", """{"x":0.2,"y":null}""", """{"x":0.2,"y":{}}""")) {
+            withResponses(listOf(withPlayerCenter(visible,center), withPlayerCenter(visible,"""{"x":0.8,"y":0.7}"""))) { server ->
+                assertNotNull(runCatching { designWire(server,direct) }.exceptionOrNull())
+                assertEquals(2,server.requests.size)
+                assertEquals(0,server.serializedImageRequests.get())
+            }
+        }
+    }
+
+    @Test fun knownYCannotChangeWhenXIsMissingOrInvalid() = runBlocking {
+        for (center in listOf("""{"y":0.3}""", """{"x":null,"y":0.3}""", """{"x":{},"y":0.3}""")) {
+            withResponses(listOf(withPlayerCenter(visible,center), withPlayerCenter(visible,"""{"x":0.6,"y":0.8}"""))) { server ->
+                assertNotNull(runCatching { designWire(server,direct) }.exceptionOrNull())
+                assertEquals(2,server.requests.size)
+                assertEquals(0,server.serializedImageRequests.get())
+            }
+        }
+    }
+
+    @Test fun unknownYCanBeFilledWithoutLosingKnownXInFinalPayload() = runBlocking {
+        for (center in listOf("""{"x":0.2}""", """{"x":0.2,"y":null}""", """{"x":0.2,"y":{}}""")) {
+            withResponses(listOf(withPlayerCenter(visible,center), withPlayerCenter(visible,"""{"x":0.2,"y":0.7}"""))) { server ->
+                val wire=designWire(server,direct)
+                assertEquals(0.2f,playerCenter(wire).getValue("x").jsonPrimitive.float,0f)
+                assertEquals(0.7f,playerCenter(wire).getValue("y").jsonPrimitive.float,0f)
+                assertEquals(2,server.requests.size)
+            }
+        }
+    }
+
+    @Test fun unknownXCanBeFilledWithoutLosingKnownYInFinalPayload() = runBlocking {
+        for (center in listOf("""{"y":0.3}""", """{"x":null,"y":0.3}""", """{"x":{},"y":0.3}""")) {
+            withResponses(listOf(withPlayerCenter(visible,center), withPlayerCenter(visible,"""{"x":0.6,"y":0.3}"""))) { server ->
+                val wire=designWire(server,direct)
+                assertEquals(0.6f,playerCenter(wire).getValue("x").jsonPrimitive.float,0f)
+                assertEquals(0.3f,playerCenter(wire).getValue("y").jsonPrimitive.float,0f)
+                assertEquals(2,server.requests.size)
+            }
+        }
+    }
+
+    @Test fun equivalentSizeAliasIsAllowedButChangedFrameIsRejected() = runBlocking {
+        val original=missing.replace("\"baseCaption\":", "\"sizePreset\":\"normal square\",\"baseCaption\":")
+        val same=visible.replace("\"baseCaption\":", "\"sizePreset\":\"SQUARE\",\"baseCaption\":")
+        withResponses(listOf(original,same)) { server ->
+            designWire(server,direct)
+            assertEquals(2,server.requests.size)
+        }
+        withResponses(listOf(original,same.replace("SQUARE","HORIZONTAL"))) { server ->
+            assertNotNull(runCatching { designWire(server,direct) }.exceptionOrNull())
+            assertEquals(0,server.serializedImageRequests.get())
+        }
+    }
+
+    private fun withPlayerCenter(raw:String,center:String) = raw.replace("\"caption\":\"walking\"", "\"caption\":\"walking\",\"center\":$center")
+    private fun playerCenter(wire:JsonObject) = wire.getValue("parameters").jsonObject.getValue("v4_prompt").jsonObject
+        .getValue("caption").jsonObject.getValue("char_captions").jsonArray[1].jsonObject.getValue("centers").jsonArray.single().jsonObject
+
     @Test fun stillOverCapacityFailsWithoutTruncationOrThirdAttempt() = runBlocking {
         val raw = buildJsonObject {
             put("baseCaption", "outdoors"); put("playerInScene", false)

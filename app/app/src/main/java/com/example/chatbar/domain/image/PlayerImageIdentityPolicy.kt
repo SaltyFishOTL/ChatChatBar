@@ -66,7 +66,8 @@ object PlayerImageIdentityPolicy {
             ?: original.string("scenePrompt")?.takeIf(String::isNotBlank)
         val size = original.string("sizePreset")
         require((scene == null || scene == repaired.effectiveBaseCaption) &&
-            (size == null || size == repaired.sizePreset) && (slots == null || slots.size == repaired.characters.size)) {
+            (size == null || NovelAiImageSizePreset.from(size) == NovelAiImageSizePreset.from(repaired.sizePreset)) &&
+            (slots == null || slots.size == repaired.characters.size)) {
             "身份修正改动了原场景或人物数量，未发送图片请求；请重新设计。"
         }
         val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
@@ -78,10 +79,10 @@ object PlayerImageIdentityPolicy {
             val center = before["center"] as? JsonObject
             val x = (center?.get("x") as? JsonPrimitive)?.floatOrNull
             val y = (center?.get("y") as? JsonPrimitive)?.floatOrNull
-            val knownCenter = if (x != null && y != null && x.isFinite() && y.isFinite()) DesignedCharacterCenter(x, y) else null
             require((caption == null || caption == after.effectiveCaption) &&
                 (before["center"] != JsonNull || after.center == null) &&
-                (knownCenter == null || after.center == knownCenter)) {
+                (x == null || !x.isFinite() || after.center?.x == x) &&
+                (y == null || !y.isFinite() || after.center?.y == y)) {
                 "身份修正改动了原人物槽，未发送图片请求；请重新设计。"
             }
             val source = before.string("sourceId")
