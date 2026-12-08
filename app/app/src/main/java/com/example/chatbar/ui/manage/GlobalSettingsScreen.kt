@@ -857,14 +857,16 @@ internal fun GlobalSettingsScreen(
         SettingsEntry("tts-model", "voice", "TTS 模型", "TTS 模型") {
             CbField(
                 "TTS 模型",
-                description = "S2 系列使用 [tag]；S1 使用 (tag)。默认免费模型 s2.1-pro-free。"
+                description = "默认 s3-pro-free 免费档；S3、S2 和 Drama 3 使用 [tag]，S1 使用 (tag)。合成试听也使用此选择。"
             ) {
                 CbSelect(
                     fishAudioTtsModelId,
-                    FishAudioTtsModels.supported,
-                    { it },
+                    FishAudioTtsModels.selectable,
+                    FishAudioTtsModels::label,
                     { fishAudioTtsModelId = it }
                 )
+                CbText(FishAudioTtsModels.selectionNotice(fishAudioTtsModelId),
+                    color = ChatBarTheme.colors.mutedForeground, style = ChatBarTheme.typography.caption)
             }
         },
         SettingsEntry("voice-tag-model", "voice", "语音翻译/标签模型", "语音翻译/标签模型") {

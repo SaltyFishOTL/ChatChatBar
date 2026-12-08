@@ -119,7 +119,7 @@ object DebugLogManager {
             taskName = taskContext?.let { PromptTemplates.aiTaskProfile(it.kind, com.example.chatbar.domain.prompt.AiTaskStage.GENERATE).name },
             taskStage = taskContext?.stage?.name,
             templateSymbols = taskContext?.let {
-                PromptTemplates.GENERAL_TASK_TEMPLATE_SYMBOLS + it.profile.templateSymbols
+                it.confirmationTemplateSymbols + it.profile.templateSymbols
             }.orEmpty(),
             templateFingerprint = taskContext?.templateFingerprint,
             confirmationEstimatedTokens = estimateTokens(confirmationText),

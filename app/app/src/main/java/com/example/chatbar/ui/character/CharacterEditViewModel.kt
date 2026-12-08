@@ -37,6 +37,8 @@ import com.example.chatbar.data.repository.EditorDraftRepository
 import com.example.chatbar.domain.card.CharacterSpeakerNamePolicy
 import com.example.chatbar.domain.card.CharacterCardCharacterImportResult
 import com.example.chatbar.domain.card.CharacterSectionImportPolicy
+import com.example.chatbar.domain.card.CharacterUnifiedInfoPolicy
+import com.example.chatbar.domain.card.applyTo
 import com.example.chatbar.domain.card.CharacterSectionSelection
 import com.example.chatbar.domain.card.CharacterPlaceholderPolicy
 import com.example.chatbar.domain.card.NamePolicy
@@ -77,7 +79,7 @@ import com.example.chatbar.domain.voice.FishAudioModel
 import com.example.chatbar.domain.voice.FishAudioModelPage
 import com.example.chatbar.domain.voice.FishAudioModelQuery
 import com.example.chatbar.domain.voice.FishAudioPreviewSessionCache
-import com.example.chatbar.domain.voice.FishAudioTtsModels
+import com.example.chatbar.domain.voice.VoiceGenerationPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -143,11 +145,42 @@ data class CharacterAppearanceImageUiState(
     val characterId: String? = null,
     val isGenerating: Boolean = false,
     val sourcePath: String? = null,
-    val draft: CharacterAppearanceImageDraft? = null,
+    val appearanceText: String = "",
+    val clothingText: String = "",
+    val hasResult: Boolean = false,
     val modelRoute: CharacterAppearanceImageModelRoute? = null,
     val error: String? = null,
     val statusText: String = ""
-)
+) {
+    val result: CharacterAppearanceImageDraft
+        get() = CharacterAppearanceImageDraft(appearanceText, clothingText)
+
+    val canApply: Boolean
+        get() = hasResult && !isGenerating && (appearanceText.isNotBlank() || clothingText.isNotBlank())
+
+    internal fun start(characterId: String, sourcePath: String): CharacterAppearanceImageUiState {
+        val existing = takeIf { it.characterId == characterId && it.sourcePath == sourcePath }
+            ?: CharacterAppearanceImageUiState(characterId = characterId, sourcePath = sourcePath)
+        return existing.copy(isGenerating = true, error = null, statusText = "正在读取上传图片")
+    }
+
+    internal fun finish(draft: CharacterAppearanceImageDraft, route: CharacterAppearanceImageModelRoute) =
+        copy(
+            isGenerating = false,
+            appearanceText = draft.appearance,
+            clothingText = draft.clothing,
+            hasResult = true,
+            modelRoute = route,
+            error = null,
+            statusText = "识别完成"
+        )
+
+    internal fun fail(message: String, cancelled: Boolean = false) = copy(
+        isGenerating = false,
+        error = message,
+        statusText = if (cancelled) "识别已取消" else "识别失败"
+    )
+}
 
 data class CharacterVoicePickerUiState(
     val isLoading: Boolean = false,
@@ -373,6 +406,8 @@ class CharacterEditViewModel(
     var chatBackground by mutableStateOf<String?>(null)
     var chatBackgroundImages by mutableStateOf<List<String>>(emptyList())
     var editMode by mutableStateOf(CharacterEditMode.STRUCTURED)
+    var mergeCharacterInfo by mutableStateOf(false)
+        private set
     var basicSetting by mutableStateOf("")
     var freeformCharacterText by mutableStateOf("")
     private var defaultImagePromptFillState by mutableStateOf(
@@ -1041,13 +1076,24 @@ class CharacterEditViewModel(
         scheduleDraftSave()
     }
 
+    fun updateMergeCharacterInfo(enabled: Boolean) {
+        if (editMode != CharacterEditMode.STRUCTURED || mergeCharacterInfo == enabled) return
+        if (enabled) {
+            charactersList.indices.forEach { index ->
+                charactersList[index] = CharacterUnifiedInfoPolicy.seed(charactersList[index])
+            }
+        }
+        mergeCharacterInfo = enabled
+        scheduleDraftSave()
+    }
+
     val canConvertStructuredToFreeform: Boolean
         get() = editMode == CharacterEditMode.STRUCTURED &&
-            StructuredCharacterFreeformConverter.hasConvertibleContent(charactersList)
+            StructuredCharacterFreeformConverter.hasConvertibleContent(charactersList, mergeCharacterInfo)
 
     fun convertStructuredToFreeform(): Boolean {
         if (editMode != CharacterEditMode.STRUCTURED) return false
-        val transition = StructuredCharacterFreeformConverter.createTransition(charactersList)
+        val transition = StructuredCharacterFreeformConverter.createTransition(charactersList, mergeCharacterInfo)
             ?: return false
         freeformCharacterText = transition.freeformCharacterText
         switchEditMode(transition.targetMode)
@@ -1370,12 +1416,7 @@ class CharacterEditViewModel(
         _appearanceImageState.value.sourcePath
             ?.takeIf { it != sourcePath }
             ?.let(::deleteCharacterAppearanceSource)
-        _appearanceImageState.value = CharacterAppearanceImageUiState(
-            characterId = character.id,
-            isGenerating = true,
-            sourcePath = sourcePath,
-            statusText = "正在读取上传图片"
-        )
+        _appearanceImageState.value = _appearanceImageState.value.start(character.id, sourcePath)
         appearanceProgress.clear()
         appearanceImageJob = viewModelScope.launch(appearanceProgress) {
             try {
@@ -1385,48 +1426,46 @@ class CharacterEditViewModel(
                     imageBase64 = imageBase64,
                     characterName = character.name,
                     onModelResolved = { route ->
-                        if (generationToken == appearanceImageGenerationToken) {
-                            _appearanceImageState.value = _appearanceImageState.value.copy(
-                                modelRoute = route,
-                                statusText = if (route.usesLinkedVisionModel) {
-                                    "当前模型不支持图片，正在使用视觉模型 ${route.analysisModelLabel}"
-                                } else {
-                                    "正在使用当前对话模型 ${route.analysisModelLabel}"
-                                }
-                            )
+                        viewModelScope.launch {
+                            val state = _appearanceImageState.value
+                            if (generationToken == appearanceImageGenerationToken && state.isGenerating) {
+                                _appearanceImageState.value = state.copy(modelRoute = route)
+                            }
                         }
                     }
                 )
                 if (generationToken != appearanceImageGenerationToken) return@launch
-                _appearanceImageState.value = _appearanceImageState.value.copy(
-                    isGenerating = false,
-                    draft = result.draft,
-                    modelRoute = result.modelRoute,
-                    error = null,
-                    statusText = "图片识别完成，请预览后应用"
-                )
+                _appearanceImageState.value = _appearanceImageState.value.finish(result.draft, result.modelRoute)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
                 if (generationToken == appearanceImageGenerationToken) {
-                    _appearanceImageState.value = _appearanceImageState.value.copy(
-                        isGenerating = false,
-                        error = error.message ?: error::class.java.simpleName,
-                        statusText = "图片识别失败"
+                    _appearanceImageState.value = _appearanceImageState.value.fail(
+                        error.message ?: error::class.java.simpleName
                     )
                 }
             }
         }
     }
 
-    fun applyCharacterAppearanceImageCandidate(
-        characterId: String
-    ): CharacterAppearanceImageDraft? {
+    fun updateCharacterAppearanceDraft(characterId: String, appearance: String, clothing: String) {
         val state = _appearanceImageState.value
-        if (state.characterId != characterId) return null
-        val draft = state.draft ?: return null
-        clearCharacterAppearanceImageCandidate(characterId)
-        return draft
+        if (state.characterId != characterId || !state.hasResult || state.isGenerating) return
+        _appearanceImageState.value = state.copy(appearanceText = appearance, clothingText = clothing)
+    }
+
+    fun retryCharacterAppearanceFromImage(character: CharacterInfo) {
+        val state = _appearanceImageState.value
+        if (state.characterId != character.id || state.isGenerating) return
+        state.sourcePath?.let { generateCharacterAppearanceFromImage(character, it) }
+    }
+
+    fun applyCharacterAppearanceImageCandidate(character: CharacterInfo): CharacterInfo? {
+        val state = _appearanceImageState.value
+        if (state.characterId != character.id || !state.canApply) return null
+        val updated = state.result.applyTo(character, editMode == CharacterEditMode.STRUCTURED && mergeCharacterInfo)
+        clearCharacterAppearanceImageCandidate(character.id)
+        return updated
     }
 
     fun clearCharacterAppearanceImageCandidate(characterId: String? = null) {
@@ -1446,11 +1485,7 @@ class CharacterEditViewModel(
         appearanceImageGenerationToken += 1
         appearanceImageJob?.cancel()
         appearanceImageJob = null
-        _appearanceImageState.value = state.copy(
-            isGenerating = false,
-            error = "已取消图片识别",
-            statusText = "图片识别已取消"
-        )
+        _appearanceImageState.value = state.fail("已取消图片识别", cancelled = true)
     }
 
     private fun deleteCharacterAppearanceSource(path: String) {
@@ -2302,7 +2337,7 @@ class CharacterEditViewModel(
             )
         }
         if (current.editMode == CharacterEditMode.STRUCTURED) {
-            sections += buildCharacterDiffSections(current.characters, merged.characters)
+            sections += buildCharacterDiffSections(current.characters, merged.characters, current.usesUnifiedCharacterInfo)
         }
         return CharacterRewriteDiffUiState(sections)
     }
@@ -2329,7 +2364,8 @@ class CharacterEditViewModel(
 
     private fun buildCharacterDiffSections(
         currentCharacters: List<CharacterInfo>,
-        mergedCharacters: List<CharacterInfo>
+        mergedCharacters: List<CharacterInfo>,
+        mergeCharacterInfo: Boolean
     ): List<CharacterRewriteDiffSection> {
         val currentById = currentCharacters.associateBy { it.id }
         val mergedById = mergedCharacters.associateBy { it.id }
@@ -2337,14 +2373,14 @@ class CharacterEditViewModel(
         mergedCharacters.forEach { merged ->
             val current = currentById[merged.id]
             if (current == null) {
-                val rows = buildAddedCharacterRows(merged)
+                val rows = buildCharacterRows(merged, CharacterRewriteDiffKind.Added, mergeCharacterInfo)
                 sections += CharacterRewriteDiffSection(
                     title = "新增人物：${merged.name.ifBlank { "未命名" }}",
                     kind = CharacterRewriteDiffKind.Added,
                     rows = rows
                 )
             } else {
-                val rows = buildChangedCharacterRows(current, merged)
+                val rows = buildChangedCharacterRows(current, merged, mergeCharacterInfo)
                 if (rows.isNotEmpty()) {
                     val title = if (current.name != merged.name) {
                         "人物：${current.name.ifBlank { current.id }} -> ${merged.name.ifBlank { merged.id }}"
@@ -2365,7 +2401,7 @@ class CharacterEditViewModel(
                 sections += CharacterRewriteDiffSection(
                     title = "删除人物：${removed.name.ifBlank { removed.id }}",
                     kind = CharacterRewriteDiffKind.Removed,
-                    rows = buildRemovedCharacterRows(removed)
+                    rows = buildCharacterRows(removed, CharacterRewriteDiffKind.Removed, mergeCharacterInfo)
                 )
             }
         return sections
@@ -2373,42 +2409,35 @@ class CharacterEditViewModel(
 
     private fun buildChangedCharacterRows(
         current: CharacterInfo,
-        merged: CharacterInfo
+        merged: CharacterInfo,
+        mergeCharacterInfo: Boolean
     ): List<CharacterRewriteDiffRow> {
         val rows = mutableListOf<CharacterRewriteDiffRow>()
         rows.addChangedDiff("姓名", current.name, merged.name)
-        rows.addChangedDiff("简介", current.profile, merged.profile)
-        rows.addChangedDiff("外貌", current.appearance, merged.appearance)
-        rows.addChangedDiff("服装", current.clothing, merged.clothing)
-        rows.addChangedDiff("能力", current.abilities, merged.abilities)
-        rows.addChangedDiff("习惯/爱好", current.habits, merged.habits)
-        rows.addChangedDiff("背景", current.background, merged.background)
-        rows.addChangedDiff("关系", current.relationships, merged.relationships)
-        rows.addChangedDiff("语气", current.speakingStyle, merged.speakingStyle)
+        if (mergeCharacterInfo) {
+            rows.addChangedDiff("角色信息", current.unifiedInfo, merged.unifiedInfo)
+        } else {
+            CharacterUnifiedInfoPolicy.sections(current).zip(CharacterUnifiedInfoPolicy.sections(merged))
+                .forEach { (before, after) -> rows.addChangedDiff(before.first, before.second, after.second) }
+        }
         rows.addChangedDiff("NAI 人物提示词", current.imagePrompt, merged.imagePrompt)
         return rows
     }
 
-    private fun buildAddedCharacterRows(character: CharacterInfo): List<CharacterRewriteDiffRow> =
-        buildCharacterRows(character, CharacterRewriteDiffKind.Added)
-
-    private fun buildRemovedCharacterRows(character: CharacterInfo): List<CharacterRewriteDiffRow> =
-        buildCharacterRows(character, CharacterRewriteDiffKind.Removed)
-
     private fun buildCharacterRows(
         character: CharacterInfo,
-        kind: CharacterRewriteDiffKind
+        kind: CharacterRewriteDiffKind,
+        mergeCharacterInfo: Boolean
     ): List<CharacterRewriteDiffRow> {
         val rows = mutableListOf<CharacterRewriteDiffRow>()
         rows.addVisibleDiff("姓名", character.name, kind)
-        rows.addVisibleDiff("简介", character.profile, kind)
-        rows.addVisibleDiff("外貌", character.appearance, kind)
-        rows.addVisibleDiff("服装", character.clothing, kind)
-        rows.addVisibleDiff("能力", character.abilities, kind)
-        rows.addVisibleDiff("习惯/爱好", character.habits, kind)
-        rows.addVisibleDiff("背景", character.background, kind)
-        rows.addVisibleDiff("关系", character.relationships, kind)
-        rows.addVisibleDiff("语气", character.speakingStyle, kind)
+        if (mergeCharacterInfo) {
+            rows.addVisibleDiff("角色信息", character.unifiedInfo, kind)
+        } else {
+            CharacterUnifiedInfoPolicy.sections(character).forEach { (label, value) ->
+                rows.addVisibleDiff(label, value, kind)
+            }
+        }
         rows.addVisibleDiff("NAI 人物提示词", character.imagePrompt, kind)
         return rows
     }
@@ -2625,7 +2654,8 @@ class CharacterEditViewModel(
         val result = CharacterSectionImportPolicy.importIntoCharacterCard(
             currentCharacters = charactersList.toList(),
             sourceCharacters = source.characters,
-            selections = selections
+            selections = selections,
+            mergeCharacterInfo = mergeCharacterInfo
         )
         if (result.createdCount + result.updatedCount == 0) return null
         charactersList.clear()
@@ -2697,6 +2727,7 @@ class CharacterEditViewModel(
         chatBackground = card.chatBackground
         chatBackgroundImages = card.chatBackgroundImages
         editMode = card.editMode
+        mergeCharacterInfo = card.mergeCharacterInfo
         basicSetting = card.basicSetting
         freeformCharacterText = card.freeformCharacterText
         updateDefaultImagePrompt(card.defaultImagePrompt)
@@ -2787,6 +2818,7 @@ class CharacterEditViewModel(
                 chatBackground = chatBackground,
                 chatBackgroundImages = chatBackgroundImages,
                 editMode = editMode,
+                mergeCharacterInfo = mergeCharacterInfo,
                 basicSetting = basicSetting,
                 freeformCharacterText = freeformCharacterText,
                 defaultImagePrompt = defaultImagePrompt,
@@ -2839,7 +2871,7 @@ class CharacterEditViewModel(
     private fun hasNewCharacterInput(): Boolean =
         name.isNotBlank() || botName.isNotBlank() || greeting.isNotBlank() || alternateGreetings.any(String::isNotBlank) ||
             avatar != null || chatBackground != null || chatBackgroundImages.isNotEmpty() || editMode != CharacterEditMode.STRUCTURED ||
-            basicSetting.isNotBlank() || freeformCharacterText.isNotBlank() || defaultImagePrompt.isNotBlank() ||
+            mergeCharacterInfo || basicSetting.isNotBlank() || freeformCharacterText.isNotBlank() || defaultImagePrompt.isNotBlank() ||
             systemPrompt.isNotBlank() || postHistoryInstructions.isNotBlank() || mesExample.isNotBlank() ||
             tags.isNotEmpty() || creator.isNotBlank() || characterVersion.isNotBlank() ||
             creatorNotes.isNotBlank() || !momentsEnabled || selectedWorldBookIds.isNotEmpty() ||
@@ -2865,6 +2897,7 @@ class CharacterEditViewModel(
             chatBackground = chatBackground,
             chatBackgroundImages = chatBackgroundImages,
             editMode = editMode,
+            mergeCharacterInfo = mergeCharacterInfo,
             basicSetting = basicSetting,
             freeformCharacterText = freeformCharacterText,
             defaultImagePrompt = defaultImagePrompt,
@@ -2902,6 +2935,7 @@ class CharacterEditViewModel(
             chatBackground = chatBackground,
             chatBackgroundImages = chatBackgroundImages,
             editMode = editMode,
+            mergeCharacterInfo = mergeCharacterInfo,
             basicSetting = basicSetting,
             freeformCharacterText = freeformCharacterText,
             defaultImagePrompt = defaultImagePrompt,
@@ -3333,10 +3367,9 @@ class CharacterEditViewModel(
                 } else {
                     voicePreviewSessionCache.get(model.id)
                         ?: AiBackgroundWorkManager.run(draftSessionId) {
-                            val fishModelId = settingsRepository.currentAppSettings
-                                .fishAudioTtsModelId
-                                .takeIf { it in FishAudioTtsModels.supported }
-                                ?: FishAudioTtsModels.S2_1_PRO_FREE
+                            val fishModelId = VoiceGenerationPolicy.resolveFishModelId(
+                                settingsRepository.currentAppSettings.fishAudioTtsModelId
+                            )
                             fishAudioService.synthesizePreview(
                                 apiKey = apiKey,
                                 modelId = fishModelId,

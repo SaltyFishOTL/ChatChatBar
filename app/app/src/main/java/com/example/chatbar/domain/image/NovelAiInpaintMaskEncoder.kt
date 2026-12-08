@@ -1,43 +1,45 @@
 package com.example.chatbar.domain.image
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.util.Base64
 import java.io.ByteArrayOutputStream
-import java.io.File
 
-data class NovelAiPreparedFocusedMask(
+data class NovelAiPreparedInpaintMask(
     val requestMaskBase64: String,
     val blendMaskAlpha: ByteArray
 )
 
 object NovelAiInpaintMaskEncoder {
-    fun encodeBinaryPngBase64(asset: NovelAiStudioAssetRef): String {
-        val source = File(asset.path)
-        require(source.isFile) { "Inpaint 蒙版文件不存在" }
-        val bitmap = BitmapFactory.decodeFile(source.absolutePath)
-            ?: error("Inpaint 蒙版无法解码")
-        return try {
-            val selected = BooleanArray(bitmap.width * bitmap.height)
-            val pixels = IntArray(selected.size)
-            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-            pixels.indices.forEach { index -> selected[index] = isSelected(pixels[index], LEGACY_THRESHOLD) }
-            encodeBinaryMask(selected, bitmap.width, bitmap.height)
-        } finally {
-            bitmap.recycle()
+    fun paintedBounds(mask: Bitmap): NovelAiPixelBounds? {
+        val row = IntArray(mask.width)
+        var left = mask.width
+        var top = mask.height
+        var right = 0
+        var bottom = 0
+        for (y in 0 until mask.height) {
+            mask.getPixels(row, 0, mask.width, 0, y, mask.width, 1)
+            for (x in row.indices) {
+                if (!isSelected(row[x], LEGACY_THRESHOLD - 1)) continue
+                left = minOf(left, x)
+                top = minOf(top, y)
+                right = maxOf(right, x + 1)
+                bottom = y + 1
+            }
         }
+        return if (right > left) NovelAiPixelBounds(left, top, right, bottom) else null
     }
 
-    internal fun prepareFocusedMask(
+    internal fun prepareMask(
         fullResolutionMask: Bitmap?,
-        plan: NovelAiFocusedInpaintPlan
-    ): NovelAiPreparedFocusedMask {
+        plan: NovelAiInpaintPlan,
+        allowUnpaintedRegion: Boolean = true
+    ): NovelAiPreparedInpaintMask {
         if (fullResolutionMask != null) {
             require(
                 fullResolutionMask.width == plan.sourceWidth &&
                     fullResolutionMask.height == plan.sourceHeight
-            ) { "Focused Inpainting 蒙版与规划尺寸不一致" }
+            ) { "重绘蒙版与规划尺寸不一致" }
         }
         val latentWidth = plan.requestSize.width / LATENT_SCALE
         val latentHeight = plan.requestSize.height / LATENT_SCALE
@@ -62,6 +64,7 @@ object NovelAiInpaintMaskEncoder {
             }
             found
         } ?: false
+        require(hasPaint || allowUnpaintedRegion) { "涂抹范围为空，或蒙版没有落在聚焦框内" }
         val latentSelection = BooleanArray(latentWidth * latentHeight)
         for (y in 0 until latentHeight) {
             val cropY = ((y + 0.5f) * plan.crop.height / latentHeight).toInt()
@@ -79,6 +82,7 @@ object NovelAiInpaintMaskEncoder {
                 }
             }
         }
+        require(latentSelection.any { it }) { "涂抹范围太细，重绘采样后没有有效像素，请加粗蒙版" }
         val requestSelection = BooleanArray(plan.requestSize.width * plan.requestSize.height)
         for (y in 0 until plan.requestSize.height) {
             val latentY = (y / LATENT_SCALE).coerceAtMost(latentHeight - 1)
@@ -88,7 +92,7 @@ object NovelAiInpaintMaskEncoder {
                     latentSelection[latentY * latentWidth + latentX]
             }
         }
-        return NovelAiPreparedFocusedMask(
+        return NovelAiPreparedInpaintMask(
             requestMaskBase64 = encodeBinaryMask(
                 requestSelection,
                 plan.requestSize.width,

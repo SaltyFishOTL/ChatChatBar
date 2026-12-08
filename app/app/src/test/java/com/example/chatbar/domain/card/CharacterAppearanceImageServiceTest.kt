@@ -29,12 +29,12 @@ class CharacterAppearanceImageServiceTest {
     }
 
     @Test
-    fun `parser rejects empty result`() {
-        assertNull(
-            CharacterAppearanceImageService.parseDraft(
-                """{"appearance":"  ","clothing":""}"""
-            )
+    fun `valid empty result is editable but unrelated json is rejected`() {
+        assertEquals(
+            CharacterAppearanceImageDraft(),
+            CharacterAppearanceImageService.parseDraft("""{"appearance":"  ","clothing":"图片中未清楚展示。"}""")
         )
+        assertNull(CharacterAppearanceImageService.parseDraft("""{"message":"not a candidate"}"""))
     }
 
     @Test

@@ -6,6 +6,7 @@ internal object CharacterPlaceholderPolicy {
     fun isEmpty(character: CharacterInfo): Boolean = isEmpty(
         name = character.name,
         profile = character.profile,
+        unifiedInfo = character.unifiedInfo,
         appearance = character.appearance,
         appearanceImage = character.appearanceImage,
         clothing = character.clothing,
@@ -21,6 +22,7 @@ internal object CharacterPlaceholderPolicy {
     fun isEmpty(character: PackagedCharacter): Boolean = isEmpty(
         name = character.name,
         profile = character.profile,
+        unifiedInfo = character.unifiedInfo,
         appearance = character.appearance,
         appearanceImage = character.appearanceImageResourceId,
         clothing = character.clothing,
@@ -36,6 +38,7 @@ internal object CharacterPlaceholderPolicy {
     private fun isEmpty(
         name: String,
         profile: String,
+        unifiedInfo: String,
         appearance: String,
         appearanceImage: String?,
         clothing: String,
@@ -49,6 +52,7 @@ internal object CharacterPlaceholderPolicy {
     ): Boolean =
         name.isBlank() &&
             profile.isBlank() &&
+            unifiedInfo.isBlank() &&
             appearance.isBlank() &&
             appearanceImage.isNullOrBlank() &&
             clothing.isBlank() &&

@@ -1665,11 +1665,10 @@ class NarrativeHistoryWireTest {
                 rule.waitUntil(20_000) { vm.messages.value.any { it.id == message.id && it.displayContent == original } }
                 rule.runOnIdle { vm.repairMessageFormat(message.id) }
                 val request = withTimeout(20_000) { server.requestBody.await() }
-                val messages = sentMessages(request, transport)
-                val repairUser = messages.first {
-                    it.jsonObject["role"]?.jsonPrimitive?.content == "user" &&
-                        (it.jsonObject["content"] as? JsonPrimitive)?.content?.contains(original) == true
-                }.jsonObject.getValue("content").jsonPrimitive.content
+                val wireInput = Json.parseToJsonElement(request).jsonObject.getValue("messages").jsonArray.last().jsonObject
+                assertEquals("user", wireInput.getValue("role").jsonPrimitive.content)
+                val repairUser = wireInput.getValue("content").jsonPrimitive.content
+                assertTrue(original in repairUser)
                 if (echoUserPayload) {
                     assertEquals(parts.single(), repairUser)
                     rule.waitUntil(20_000) { vm.messageFormatRepairState.value?.previewContent == shortParagraphs }
@@ -1691,9 +1690,7 @@ class NarrativeHistoryWireTest {
                     assertTrue(PromptTemplates.MESSAGE_FORMAT_REPAIR_SYSTEM_PROMPT.trim() in system.getValue("content").jsonPrimitive.content)
                 }
                 formatCard?.let { format ->
-                    assertTrue(messages.any { entry ->
-                        (entry.jsonObject["content"] as? JsonPrimitive)?.content?.contains(format.content.trim()) == true
-                    })
+                    assertTrue(format.content.trim() in repairUser)
                 }
                 if (toolIndexes == null || 0 in toolIndexes) {
                     rule.waitUntil(20_000) { vm.messageFormatRepairState.value?.previewContent == firstPreview }

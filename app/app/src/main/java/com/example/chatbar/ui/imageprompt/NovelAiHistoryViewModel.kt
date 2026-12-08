@@ -4,6 +4,7 @@ import android.content.IntentSender
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.chatbar.ChatBarApp
+import com.example.chatbar.data.repository.NovelAiHistorySummary
 import com.example.chatbar.domain.image.NovelAiGenerationHistoryEntry
 import com.example.chatbar.domain.image.NovelAiGenerationHistoryImage
 import com.example.chatbar.domain.image.NovelAiHistoryApplyMode
@@ -20,7 +21,6 @@ import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
 import com.example.chatbar.domain.image.NovelAiReferenceMode
-import com.example.chatbar.domain.image.NovelAiStudioAssetRef
 import com.example.chatbar.domain.image.NovelAiVibeReferenceDraft
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -30,9 +30,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 
 data class NovelAiHistoryUiState(
-    val entries: List<NovelAiGenerationHistoryEntry> = emptyList(),
+    val entries: List<NovelAiHistorySummary> = emptyList(),
+    val historyRevision: Long = -1,
+    val filtering: Boolean = true,
     val searchQuery: String = "",
     val dateFilter: NovelAiHistoryDateFilter? = null,
     val filteredImages: List<NovelAiHistoryImageItem> = emptyList(),
@@ -61,14 +66,27 @@ data class NovelAiHistoryUiState(
 class NovelAiHistoryViewModel : ViewModel() {
     private val app = ChatBarApp.instance
     private val repository = app.novelAiStudioRepository
-    private val storage = app.novelAiImageStorage
     private val guidanceAssets = app.novelAiStudioAssetStorage
     private val galleryExporter = NovelAiHistoryGalleryExporter(app)
 
     private val _uiState = MutableStateFlow(NovelAiHistoryUiState())
     val uiState: StateFlow<NovelAiHistoryUiState> = _uiState.asStateFlow()
+    private var filterJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            repository.historyWrites.collect { refreshFilters() }
+        }
+        viewModelScope.launch {
+            try {
+                val draft = repository.loadDraft()
+                _uiState.update { it.copy(studioModel = draft.selectedModel) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                reportError("读取生图草稿失败：${error.message}")
+            }
+        }
         viewModelScope.launch {
             runCatching { repository.loadHistoryFoldPreferences() }
                 .onSuccess { preferences ->
@@ -78,26 +96,23 @@ class NovelAiHistoryViewModel : ViewModel() {
                             foldPreferences = preferences,
                             foldPreferencesLoaded = true,
                             level = state.level.copy(foldEnabled = root.enabled, foldType = root.type)
-                        ).withFilters()
+                        )
                     }
+                    refreshFilters()
                 }.onFailure { error ->
                     _uiState.update { it.copy(error = "读取图片折叠设置失败：${error.message}") }
                 }
-            repository.initialize()
-            val draft = repository.loadDraft()
-            _uiState.update { it.copy(studioModel = draft.selectedModel) }
-            repository.history.collect { entries ->
-                _uiState.update { state -> state.withFilters(entries = entries) }
-            }
         }
     }
 
-    fun updateSearchQuery(query: String) = _uiState.update { state ->
-        state.withFilters(searchQuery = query)
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        refreshFilters()
     }
 
-    fun applyDateFilter(filter: NovelAiHistoryDateFilter?) = _uiState.update { state ->
-        state.withFilters(dateFilter = filter)
+    fun applyDateFilter(filter: NovelAiHistoryDateFilter?) {
+        _uiState.update { it.copy(dateFilter = filter) }
+        refreshFilters()
     }
 
     fun updateFolding(enabled: Boolean, type: NovelAiHistoryFoldType) {
@@ -115,18 +130,20 @@ class NovelAiHistoryViewModel : ViewModel() {
                         busy = false,
                         foldPreferences = it.foldPreferences + (preference.depth to preference),
                         level = it.level.copy(foldEnabled = enabled, foldType = type)
-                    ).withFilters()
+                    )
                 }
+                refreshFilters()
             }.onFailure { error ->
                 _uiState.update { it.copy(busy = false, error = "保存图片折叠设置失败：${error.message}") }
             }
         }
     }
 
-    fun openAlbum(album: NovelAiHistoryAlbum) = _uiState.update { state ->
+    fun openAlbum(album: NovelAiHistoryAlbum) {
+        val state = _uiState.value
         val preference = state.foldPreferences[state.parents.size + 1] ?: NovelAiHistoryFoldPreference()
-        if (state.busy || state.selectionMode || state.exportPlan != null || album.images.size < 2) state
-        else state.resetBatchSelection().copy(
+        if (state.filtering || state.busy || state.selectionMode || state.exportPlan != null || album.images.size < 2) return
+        _uiState.value = state.resetBatchSelection().copy(
             parents = state.parents + state.level,
             level = NovelAiHistoryLevel(
                 scope = album.images.map { it.key }.toSet(), label = album.label,
@@ -134,25 +151,28 @@ class NovelAiHistoryViewModel : ViewModel() {
             ),
             searchQuery = "",
             dateFilter = null
-        ).withFilters()
+        )
+        refreshFilters()
     }
 
-    fun backLevel() = _uiState.update { state ->
-        val parent = state.parents.lastOrNull()
-        if (parent == null || state.busy || state.exportPlan != null) state
-        else state.resetBatchSelection().copy(
+    fun backLevel() {
+        val state = _uiState.value
+        val parent = state.parents.lastOrNull() ?: return
+        if (state.busy || state.exportPlan != null) return
+        _uiState.value = state.resetBatchSelection().copy(
             parents = state.parents.dropLast(1), level = parent,
             searchQuery = parent.searchQuery, dateFilter = parent.dateFilter
-        ).withFilters()
+        )
+        refreshFilters()
     }
 
     fun selectVisibleImages() = _uiState.update { state ->
-        if (state.busy || state.exportPlan != null) state else
+        if (state.filtering || state.busy || state.exportPlan != null) state else
             state.copy(selectedImageKeys = state.filteredImages.map { it.key }, rangeAnchorKey = null)
     }
 
     fun selectAlbum(album: NovelAiHistoryAlbum, longPress: Boolean) = _uiState.update { state ->
-        if (state.busy || state.exportPlan != null) state else {
+        if (state.filtering || state.busy || state.exportPlan != null) state else {
             val selection = NovelAiHistorySelectionPolicy.selectAlbum(
                 NovelAiHistorySelection(state.selectedImageKeys, state.rangeAnchorKey),
                 state.albums,
@@ -189,12 +209,21 @@ class NovelAiHistoryViewModel : ViewModel() {
         viewModelScope.launch {
             _uiState.update { it.copy(busy = true, error = null, notice = null) }
             runCatching {
+                val currentEntries = withContext(Dispatchers.Default) {
+                    selectedItems.groupBy { it.entry.id }.mapValues { (id, images) ->
+                        ensureActive()
+                        val current = repository.loadHistory(id) ?: error("部分历史记录已删除，请重新选择")
+                        val paths = current.images.mapTo(hashSetOf()) { it.path }
+                        check(images.all { it.image.path in paths }) { "部分历史图片已发生变化，请重新选择" }
+                        current.createdAt
+                    }
+                }
                 galleryExporter.prepare(
                     sources = selectedItems.mapIndexed { index, item ->
                         NovelAiGalleryExportSource(
                             key = item.key,
                             path = item.image.path,
-                            createdAt = item.entry.createdAt,
+                            createdAt = currentEntries.getValue(item.entry.id),
                             selectionIndex = index + 1
                         )
                     },
@@ -314,12 +343,16 @@ class NovelAiHistoryViewModel : ViewModel() {
         }
     }
 
-    fun apply(entry: NovelAiGenerationHistoryEntry, image: NovelAiGenerationHistoryImage, mode: NovelAiHistoryApplyMode) {
+    suspend fun loadDetail(id: String): NovelAiGenerationHistoryEntry? = repository.loadHistory(id)
+
+    fun apply(entry: NovelAiHistorySummary, image: NovelAiGenerationHistoryImage, mode: NovelAiHistoryApplyMode) {
         if (_uiState.value.busy) return
         viewModelScope.launch {
             _uiState.update { it.copy(busy = true, error = null) }
             runCatching {
-                repository.applyHistory(entry, image, mode)
+                val record = repository.loadHistory(entry.id) ?: error("历史记录已删除")
+                val currentImage = record.images.firstOrNull { it.path == image.path } ?: error("历史图片已删除")
+                repository.applyHistory(record, currentImage, mode)
             }.onSuccess {
                 _uiState.update { it.copy(busy = false, applied = true) }
             }.onFailure { error ->
@@ -353,12 +386,16 @@ class NovelAiHistoryViewModel : ViewModel() {
                     NovelAiImageUseTarget.IMAGE_TO_IMAGE -> current.imageGuidance.copy(
                         action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
                         baseImage = asset,
-                        maskImage = null
+                        maskImage = null,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.INPAINT -> current.imageGuidance.copy(
                         action = NovelAiGenerationAction.INPAINT,
                         baseImage = asset,
-                        maskImage = mask
+                        maskImage = mask,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.PRECISE_REFERENCE -> current.imageGuidance.copy(
                         referenceMode = NovelAiReferenceMode.PRECISE,
@@ -381,19 +418,12 @@ class NovelAiHistoryViewModel : ViewModel() {
         }
     }
 
-    fun delete(entry: NovelAiGenerationHistoryEntry) {
+    fun delete(entry: NovelAiHistorySummary) {
         if (_uiState.value.busy) return
         viewModelScope.launch {
             _uiState.update { it.copy(busy = true, error = null) }
             runCatching {
-                val staged = storage.stageSessionDelete(entry.id)
-                try {
-                    repository.deleteHistory(entry.id)
-                } catch (error: Throwable) {
-                    if (staged != null) check(storage.restoreStagedSession(staged)) { "历史删除失败，且图片目录恢复失败" }
-                    throw error
-                }
-                if (staged != null) check(storage.commitStagedSessionDelete(staged)) { "历史已删除，但暂存图片清理失败" }
+                check(repository.deleteHistoryBatches(listOf(entry.id)) == 0) { "历史已删除，但暂存图片清理失败" }
             }.onSuccess {
                 _uiState.update { it.copy(busy = false) }
             }.onFailure { error ->
@@ -404,19 +434,10 @@ class NovelAiHistoryViewModel : ViewModel() {
 
     fun clearAll() {
         if (_uiState.value.busy) return
-        val entries = _uiState.value.entries
         viewModelScope.launch {
             _uiState.update { it.copy(busy = true, error = null) }
             runCatching {
-                val staged = mutableListOf<com.example.chatbar.domain.image.NovelAiStagedSessionDeletion>()
-                try {
-                    entries.forEach { entry -> storage.stageSessionDelete(entry.id)?.let(staged::add) }
-                    repository.clearHistory()
-                } catch (error: Throwable) {
-                    staged.asReversed().forEach { deletion -> storage.restoreStagedSession(deletion) }
-                    throw error
-                }
-                val failures = staged.count { !storage.commitStagedSessionDelete(it) }
+                val failures = repository.deleteHistoryBatches(null)
                 check(failures == 0) { "记录已清空，$failures 个暂存图片目录清理失败" }
             }.onSuccess {
                 _uiState.update { it.copy(busy = false) }
@@ -434,35 +455,62 @@ class NovelAiHistoryViewModel : ViewModel() {
 
     fun consumeApplied() = _uiState.update { it.copy(applied = false) }
 
-    private fun NovelAiHistoryUiState.withFilters(
-        entries: List<NovelAiGenerationHistoryEntry> = this.entries,
-        searchQuery: String = this.searchQuery,
-        dateFilter: NovelAiHistoryDateFilter? = this.dateFilter
-    ): NovelAiHistoryUiState {
-        val filtered = NovelAiHistoryFilterPolicy.filter(entries, searchQuery, dateFilter)
-            .filter { level.scope == null || it.key in level.scope }
-        val availableKeys = filtered.map { it.key }.toSet()
-        val retainedSelection = NovelAiHistorySelectionPolicy.retain(selectedImageKeys, availableKeys)
-        return copy(
-            entries = entries,
-            searchQuery = searchQuery,
-            dateFilter = dateFilter,
-            filteredImages = filtered,
-            level = level.copy(searchQuery = searchQuery, dateFilter = dateFilter),
-            albums = foldHistoryImages(filtered, level.foldType.takeIf { level.foldEnabled }),
-            selectedImageKeys = retainedSelection,
-            // A changed filter, grouping or history invalidates the pending visible range.
-            rangeAnchorKey = null,
-            batchTitle = batchTitle.takeIf { retainedSelection.isNotEmpty() }.orEmpty()
-        )
+    private fun refreshFilters() {
+        filterJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                filtering = true, rangeAnchorKey = null,
+                level = state.level.copy(searchQuery = state.searchQuery, dateFilter = state.dateFilter)
+            )
+        }
+        val snapshot = _uiState.value
+        val revision = repository.historyWrites.value.revision
+        filterJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    val type = snapshot.level.foldType.takeIf { snapshot.level.foldEnabled }
+                    val textFold = type?.takeIf { it < NovelAiHistoryFoldType.DAY }
+                    val all = if (snapshot.historyRevision == revision) snapshot.entries
+                        else repository.queryHistory().entries
+                    val queried = if (snapshot.searchQuery.isNotBlank() || textFold != null) {
+                        repository.queryHistory(snapshot.searchQuery, textFold)
+                    } else null
+                    val images = NovelAiHistoryFilterPolicy.filterSummaries(
+                        queried?.entries ?: all, snapshot.dateFilter, snapshot.level.scope, checkActive = { ensureActive() }
+                    )
+                    val albums = foldHistoryImages(images, type, queried?.fingerprints.orEmpty()) { ensureActive() }
+                    FilterResult(all, images, albums, images.mapTo(hashSetOf()) { it.key })
+                }
+                if (repository.historyWrites.value.revision != revision) return@launch
+                _uiState.update { state ->
+                    val retained = NovelAiHistorySelectionPolicy.retain(state.selectedImageKeys, result.keys)
+                    state.copy(
+                        filtering = false,
+                        entries = result.entries,
+                        historyRevision = revision,
+                        filteredImages = result.images,
+                        albums = result.albums,
+                        selectedImageKeys = retained,
+                        batchTitle = state.batchTitle.takeIf { retained.isNotEmpty() }.orEmpty()
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _uiState.update { it.copy(filtering = false, error = "读取图片历史失败：${error.message}") }
+            }
+        }
     }
 
+    private data class FilterResult(
+        val entries: List<NovelAiHistorySummary>,
+        val images: List<NovelAiHistoryImageItem>,
+        val albums: List<NovelAiHistoryAlbum>,
+        val keys: Set<String>
+    )
+
     private fun NovelAiHistoryUiState.selectedItems(): List<NovelAiHistoryImageItem> {
-        val byKey = entries.asSequence().flatMap { entry ->
-            entry.images.asSequence().mapIndexed { index, image ->
-                NovelAiHistoryImageItem(entry, image, index)
-            }
-        }.associateBy(NovelAiHistoryImageItem::key)
+        val byKey = filteredImages.associateBy(NovelAiHistoryImageItem::key)
         return selectedImageKeys.mapNotNull(byKey::get)
     }
 

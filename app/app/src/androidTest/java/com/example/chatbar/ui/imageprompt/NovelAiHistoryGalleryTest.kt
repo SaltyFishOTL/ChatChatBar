@@ -169,6 +169,7 @@ class NovelAiHistoryGalleryTest {
                     onDismiss = {},
                     onCurrentChanged = {},
                     onOpenImage = { openedIndex = it },
+                    loadEntry = { id -> NovelAiGenerationHistoryEntry(id = id) },
                     onApply = { _, _, mode -> appliedMode = mode },
                     onUseAs = { usedAsKey = it.key },
                     onDeleteBatch = {}

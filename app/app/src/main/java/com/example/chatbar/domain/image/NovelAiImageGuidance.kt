@@ -3,14 +3,18 @@ package com.example.chatbar.domain.image
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlinx.serialization.Serializable
 
 @Serializable
 enum class NovelAiGenerationAction(val apiId: String, val displayName: String) {
     TEXT_TO_IMAGE("generate", "文生图"),
     IMAGE_TO_IMAGE("img2img", "图生图"),
-    INPAINT("infill", "聚焦重绘")
+    INPAINT("infill", "重绘")
 }
+
+@Serializable
+enum class NovelAiInpaintMode { AUTO_FOCUS, MANUAL_FOCUS, STANDARD }
 
 @Serializable
 enum class NovelAiReferenceMode { NONE, PRECISE, VIBE }
@@ -27,7 +31,7 @@ enum class NovelAiPreciseReferenceType(val wireCaption: String, val displayName:
 
 enum class NovelAiImageUseTarget(val displayName: String) {
     IMAGE_TO_IMAGE("图生图"),
-    INPAINT("聚焦重绘"),
+    INPAINT("重绘"),
     PRECISE_REFERENCE("精确参考"),
     VIBE_REFERENCE("氛围参考");
 
@@ -103,10 +107,40 @@ data class NovelAiImageGuidanceDraft(
     val preciseReference: NovelAiPreciseReferenceDraft = NovelAiPreciseReferenceDraft(),
     val vibes: List<NovelAiVibeReferenceDraft> = emptyList(),
     val normalizeVibeStrengths: Boolean = true,
-    val additionalPreciseReferences: List<NovelAiPreciseReferenceDraft> = emptyList()
+    val additionalPreciseReferences: List<NovelAiPreciseReferenceDraft> = emptyList(),
+    val inpaintMode: NovelAiInpaintMode? = null,
+    val inpaintMaskBounds: NovelAiPixelBounds? = null
 ) {
     val hasBaseImage: Boolean get() = baseImage?.isUsable == true
     val hasMask: Boolean get() = maskImage?.isUsable == true && maskImage.containsPaint
+    val effectiveInpaintMode: NovelAiInpaintMode
+        get() = inpaintMode ?: if (focusedInpaintRegion != null) NovelAiInpaintMode.MANUAL_FOCUS
+        else NovelAiInpaintMode.AUTO_FOCUS
+    val usesFocusedInpaint: Boolean
+        get() = action == NovelAiGenerationAction.INPAINT && effectiveInpaintMode != NovelAiInpaintMode.STANDARD
+
+    fun inpaintCanvasSize(): NovelAiImageSize? = baseImage?.takeIf(NovelAiStudioAssetRef::isUsable)?.let {
+        NovelAiImageSize(it.width, it.height, if (usesFocusedInpaint) "聚焦重绘" else "普通重绘")
+    }
+
+    fun automaticFocus(): NovelAiAutomaticFocus? = inpaintCanvasSize()?.let {
+        NovelAiFocusedInpaintPlanner.fromMask(it.width, it.height, inpaintMaskBounds, focusedInpaintMinimumContext)
+    }
+
+    fun resolvedFocusRegion(): NovelAiFocusedInpaintRegion? = when (effectiveInpaintMode) {
+        NovelAiInpaintMode.AUTO_FOCUS -> automaticFocus()?.region
+        NovelAiInpaintMode.MANUAL_FOCUS -> focusedInpaintRegion
+        NovelAiInpaintMode.STANDARD -> null
+    }
+
+    fun focusedRequestSize(): NovelAiImageSize? {
+        if (!usesFocusedInpaint) return null
+        val canvas = inpaintCanvasSize() ?: return null
+        val region = resolvedFocusRegion() ?: return null
+        return runCatching {
+            NovelAiFocusedInpaintPlanner.plan(canvas.width, canvas.height, region, focusedInpaintMinimumContext).requestSize
+        }.getOrNull()
+    }
 
     fun preciseReferencesFor(model: NovelAiImageModel): List<NovelAiPreciseReferenceDraft> =
         if (model == NovelAiImageModel.V5_FULL) listOf(preciseReference) + additionalPreciseReferences
@@ -130,7 +164,7 @@ data class NovelAiImageGuidanceDraft(
     fun summary(settings: NovelAiGenerationSettings): String = buildList {
         when (action) {
             NovelAiGenerationAction.IMAGE_TO_IMAGE -> add("图生图")
-            NovelAiGenerationAction.INPAINT -> add("聚焦重绘")
+            NovelAiGenerationAction.INPAINT -> add(if (usesFocusedInpaint) "聚焦重绘" else "普通重绘")
             NovelAiGenerationAction.TEXT_TO_IMAGE -> Unit
         }
         when (effectiveReferenceMode(settings)) {
@@ -148,21 +182,30 @@ data class NovelAiImageGuidanceDraft(
         val model = settings.model
         val mode = effectiveReferenceMode(settings)
         val preciseSources = activePreciseReferences(settings)
+        val focus = if (usesFocusedInpaint) resolvedFocusRegion() else null
         return when {
             action != NovelAiGenerationAction.TEXT_TO_IMAGE && !hasBaseImage -> "请先选择图生图基图"
-            action == NovelAiGenerationAction.INPAINT && focusedInpaintRegion?.isValid != true ->
-                "请使用聚焦工具框选重绘区域"
             action == NovelAiGenerationAction.INPAINT && baseImage != null && maskImage != null &&
                 (baseImage.width != maskImage.width || baseImage.height != maskImage.height) ->
-                "Focused Inpainting 蒙版尺寸必须与基图一致"
-            action == NovelAiGenerationAction.INPAINT && focusedInpaintMinimumContext !in 32..96 ->
+                "重绘蒙版尺寸必须与基图一致"
+            action == NovelAiGenerationAction.INPAINT && !usesFocusedInpaint && !hasMask -> "请先涂抹重绘范围"
+            action == NovelAiGenerationAction.INPAINT && !usesFocusedInpaint && baseImage != null &&
+                (NovelAiStudioSizePolicy.validationError(baseImage.width, baseImage.height) != null ||
+                    baseImage.width % NovelAiStudioSizePolicy.STEP != 0 ||
+                    baseImage.height % NovelAiStudioSizePolicy.STEP != 0) ->
+                "基图尺寸不支持普通重绘，请调整画布尺寸"
+            usesFocusedInpaint && focusedInpaintMinimumContext !in 32..96 ->
                 "Minimum Context 必须在 32–96 像素之间"
-            action == NovelAiGenerationAction.INPAINT && baseImage != null && focusedInpaintRegion != null &&
-                (focusedInpaintRegion.width * baseImage.width <= focusedInpaintMinimumContext * 2 ||
-                    focusedInpaintRegion.height * baseImage.height <= focusedInpaintMinimumContext * 2) ->
+            usesFocusedInpaint && focus?.isValid != true ->
+                if (effectiveInpaintMode == NovelAiInpaintMode.AUTO_FOCUS) {
+                    automaticFocus()?.issue?.message ?: "请先涂抹重绘范围"
+                } else "请使用聚焦工具框选重绘区域"
+            usesFocusedInpaint && baseImage != null && focus != null &&
+                ((focus.width * baseImage.width).roundToInt() <= focusedInpaintMinimumContext * 2 ||
+                    (focus.height * baseImage.height).roundToInt() <= focusedInpaintMinimumContext * 2) ->
                 "聚焦区域必须大于 Minimum Context 边界"
-            action == NovelAiGenerationAction.INPAINT && baseImage != null && focusedInpaintRegion != null &&
-                focusedInpaintRegion.width * baseImage.width * focusedInpaintRegion.height * baseImage.height >
+            usesFocusedInpaint && baseImage != null && focus != null &&
+                (focus.width * baseImage.width).roundToInt().toLong() * (focus.height * baseImage.height).roundToInt() >
                 NovelAiFocusedInpaintPlanner.MAX_FOCUSED_SOURCE_PIXELS ->
                 "聚焦区域超过官方面积上限"
             imageToImageStrength !in 0f..1f -> "图生图 Strength 必须在 0.0–1.0 之间"
@@ -220,6 +263,7 @@ fun NovelAiImageGuidanceDraft.withSharedImageSources(
         baseImage = baseAsset,
         maskImage = null,
         focusedInpaintRegion = null,
+        inpaintMaskBounds = null,
         preciseReference = preciseReference.copy(asset = referenceAsset),
         vibes = updatedVibes
     )
@@ -232,7 +276,8 @@ fun NovelAiImageGuidanceDraft.withoutImageSource(target: NovelAiImageUseTarget):
             action = NovelAiGenerationAction.TEXT_TO_IMAGE,
             baseImage = null,
             maskImage = null,
-            focusedInpaintRegion = null
+            focusedInpaintRegion = null,
+            inpaintMaskBounds = null
         )
         NovelAiImageUseTarget.PRECISE_REFERENCE -> copy(
             referenceMode = if (referenceMode == NovelAiReferenceMode.PRECISE) {
@@ -286,7 +331,7 @@ object NovelAiPreciseReferenceWirePolicy {
     fun unavailableReason(settings: NovelAiGenerationSettings, action: NovelAiGenerationAction): String? = when {
         settings.model != NovelAiImageModel.V5_FULL -> null
         settings.isMediumEffort -> "V5 Medium 暂不支持精确参考"
-        action == NovelAiGenerationAction.INPAINT -> "V5 聚焦重绘暂不支持精确参考"
+        action == NovelAiGenerationAction.INPAINT -> "V5 重绘暂不支持精确参考"
         else -> null
     }
 

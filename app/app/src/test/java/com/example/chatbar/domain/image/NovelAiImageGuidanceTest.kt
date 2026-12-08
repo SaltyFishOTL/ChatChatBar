@@ -37,7 +37,7 @@ class NovelAiImageGuidanceTest {
             maskImage = emptyMask
         )
 
-        assertEquals("请使用聚焦工具框选重绘区域", guidance.validationError(NovelAiGenerationSettings()))
+        assertEquals("请先涂抹重绘范围", guidance.validationError(NovelAiGenerationSettings()))
         assertNull(
             guidance.copy(
                 focusedInpaintRegion = NovelAiFocusedInpaintRegion(
@@ -48,6 +48,24 @@ class NovelAiImageGuidanceTest {
                 )
             ).validationError(NovelAiGenerationSettings())
         )
+    }
+
+    @Test
+    fun `standard inpaint keeps the same mask after an invalid focus`() {
+        val guidance = NovelAiImageGuidanceDraft(
+            action = NovelAiGenerationAction.INPAINT,
+            baseImage = asset,
+            maskImage = asset.copy(path = "mask.png"),
+            inpaintMaskBounds = NovelAiPixelBounds(0, 300, 100, 500)
+        )
+        val settings = NovelAiGenerationSettings()
+        val standard = guidance.copy(inpaintMode = NovelAiInpaintMode.STANDARD)
+        assertEquals(NovelAiAutomaticFocusIssue.TOO_CLOSE_TO_EDGE, guidance.automaticFocus()?.issue)
+        assertNull(standard.validationError(settings))
+        assertEquals(guidance.maskImage, standard.maskImage)
+        assertEquals(guidance.inpaintMaskBounds, standard.inpaintMaskBounds)
+        assertEquals(1024, standard.inpaintCanvasSize()?.width)
+        assertEquals("请先涂抹重绘范围", standard.copy(maskImage = null).validationError(settings))
     }
 
     @Test

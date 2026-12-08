@@ -15,11 +15,19 @@ import kotlinx.serialization.json.put
 internal object ExperimentalToolChatPolicy {
     const val OUTPUT_TOOL = "game_content"
 
-    fun wrap(request: JsonObject, messages: List<ChatApiMessage>): JsonObject {
+    fun wrap(
+        request: JsonObject,
+        messages: List<ChatApiMessage>,
+        keepFinalUserInput: Boolean = false,
+    ): JsonObject {
         val firstSystem = messages.firstOrNull()?.takeIf { it.role == "system" }
+        val last = messages.lastOrNull()
+        val userInput = last?.takeIf { keepFinalUserInput && it.role == "user" }
+        val quotedMessages = messages.drop(if (firstSystem == null) 0 else 1)
+            .dropLast(if (userInput == null) 0 else 1)
         val media = mutableListOf<JsonElement>()
         val context = buildJsonArray {
-            messages.drop(if (firstSystem == null) 0 else 1).forEach { message ->
+            quotedMessages.forEach { message ->
                 add(buildJsonObject {
                     put("role", message.role)
                     put("content", contextContent(message.content, media))
@@ -27,7 +35,6 @@ internal object ExperimentalToolChatPolicy {
             }
         }
         val contextDescription = context.toString().let { serialized ->
-            val last = messages.lastOrNull()
             if (last?.role == "assistant" && (last.content as? JsonPrimitive)?.isString == true) {
                 // Leave the inner assistant string open for the protocol user tail.
                 // The outer request is still serialized as complete, valid JSON.
@@ -36,14 +43,16 @@ internal object ExperimentalToolChatPolicy {
                 serialized
             }
         }
+        val userContent = userInput?.content ?: JsonPrimitive(PromptTemplates.EXPERIMENTAL_TOOL_USER_TAIL)
         val tail = if (media.isEmpty()) {
-            JsonPrimitive(PromptTemplates.EXPERIMENTAL_TOOL_USER_TAIL)
+            userContent
         } else {
             buildJsonArray {
                 media.forEach(::add)
-                add(buildJsonObject {
+                if (userContent is JsonArray) userContent.forEach(::add)
+                else add(buildJsonObject {
                     put("type", "text")
-                    put("text", PromptTemplates.EXPERIMENTAL_TOOL_USER_TAIL)
+                    put("text", userContent)
                 })
             }
         }

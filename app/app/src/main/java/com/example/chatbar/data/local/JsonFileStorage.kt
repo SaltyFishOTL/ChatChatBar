@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
@@ -26,8 +28,13 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
+import com.example.chatbar.domain.image.NovelAiInlinePayloadStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 
 /**
  * 通用JSON文件存储 - 将可序列化实体保存为JSON文件
@@ -57,7 +64,24 @@ class JsonFileStorage(private val context: Context) {
         types: Set<String>,
         guard: suspend (suspend () -> Boolean) -> Boolean = { it() },
         delete: (String) -> Unit
+    ) = deleteRegisteredMediaChecked(candidates, types, guard, delete) { }
+
+    internal suspend fun deleteUnreferencedRegisteredMediaInBackground(
+        candidates: Set<String>, types: Set<String>, delete: (String) -> Unit
+    ) {
+        val caller = currentCoroutineContext()
+        deleteRegisteredMediaChecked(candidates, types, { it() }, delete) {
+            com.example.chatbar.domain.backup.LocalDataMaintenance.checkBackgroundAccess()
+            caller.ensureActive()
+        }
+    }
+
+    private suspend fun deleteRegisteredMediaChecked(
+        candidates: Set<String>, types: Set<String>,
+        guard: suspend (suspend () -> Boolean) -> Boolean,
+        delete: (String) -> Unit, checkActive: () -> Unit
     ) = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+        checkActive()
         if (candidates.isEmpty()) return@access
         val locks = types.sorted().map(::mutexFor)
         suspend fun <T> withLocks(index: Int, action: suspend () -> T): T =
@@ -65,13 +89,14 @@ class JsonFileStorage(private val context: Context) {
             else locks[index].withStorageAccess { withLocks(index + 1, action) }
 
         repeat(3) {
+            checkActive()
             val revisions = withLocks(0) { types.associateWith(::entityWriteRevision) }
             val unreferenced = candidates.toMutableSet()
             var scanError: Exception? = null
             try {
                 withContext(Dispatchers.IO) {
                     com.example.chatbar.domain.backup.BackupDataRegistry.retainReferencedMedia(
-                        context.filesDir, unreferenced, types
+                        context.filesDir, unreferenced, types, checkActive
                     )
                 }
             } catch (error: kotlinx.coroutines.CancellationException) {
@@ -81,12 +106,14 @@ class JsonFileStorage(private val context: Context) {
             }
             val settled = guard {
                 withLocks(0) {
+                    checkActive()
                     if (revisions.any { (type, revision) -> entityWriteRevision(type) != revision }) {
                         false
                     } else {
                         scanError?.let { throw it }
                         withContext(Dispatchers.IO) {
                             unreferenced.forEach { path ->
+                                checkActive()
                                 val held = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.deleteOrHold(
                                     File(context.filesDir, "images"), path
                                 ) { delete(path) }
@@ -128,6 +155,23 @@ class JsonFileStorage(private val context: Context) {
     private val _singletonReadFailures = MutableStateFlow<Map<String, SingletonReadException>>(emptyMap())
     val singletonReadFailures = _singletonReadFailures.asStateFlow()
     private val failedSingletonReaders = ConcurrentHashMap<String, suspend () -> Unit>()
+    private val validatedSingletons = ConcurrentHashMap<String, Pair<KSerializer<*>, FileStamp>>()
+    private val entityWriteSignals = ConcurrentHashMap<String, MutableStateFlow<EntityWriteSignal>>()
+    private val inlinePayloads by lazy { NovelAiInlinePayloadStore(context.filesDir) }
+
+    internal data class EntityWriteSignal(
+        val revision: Long = 0,
+        val recovery: Long = 0,
+        val changedIds: Set<String>? = null
+    )
+    internal data class FileStamp(val size: Long, val modified: FileTime, val key: Any?)
+    internal data class DirectoryFingerprint(val lastModified: String, val fileCount: Int, val namesHash: Long)
+    internal data class EntityDirectorySnapshot(val fingerprint: DirectoryFingerprint, val ids: List<String>)
+
+    internal fun observeEntityWriteRevision(entityType: String) = writeSignal(entityType).asStateFlow()
+
+    private fun writeSignal(entityType: String) =
+        entityWriteSignals.computeIfAbsent(entityType) { MutableStateFlow(EntityWriteSignal()) }
 
     sealed interface SingletonReadResult<out T> {
         data object Missing : SingletonReadResult<Nothing>
@@ -160,15 +204,84 @@ class JsonFileStorage(private val context: Context) {
     internal fun invalidateRecoveredEntities(entityTypes: Set<String>) {
         entityTypes.forEach { type ->
             cacheFlows[type]?.value = emptyMap()
+            validatedSingletons.remove(type)
             entityWriteRevisions[type] = entityWriteRevision(type) + 1
+            writeSignal(type).update { EntityWriteSignal(it.revision + 1, it.recovery + 1) }
         }
     }
 
-    private suspend inline fun <T> mutateEntities(entityType: String, block: () -> T): T =
+    private suspend inline fun <T> mutateEntities(
+        entityType: String,
+        changedIds: () -> Set<String>? = { null },
+        block: () -> T
+    ): T =
         mutexFor(entityType).withStorageAccess {
             entityWriteRevisions[entityType] = entityWriteRevision(entityType) + 1
-            block()
+            try {
+                block()
+            } finally {
+                // Publish after the write so observers cannot snapshot an unfinished replacement.
+                entityWriteSignals[entityType]?.let { signal ->
+                    val ids = changedIds()
+                    signal.update { it.copy(revision = it.revision + 1, changedIds = ids) }
+                }
+            }
         }
+
+    internal suspend fun entityDirectorySnapshot(entityType: String): EntityDirectorySnapshot =
+        mutexFor(entityType).withStorageAccess {
+            withContext(Dispatchers.IO) {
+                val dir = entityDir(entityType)
+                val names = dir.list { _, name -> name.endsWith(".json") }
+                    ?: throw IOException("无法读取 $entityType 文件目录")
+                val attrs = Files.readAttributes(dir.toPath(), BasicFileAttributes::class.java)
+                names.sort()
+                val namesHash = names.fold(1L) { hash, name -> hash * 31 + name.hashCode() }
+                EntityDirectorySnapshot(
+                    DirectoryFingerprint("${attrs.lastModifiedTime()}:${attrs.fileKey()}", names.size, namesHash),
+                    names.map { it.removeSuffix(".json") }
+                )
+            }
+        }
+
+    internal suspend fun entityFileStamps(entityType: String, ids: List<String>): Map<String, FileStamp> =
+        withContext(Dispatchers.IO) {
+            val dir = entityDir(entityType)
+            // The caller brackets this scan with directory snapshots and write revisions.
+            // Per-record decoding still takes the normal storage lock.
+            buildMap {
+                ids.forEach { id ->
+                    ensureActive()
+                    fileStamp(File(dir, "$id.json"))?.let { put(id, it) }
+                }
+            }
+        }
+
+    internal suspend fun entityFileStamp(entityType: String, id: String): FileStamp? =
+        mutexFor(entityType).withStorageAccess {
+            withContext(Dispatchers.IO) { fileStamp(entityFile(entityType, id)) }
+        }
+
+    internal suspend fun <T : Any> loadEntityWithStamp(
+        entityType: String, id: String, serializer: KSerializer<T>
+    ): Pair<T, FileStamp>? = mutexFor(entityType).withStorageAccess {
+        withContext(Dispatchers.IO) {
+            val file = entityFile(entityType, id)
+            try {
+                val value = decodeStoredJson(file, serializer)
+                fileStamp(file)?.let { value to it }
+            } catch (_: NoSuchFileException) {
+                null
+            }
+        }
+    }
+
+    private fun fileStamp(file: File): FileStamp? = try {
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        if (attrs.isRegularFile) FileStamp(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey()) else null
+    } catch (_: NoSuchFileException) {
+        null
+    }
 
     internal suspend fun listEntityIdsUncached(entityType: String): List<String> =
         mutexFor(entityType).withStorageAccess {
@@ -288,13 +401,11 @@ class JsonFileStorage(private val context: Context) {
             val file = entityFile(entityType, id)
             if (!requireReadable && !file.exists()) return@withContext null
             try {
-                val source = if (requireReadable) Files.newInputStream(file.toPath()) else file.inputStream()
-                source.buffered().use { input ->
-                    json.decodeFromStream(serializer, input)
-                }
+                decodeStoredJson(file, serializer)
             } catch (_: NoSuchFileException) {
                 null
             } catch (error: Exception) {
+                if (error is CancellationException) throw error
                 if (requireReadable) throw IOException("无法读取本地记录", error)
                 null
             }
@@ -324,9 +435,7 @@ class JsonFileStorage(private val context: Context) {
             if (requireComplete && files == null) throw IOException("无法读取全部本地记录")
             files?.forEach { file ->
                 try {
-                    val entity = openSerializedInput(file).use { input ->
-                        json.decodeFromStream(serializer, input)
-                    }
+                    val entity = decodeStoredJson(file, serializer)
                     entities[file.nameWithoutExtension] = entity
                 } catch (error: Exception) {
                     if (requireComplete) throw IOException("无法读取全部本地记录", error)
@@ -488,9 +597,7 @@ class JsonFileStorage(private val context: Context) {
                 val file = entityFile(entityType, id)
                 if (!file.isFile) return@mapNotNull null
                 runCatching {
-                    openSerializedInput(file).use { input ->
-                        json.decodeFromStream(serializer, input)
-                    }
+                    decodeStoredJson(file, serializer)
                 }.getOrNull()
             }
         }
@@ -525,7 +632,7 @@ class JsonFileStorage(private val context: Context) {
         id: String,
         entity: T,
         serializer: KSerializer<T>
-    ) = mutateEntities(entityType) {
+    ) = mutateEntities(entityType, changedIds = { setOf(id) }) {
         withContext(Dispatchers.IO) {
             writeJsonFile(entityFile(entityType, id), entity, serializer)
         }
@@ -536,7 +643,7 @@ class JsonFileStorage(private val context: Context) {
         entityType: String,
         entities: Map<String, T>,
         serializer: KSerializer<T>
-    ) = mutateEntities(entityType) {
+    ) = mutateEntities(entityType, changedIds = { entities.keys.toSet() }) {
         withContext(Dispatchers.IO) {
             entities.forEach { (id, entity) ->
                 writeJsonFile(entityFile(entityType, id), entity, serializer)
@@ -548,8 +655,9 @@ class JsonFileStorage(private val context: Context) {
     suspend fun <T : Any> applyEntityChanges(
         entityType: String,
         changes: Map<String, T?>,
-        serializer: KSerializer<T>
-    ) = mutateEntities(entityType) {
+        serializer: KSerializer<T>,
+        cache: Boolean = true
+    ) = mutateEntities(entityType, changedIds = { changes.keys.toSet() }) {
         if (changes.isEmpty()) return@mutateEntities
         val mutations = changes.toMap()
         withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
@@ -567,13 +675,40 @@ class JsonFileStorage(private val context: Context) {
                     mutations.forEach { (id, entity) -> if (entity != null) emit(id, entity) }
                 }
             )
-            val flow = getCacheFlow<T>(entityType)
-            val next = flow.value.toMutableMap()
-            mutations.forEach { (id, entity) ->
-                if (entity == null) next.remove(id) else next[id] = entity
+            if (cache) {
+                val flow = getCacheFlow<T>(entityType)
+                val next = flow.value.toMutableMap()
+                mutations.forEach { (id, entity) ->
+                    if (entity == null) next.remove(id) else next[id] = entity
+                }
+                flow.value = next
             }
-            flow.value = next
         }
+    }
+
+    /** Transform selected large records one at a time, then atomically switch their files. */
+    internal suspend fun <T : Any> transformEntitiesStreamingUncached(
+        entityType: String,
+        ids: Set<String>,
+        serializer: KSerializer<T>,
+        transform: (id: String, current: T?) -> T?
+    ) = mutateEntities(entityType, changedIds = { ids.toSet() }) {
+        val directory = entityDir(entityType).canonicalFile
+        replaceMatchingFilesStreamingLocked(
+            entityType, serializer, currentMatches = { it.nameWithoutExtension in ids },
+            producer = { emit ->
+                for (id in ids) {
+                    val file = File(directory, "$id.json").canonicalFile
+                    require(id.isNotBlank() && file.parentFile == directory) { "非法实体存储 ID：$id" }
+                    val current = try {
+                        decodeStoredJson(file, serializer)
+                    } catch (_: NoSuchFileException) {
+                        null
+                    }
+                    transform(id, current)?.let { emit(id, it) }
+                }
+            }
+        )
     }
 
     /**
@@ -699,7 +834,7 @@ class JsonFileStorage(private val context: Context) {
 
     /** 删除未进入通用缓存的大型实体。 */
     suspend fun deleteEntityUncached(entityType: String, id: String, requireSuccessfulDelete: Boolean = false) =
-        mutateEntities(entityType) {
+        mutateEntities(entityType, changedIds = { setOf(id) }) {
             withContext(Dispatchers.IO) {
                 deleteFile(entityFile(entityType, id), requireSuccessfulDelete)
             }
@@ -869,9 +1004,20 @@ class JsonFileStorage(private val context: Context) {
         serializer: KSerializer<T>
     ) = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
-            // 拒绝用默认值或尚未加载的编辑状态覆盖损坏/暂不可读的旧文件。
-            readSingletonOrThrow(entityType, serializer)
-            writeJsonFile(singletonFile(entityType), entity, serializer)
+            val file = singletonFile(entityType)
+            val validated = validatedSingletons[entityType]
+            val canReuse = validated?.first === serializer && try {
+                validated.second == fileStamp(file) &&
+                    Files.newInputStream(file.toPath()).use { true }
+            } catch (_: IOException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+            // First write and externally changed files must pass the existing typed read guard.
+            if (!canReuse) readSingletonOrThrow(entityType, serializer)
+            writeJsonFile(file, entity, serializer)
+            rememberValidatedSingleton(entityType, file, serializer)
         }
     }
 
@@ -888,13 +1034,15 @@ class JsonFileStorage(private val context: Context) {
     }
 
     private fun <T : Any> readSingletonOrThrow(entityType: String, serializer: KSerializer<T>): T? {
-        val result = readSingleton(singletonFile(entityType), serializer)
+        val file = singletonFile(entityType)
+        val result = readSingleton(file, serializer)
         val failure = when (result) {
             is SingletonReadResult.Corrupt -> SingletonReadException(entityType, true, result.cause)
             is SingletonReadResult.ReadError -> SingletonReadException(entityType, false, result.cause)
             else -> null
         }
         if (failure != null) {
+            validatedSingletons.remove(entityType)
             failedSingletonReaders[entityType] = {
                 loadSingleton(entityType, serializer)
                 Unit
@@ -904,23 +1052,43 @@ class JsonFileStorage(private val context: Context) {
         }
         _singletonReadFailures.update { it - entityType }
         failedSingletonReaders.remove(entityType)
+        if (result is SingletonReadResult.Valid) rememberValidatedSingleton(entityType, file, serializer)
+        else validatedSingletons.remove(entityType)
         return (result as? SingletonReadResult.Valid)?.value
+    }
+
+    private fun rememberValidatedSingleton(entityType: String, file: File, serializer: KSerializer<*>) {
+        val stamp = runCatching { fileStamp(file) }.getOrNull()
+        if (stamp == null) validatedSingletons.remove(entityType)
+        else validatedSingletons[entityType] = serializer to stamp
     }
 
     private fun openSerializedInput(file: File): InputStream {
         val largeStudioData = file.parentFile?.name == "novelai_generation_history" ||
             file.nameWithoutExtension in setOf("novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint")
         return if (largeStudioData && file.isFile) {
-            com.example.chatbar.domain.image.NovelAiInlinePayloadStore(context.filesDir).openCompactJson(file)
+            inlinePayloads.openCompactJson(file)
         } else Files.newInputStream(file.toPath()).buffered()
     }
 
     @OptIn(ExperimentalSerializationApi::class)
+    private fun <T : Any> decodeStoredJson(file: File, serializer: KSerializer<T>): T =
+        openSerializedInput(file).use { input ->
+            val value = json.decodeFromStream(serializer, input)
+            if (input is NovelAiInlinePayloadStore.CompactInput && !SaveSlotRestoreJournal.recording) {
+                try {
+                    input.install()
+                } catch (error: IOException) {
+                    System.err.println("Studio legacy Vibe migration: ${error.message}")
+                }
+            }
+            value
+        }
+
+    @OptIn(ExperimentalSerializationApi::class)
     private fun <T : Any> readSingleton(file: File, serializer: KSerializer<T>): SingletonReadResult<T> {
         return try {
-            openSerializedInput(file).use { input ->
-                SingletonReadResult.Valid(json.decodeFromStream(serializer, input))
-            }
+            SingletonReadResult.Valid(decodeStoredJson(file, serializer))
         } catch (_: NoSuchFileException) {
             return SingletonReadResult.Missing
         } catch (error: IOException) {
@@ -955,6 +1123,7 @@ class JsonFileStorage(private val context: Context) {
         withContext(Dispatchers.IO) {
             singletonFile(entityType).delete().also { deleted ->
                 if (deleted) {
+                    validatedSingletons.remove(entityType)
                     failedSingletonReaders.remove(entityType)
                     _singletonReadFailures.update { it - entityType }
                 }

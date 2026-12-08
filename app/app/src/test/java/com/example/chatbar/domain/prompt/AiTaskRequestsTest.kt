@@ -31,7 +31,8 @@ class AiTaskRequestsTest {
                 assertEquals(result, AiTaskMessageAssembler.assemble(result, context))
                 return@forEach
             }
-            assertEquals(expectedRoles, result.map { it.role })
+            val roles = if (kind == AiTaskKind.FORMAT_REPAIR) expectedRoles.dropLast(2) else expectedRoles
+            assertEquals(kind.name, roles, result.map { it.role })
             val system = result.first().content.jsonPrimitive.content
             assertTrue(system.indexOf("fixture-system") < system.indexOf("fixture-format"))
             val parts = result[4].content as JsonArray

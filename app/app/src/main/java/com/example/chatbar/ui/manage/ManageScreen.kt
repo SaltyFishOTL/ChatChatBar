@@ -98,6 +98,7 @@ import com.example.chatbar.data.local.entity.ThemeMode
 import com.example.chatbar.data.local.entity.WorldBook
 import com.example.chatbar.domain.appearance.ThemeColorHistoryPolicy
 import com.example.chatbar.domain.appearance.ThemeColorHsv
+import com.example.chatbar.domain.card.AgentSkillBundle
 import com.example.chatbar.domain.card.CharacterCardImportRequest
 import com.example.chatbar.domain.card.CharacterCardPngExportOptions
 import com.example.chatbar.domain.card.CharacterCardPngRenderer
@@ -242,6 +243,7 @@ fun ManageScreen(
     var discardingDraft by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var showTutorialMenu by remember { mutableStateOf(false) }
+    var showAgentSkillDialog by remember { mutableStateOf(false) }
     var exportCharacterId by remember { mutableStateOf<String?>(null) }
     var pendingCharacterExport by remember { mutableStateOf<CharacterCard?>(null) }
     var characterExportOptions by remember { mutableStateOf(CharacterCardPngExportOptions()) }
@@ -366,6 +368,13 @@ fun ManageScreen(
                 viewModel.importModelTemplateJson(json)
                 viewModel.refreshAll()
             }.onSuccess { message = "模型模板已导入，请编辑并填写 API Key。" }.onFailure { message = "导入失败：${it.message}" }
+        }
+    }
+    val exportAgentSkill = rememberLauncherForActivityResult(CreateOpenableDocument("text/markdown")) { uri ->
+        if (uri != null) scope.launch {
+            runCatching { AgentSkillBundle.writeCardCreatorSkill(context, uri) }
+                .onSuccess { message = "制卡 Skill（SKILL.md）已导出。" }
+                .onFailure { message = "导出失败：${it.message}" }
         }
     }
 
@@ -722,7 +731,20 @@ fun ManageScreen(
                 modifier = Modifier.fillMaxWidth(),
                 variant = ButtonVariant.Outline
             )
+            Spacer(Modifier.height(8.dp))
+            CbButton(
+                "外部 Agent 制卡 Skill",
+                { showTutorialMenu = false; showAgentSkillDialog = true },
+                modifier = Modifier.fillMaxWidth(),
+                variant = ButtonVariant.Outline
+            )
         }
+    }
+    if (showAgentSkillDialog) {
+        AgentCardCreatorSkillDialog(
+            onDismiss = { showAgentSkillDialog = false },
+            onExport = { exportAgentSkill.launch(AgentSkillBundle.CARD_CREATOR_EXPORT_FILE_NAME) }
+        )
     }
     message?.let {
         CbDialog(onDismissRequest = { message = null }, title = "导入 / 导出", confirm = { CbButton("知道了", { message = null }) }) {

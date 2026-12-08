@@ -550,7 +550,8 @@ class StreamingChatService(
             isolatedTaskParameters = isolatedTaskParameters,
             responseFormatJson = responseFormatJson,
             includeStreamUsage = modelConfig.supportsOpenAiPromptCacheInstrumentation(),
-            experimentalApiMode = experimentalApiMode
+            experimentalApiMode = experimentalApiMode,
+            taskContext = context,
         )
         val logId = DebugLogManager.startRequest(
             sessionId = context?.taskId ?: java.util.UUID.randomUUID().toString(),
@@ -795,7 +796,7 @@ class StreamingChatService(
             messages = actualMessages, modelConfig = modelConfig, stream = false,
             maxTokens = maxTokens, thinkingBudget = thinkingBudget, disableThinking = disableThinking,
             isolatedTaskParameters = isolatedTaskParameters, responseFormatJson = responseFormatJson,
-            experimentalApiMode = experimentalApiMode
+            experimentalApiMode = experimentalApiMode, taskContext = context,
         )
         val logId = DebugLogManager.startRequest(
             sessionId = context?.taskId ?: java.util.UUID.randomUUID().toString(),
@@ -924,7 +925,8 @@ class StreamingChatService(
         isolatedTaskParameters: Boolean = false,
         responseFormatJson: Boolean = false,
         experimentalApiMode: Boolean = experimentalApiModeEnabled(),
-        storyOutlineRequest: Boolean = false
+        storyOutlineRequest: Boolean = false,
+        taskContext: AiTaskContext? = null,
     ): String {
         val legacyThinking = ThinkingRequestPolicy.usesLegacyControls(modelConfig)
         val taskEffort = ThinkingRequestPolicy.taskEffort(
@@ -1014,7 +1016,9 @@ class StreamingChatService(
         }
 
         val transportBody = if (useExperimentalTools) {
-            ExperimentalToolChatPolicy.wrap(bodyObj, requestMessages)
+            ExperimentalToolChatPolicy.wrap(
+                bodyObj, requestMessages, keepFinalUserInput = taskContext?.requiresFinalUserInput == true,
+            )
         } else {
             bodyObj
         }

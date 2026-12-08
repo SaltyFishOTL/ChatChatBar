@@ -65,6 +65,13 @@ data class AiTaskContext(
 ) {
     val profile: AiTaskPromptProfile get() = PromptTemplates.aiTaskProfile(kind, stage)
     val preservesInputRoles: Boolean get() = kind == AiTaskKind.IMAGE_DESIGN && stage == AiTaskStage.GENERATE
+    internal val requiresFinalUserInput: Boolean get() = kind == AiTaskKind.FORMAT_REPAIR
+    internal val confirmationTemplateSymbols: List<String>
+        get() = if (requiresFinalUserInput) {
+            PromptTemplates.GENERAL_TASK_TEMPLATE_SYMBOLS - setOf(
+                "GENERAL_CONTEXT_APPROVAL_ASSISTANT_PROMPT", "GENERAL_POST_USER_ACK_ASSISTANT_PROMPT"
+            )
+        } else PromptTemplates.GENERAL_TASK_TEMPLATE_SYMBOLS
     val templateFingerprint: String get() = templateFingerprint(BuildConfig.AI_PROMPT_SOURCE_SHA256, kind, stage)
 
     // Resolve at collection time: collecting a cold Flow twice represents two billable requests.
@@ -88,14 +95,17 @@ object AiTaskMessageAssembler {
             ChatApiMessage.text("user", PromptTemplates.GENERAL_CREATIVE_CONTRACT_USER_PROMPT),
             ChatApiMessage.text("assistant", PromptTemplates.GENERAL_CONTRACT_CONFIRMATION_ASSISTANT_PROMPT)
         )
-        val tail = listOf(
+        // Format repair must start a new assistant turn in response to the full repair input.
+        val tail = if (context.requiresFinalUserInput) emptyList() else listOf(
             ChatApiMessage.text("assistant", PromptTemplates.GENERAL_CONTEXT_APPROVAL_ASSISTANT_PROMPT),
             ChatApiMessage.text("assistant", PromptTemplates.GENERAL_POST_USER_ACK_ASSISTANT_PROMPT)
         )
         // Check the entire envelope, not phrases appearing inside ordinary input.
-        if (messages.size >= 7 && messages.first().role == "system" &&
-            messages.subList(4, messages.size - 2).all { it.role == "user" || it.role == "assistant" } &&
-            messages.subList(1, 4) == prefix && messages.takeLast(2) == tail &&
+        val inputEnd = messages.size - tail.size
+        if (inputEnd >= 5 && messages.first().role == "system" &&
+            messages.subList(4, inputEnd).all { it.role == "user" || it.role == "assistant" } &&
+            (!context.requiresFinalUserInput || (inputEnd == 5 && messages.last().role == "user")) &&
+            messages.subList(1, 4) == prefix && messages.takeLast(tail.size) == tail &&
             systemHasEnvelope(messages.first().content)
         ) return messages
         val system = mergeContents(
@@ -154,8 +164,10 @@ object AiTaskMessageAssembler {
         add(PromptTemplates.GENERAL_FIRST_ACK_ASSISTANT_PROMPT)
         add(PromptTemplates.GENERAL_CREATIVE_CONTRACT_USER_PROMPT)
         add(PromptTemplates.GENERAL_CONTRACT_CONFIRMATION_ASSISTANT_PROMPT)
-        add(PromptTemplates.GENERAL_CONTEXT_APPROVAL_ASSISTANT_PROMPT)
-        add(PromptTemplates.GENERAL_POST_USER_ACK_ASSISTANT_PROMPT)
+        if (context?.requiresFinalUserInput != true) {
+            add(PromptTemplates.GENERAL_CONTEXT_APPROVAL_ASSISTANT_PROMPT)
+            add(PromptTemplates.GENERAL_POST_USER_ACK_ASSISTANT_PROMPT)
+        }
         val inputs = messages.filter { it.role != "system" }
         if (inputs.isEmpty()) add(PromptTemplates.GENERAL_TASK_EMPTY_INPUT)
         else if (context?.preservesInputRoles != true && (inputs.size != 1 || inputs.single().role != "user")) {

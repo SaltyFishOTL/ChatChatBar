@@ -39,6 +39,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -59,6 +62,7 @@ class ChatBarApp : Application() {
     val backupStartupReady = MutableStateFlow(false)
     val dependenciesReady = MutableStateFlow(false)
     private var backupRestoreActive = false
+    private var studioDraftWarmup: Job? = null
     lateinit var appBackupService: AppBackupService
         private set
     
@@ -100,6 +104,9 @@ class ChatBarApp : Application() {
         private set
     lateinit var novelAiStudioRepository: NovelAiStudioRepository
         private set
+    internal val studioImageLoader by lazy {
+        com.example.chatbar.ui.imageprompt.createStudioImageLoader(this, applicationScope)
+    }
     lateinit var novelAiDesignConversationRepository: NovelAiDesignConversationRepository
         private set
     // 领域层服务
@@ -288,7 +295,23 @@ class ChatBarApp : Application() {
         worldBookRepository = WorldBookRepository(jsonFileStorage)
         editorDraftRepository = EditorDraftRepository(jsonFileStorage)
         novelAiImageStorage = NovelAiImageStorage(this)
-        novelAiStudioRepository = NovelAiStudioRepository(jsonFileStorage, novelAiImageStorage)
+        novelAiStudioRepository = NovelAiStudioRepository(
+            jsonFileStorage, novelAiImageStorage,
+            java.io.File(noBackupFilesDir, "novelai-history-index.sqlite"),
+            java.io.File(cacheDir, "novelai-history-index.sqlite")
+        )
+        if (!backupRestoreActive) {
+            studioDraftWarmup = applicationScope.launch {
+                coroutineScope {
+                    launch { warmStudio { novelAiStudioRepository.loadDraft() } }
+                    launch { warmStudio { novelAiStudioRepository.initializeHistoryUndo() } }
+                    launch { warmStudio { novelAiStudioRepository.loadGuidanceCheckpoint() } }
+                }
+            }
+            applicationScope.launch {
+                warmStudio { novelAiStudioRepository.warmRecentFromExistingIndex() }
+            }
+        }
         novelAiDesignConversationRepository = NovelAiDesignConversationRepository(jsonFileStorage)
         appBackupService = AppBackupService(this, applicationScope, settleReplyRemovals = { replyRemovalCoordinator.resumePending() }) {
             persistentInitializationMutex.withLock { novelAiStudioRepository.flushLatestDraft() }
@@ -592,6 +615,7 @@ class ChatBarApp : Application() {
     }
 
     private suspend fun initializePersistentStateLocked() {
+        if (backupRestoreActive) novelAiStudioRepository.invalidateHistoryIndex()
         jsonFileStorage.deleteSingleton("novelai_prompt_translation_cache")
         saveSlotRepository.resumePendingDeletions()
         jsonFileStorage.playerAvatarMedia.collectSafely()
@@ -612,6 +636,11 @@ class ChatBarApp : Application() {
             presetModelCatalogService
         ).run()
         settingsRepository.initialize()
+        studioDraftWarmup?.join()
+        // Retry any failed early read under the persistent startup error/restore handling.
+        novelAiStudioRepository.loadDraft()
+        novelAiStudioRepository.initializeHistoryUndo()
+        novelAiStudioRepository.loadGuidanceCheckpoint()
         voiceMessageRepository.initialize()
         fishAudioStorage.cleanupPartialFiles()
         saveSlotPackageStorage.cleanupPartialFiles()
@@ -623,7 +652,9 @@ class ChatBarApp : Application() {
             Log.w(TAG, "Skipped orphan audio cleanup because ownership could not be verified")
         }
         momentRepository.initialize()
-        novelAiStudioRepository.initialize()
+        withContext(Dispatchers.IO) {
+            com.example.chatbar.domain.image.NovelAiInlinePayloadStore(filesDir).cleanStaleTemporaryFiles()
+        }
         novelAiDesignConversationRepository.initialize()
         val studioDraft = novelAiStudioRepository.loadDraft()
         val studioUndo = novelAiStudioRepository.loadUndoDraft()
@@ -633,6 +664,16 @@ class ChatBarApp : Application() {
                 studioUndo?.imageGuidance?.ownedAssetPaths().orEmpty() +
                 studioGuidanceCheckpoint?.ownedAssetPaths().orEmpty()
         )
+    }
+
+    private suspend fun warmStudio(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(TAG, "Studio warmup: ${error.javaClass.simpleName}")
+        }
     }
 
     private fun failBackupInitialization(error: Exception) {

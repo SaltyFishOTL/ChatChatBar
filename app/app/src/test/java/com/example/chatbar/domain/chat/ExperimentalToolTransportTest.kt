@@ -2115,10 +2115,10 @@ class ExperimentalToolTransportTest {
                 }.toList()
             }
             val payload = Json.parseToJsonElement(server.requestBody).jsonObject
-            val context = experimentalContextDescription(payload)
-            assertTrue(Json.parseToJsonElement(context + "\"}]").jsonArray.any {
-                card in it.jsonObject.getValue("content").jsonPrimitive.content
-            })
+            val wireInput = payload.getValue("messages").jsonArray.last().jsonObject
+            assertEquals("user", wireInput.getValue("role").jsonPrimitive.content)
+            assertEquals(PromptTemplates.messageFormatRepairUserPrompt(card, null, original),
+                wireInput.getValue("content").jsonPrimitive.content)
             val expected = "$first\n$second"
             assertEquals(StreamEvent.Done, events.last())
             assertEquals(parts.joinToString("\n"), received)
@@ -4098,14 +4098,9 @@ class ExperimentalToolTransportTest {
                 assertEquals(listOf(raw), complete)
             }
             val request = Json.parseToJsonElement(server.requestBody).jsonObject
-            val sent = if (experimental) {
-                val encoded = experimentalContextDescription(request)
-                Json.parseToJsonElement(encoded + "\"}]").jsonArray
-            } else request.getValue("messages").jsonArray
-            val wireUser = sent.asSequence().map { it.jsonObject }
-                .filter { it.getValue("role").jsonPrimitive.content == "user" }
-                .map { it.getValue("content").jsonPrimitive.content }
-                .single { "{待修复消息}\n" in it }
+            val wireInput = request.getValue("messages").jsonArray.last().jsonObject
+            assertEquals("user", wireInput.getValue("role").jsonPrimitive.content)
+            val wireUser = wireInput.getValue("content").jsonPrimitive.content
             assertEquals(PromptTemplates.messageFormatRepairUserPrompt(card, null, original), wireUser)
             user?.let { assertFalse(it.lineSequence().first() in wireUser) }
             val cleanup = prepared.historyCleanup()
@@ -7562,15 +7557,13 @@ class ExperimentalToolTransportTest {
             val system = payload.getValue("messages").jsonArray.first().jsonObject
             assertEquals("system", system.getValue("role").jsonPrimitive.content)
             assertTrue(PromptTemplates.MESSAGE_FORMAT_REPAIR_SYSTEM_PROMPT.trim() in system.getValue("content").jsonPrimitive.content)
-            val wireMessages = if (experimental) {
-                val context = experimentalContextDescription(payload)
-                Json.parseToJsonElement(context + "\"}]").jsonArray
-            } else payload.getValue("messages").jsonArray
-            assertTrue(wireMessages.any {
-                val message = it.jsonObject
-                message.getValue("role").jsonPrimitive.content == "user" &&
-                    message.getValue("content").jsonPrimitive.content == expectedWire
-            })
+            val wireInput = payload.getValue("messages").jsonArray.last().jsonObject
+            assertEquals("user", wireInput.getValue("role").jsonPrimitive.content)
+            assertEquals(expectedWire, wireInput.getValue("content").jsonPrimitive.content)
+            if (experimental) {
+                val context = Json.parseToJsonElement(experimentalContextDescription(payload)).jsonArray
+                assertFalse(context.any { it.jsonObject.getValue("content").jsonPrimitive.content == expectedWire })
+            }
             assertFalse(server.tailSent)
             val stopped = reader?.invoke()?.takeIf(List<String>::isNotEmpty)?.joinToString("\n") ?: live
             assertEquals(firstWireFragment ?: raw, stopped)

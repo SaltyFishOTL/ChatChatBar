@@ -69,8 +69,7 @@ class NovelAiPromptWordDictionary private constructor(
         .toList()
 
     internal fun localTranslation(word: String): String? {
-        val key = word.trim().replace('_', ' ').replace('’', '\'')
-            .replace(WHITESPACE, " ").lowercase(Locale.ROOT)
+        val key = lookupKey(word)
         WORDS[key]?.let { return it }
         bundledWords[key]?.let { return it }
         synchronized(lookupCache) {
@@ -83,9 +82,38 @@ class NovelAiPromptWordDictionary private constructor(
 
     /** Inline annotations use one sense; lookup and completion retain all stored senses. */
     internal fun annotationTranslation(word: String): String? = localTranslation(word)
-        ?.splitToSequence('；', ';', '\n', '\r')
-        ?.map(String::trim)
-        ?.firstOrNull(String::isNotBlank)
+        ?.firstSense()
+
+    internal suspend fun annotationTranslations(words: Collection<String>): Map<String, String> {
+        val byWord = words.associateWith(::lookupKey)
+        val matches = mutableMapOf<String, String>()
+        val missing = hashSetOf<String>()
+        synchronized(lookupCache) {
+            byWord.values.forEach { key ->
+                val match = WORDS[key] ?: bundledWords[key] ?: lookupCache[key]
+                if (match != null) matches[key] = match
+                else if (key.isNotEmpty() && !lookupCache.containsKey(key)) missing += key
+            }
+        }
+        if (missing.isNotEmpty()) {
+            val resolved = bundledDatabase?.lookup(missing).orEmpty()
+            synchronized(lookupCache) { missing.forEach { lookupCache[it] = resolved[it] } }
+            matches.putAll(resolved)
+        }
+        return buildMap {
+            byWord.forEach { (original, key) ->
+                matches[key]?.firstSense()?.let { put(original, it) }
+            }
+        }
+    }
+
+    private fun lookupKey(word: String): String = word.trim().replace('_', ' ').replace('’', '\'')
+        .replace(WHITESPACE, " ").lowercase(Locale.ROOT)
+
+    private fun String.firstSense(): String? = this
+        .splitToSequence('；', ';', '\n', '\r')
+        .map(String::trim)
+        .firstOrNull(String::isNotBlank)
 
     internal fun compose(source: String, translations: Map<String, String>): String {
         val normalizedSource = source.replace('_', ' ')

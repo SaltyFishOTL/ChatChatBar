@@ -107,10 +107,12 @@ object NovelAiImageCostEstimator {
     ): NovelAiGenerationCost {
         val imageSize = settings.imageSize()
         val sourcePixels = imageSize.width.toLong() * imageSize.height
-        val requestPixels = if (imageGuidance.action == NovelAiGenerationAction.INPAINT) {
-            NORMAL_MAX_PIXELS
-        } else {
-            sourcePixels
+        val requestPixels = when {
+            imageGuidance.usesFocusedInpaint -> imageGuidance.focusedRequestSize()
+                ?.let { it.width.toLong() * it.height } ?: NORMAL_MAX_PIXELS
+            imageGuidance.action == NovelAiGenerationAction.INPAINT -> imageGuidance.inpaintCanvasSize()
+                ?.let { it.width.toLong() * it.height } ?: sourcePixels
+            else -> sourcePixels
         }
         // All models apply the action's wire strength before the final price rounding.
         val strength = when (imageGuidance.action) {

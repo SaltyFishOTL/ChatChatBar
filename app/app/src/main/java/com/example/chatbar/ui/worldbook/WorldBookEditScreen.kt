@@ -74,7 +74,8 @@ import java.util.Locale
 private data class PendingCharacterSourceClear(
     val sourceCardId: String,
     val characterIds: Set<String>,
-    val summary: String
+    val summary: String,
+    val mergeCharacterInfo: Boolean
 )
 
 @Composable
@@ -267,7 +268,9 @@ fun WorldBookEditScreen(
                 val result = viewModel.importCharacterCardCharacters(sourceCardId, characterIds)
                 if (result != null) {
                     val summary = "已新建 ${result.createdCount} 个词条，更新 ${result.updatedCount} 个词条。"
-                    pendingCharacterSourceClear = PendingCharacterSourceClear(sourceCardId, characterIds, summary)
+                    val merged = availableCharacterCards.firstOrNull { it.id == sourceCardId }
+                        ?.usesUnifiedCharacterInfo == true
+                    pendingCharacterSourceClear = PendingCharacterSourceClear(sourceCardId, characterIds, summary, merged)
                     showCharacterImport = false
                 }
             }
@@ -293,7 +296,7 @@ fun WorldBookEditScreen(
                             Toast.makeText(
                                 context,
                                 result.fold(
-                                    onSuccess = { "原角色卡对应分段已清空" },
+                                    onSuccess = { "原角色卡对应人物信息已清空" },
                                     onFailure = { "清空失败：${it.message}" }
                                 ),
                                 Toast.LENGTH_LONG
@@ -308,7 +311,11 @@ fun WorldBookEditScreen(
             CbText(pending.summary, color = ChatBarTheme.colors.foreground)
             Spacer(Modifier.height(8.dp))
             CbText(
-                "世界书内容已加入当前草稿，仍需点击保存。若清空，原角色卡会立即保留姓名、简介、角色 Prompt、头像与语音，并清空其余分段。",
+                if (pending.mergeCharacterInfo) {
+                    "世界书内容已加入当前草稿，仍需点击保存。若清空，原角色卡会立即清空已导入的【角色信息】，保留原分项、姓名、角色 Prompt、头像与语音。"
+                } else {
+                    "世界书内容已加入当前草稿，仍需点击保存。若清空，原角色卡会立即保留姓名、简介、角色 Prompt、头像与语音，并清空其余分段。"
+                },
                 color = ChatBarTheme.colors.mutedForeground
             )
         }
@@ -495,7 +502,10 @@ private fun WorldBookCharacterImportDialog(
                     )
                     Column(Modifier.weight(1f)) {
                         CbText(character.name, style = ChatBarTheme.typography.label)
-                        character.profile.takeIf { it.isNotBlank() }?.let {
+                        val summary = if (selectedCard?.usesUnifiedCharacterInfo == true) {
+                            character.unifiedInfo
+                        } else character.profile
+                        summary.takeIf { it.isNotBlank() }?.let {
                             CbText(it, color = ChatBarTheme.colors.mutedForeground, style = ChatBarTheme.typography.caption, maxLines = 1)
                         }
                     }

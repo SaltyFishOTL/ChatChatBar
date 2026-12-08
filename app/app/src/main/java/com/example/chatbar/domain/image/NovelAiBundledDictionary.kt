@@ -58,6 +58,22 @@ internal class NovelAiBundledDictionary(context: Context) {
         "SELECT meaning FROM words WHERE word = ?", arrayOf(word)
     ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
 
+    suspend fun lookup(words: Collection<String>): Map<String, String> =
+        withCompletionCancellation { signal ->
+            buildMap {
+                words.chunked(500).forEach { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    val placeholders = List(chunk.size) { "?" }.joinToString(",")
+                    database.rawQuery(
+                        "SELECT word, meaning FROM words WHERE word IN ($placeholders)",
+                        chunk.toTypedArray(), signal
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1))
+                    }
+                }
+            }
+        }
+
     suspend fun prepareCompletion() {
         completionIndexes.prepare(sourceVersion, database, "words")
     }

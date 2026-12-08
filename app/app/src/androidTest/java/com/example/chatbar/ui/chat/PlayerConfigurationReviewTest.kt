@@ -150,6 +150,7 @@ class PlayerConfigurationReviewTest {
                 assertEquals(old.absolutePath,ChatRepository(JsonFileStorage(ctxFor(root))).getSession("session")!!.playerAvatar!!.imagePath)
                 Os.chmod(directory.absolutePath,493)
                 chats.saveSessionSettingsDraft(before,draft)
+                kotlinx.coroutines.withTimeout(10_000) { while(old.exists()) kotlinx.coroutines.delay(10) }
                 assertFalse(old.exists());assertEquals("next",next.readText())
             } finally { Os.chmod(directory.absolutePath,493);editor.close() }
         }
@@ -222,6 +223,7 @@ class PlayerConfigurationReviewTest {
             val packaged=packages.createPackage(SaveSlot(id="archive",sessionId="session",name="synthetic",playerAvatar=avatar,createdAt=1),
                 SaveSlotImagePolicy.ORIGINAL,includeAudio=false,messageSource={},ragSource={},voices=emptyList())
             slots.save(packaged);chats.deleteSessionRecord("session")
+            kotlinx.coroutines.withTimeout(10_000) { while(image.exists()) kotlinx.coroutines.delay(10) }
             assertFalse("package owns its copy; unused source may be reclaimed",image.exists())
             packages.openReader(packaged).use { reader ->
                 reader.validate();val restored=reader.materializePlayerAvatar()!!

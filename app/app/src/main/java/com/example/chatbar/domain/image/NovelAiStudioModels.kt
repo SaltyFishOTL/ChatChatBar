@@ -433,6 +433,7 @@ private fun NovelAiImageGuidanceDraft.toHistoryRecipe(settings: NovelAiGeneratio
     return copy(
         baseImage = null,
         maskImage = null,
+        inpaintMaskBounds = null,
         referenceMode = mode,
         preciseReference = preciseReference.copy(
             asset = null,
@@ -452,6 +453,7 @@ private fun NovelAiImageGuidanceDraft.restoredFromHistory(): NovelAiImageGuidanc
     action = NovelAiGenerationAction.TEXT_TO_IMAGE,
     baseImage = null,
     maskImage = null,
+    inpaintMaskBounds = null,
     preciseReference = preciseReference.copy(asset = null),
     additionalPreciseReferences = emptyList(),
     referenceMode = when {

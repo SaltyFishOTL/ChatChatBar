@@ -1,5 +1,7 @@
 package com.example.chatbar.ui.imageprompt
 
+import com.example.chatbar.data.repository.NovelAiStudioRepository
+
 import com.example.chatbar.domain.image.NovelAiPostProcessState
 import com.example.chatbar.domain.image.NovelAiImageSize
 import com.example.chatbar.domain.image.NovelAiPostProcessTab
@@ -44,10 +46,11 @@ import com.example.chatbar.domain.image.NovelAiImageModel
 import com.example.chatbar.domain.image.NovelAiImageModelResolution
 import com.example.chatbar.domain.image.NovelAiImageCostEstimator
 import com.example.chatbar.domain.image.NovelAiGenerationAction
-import com.example.chatbar.domain.image.NovelAiFocusedInpaintPlan
-import com.example.chatbar.domain.image.NovelAiFocusedInpaintProcessor
 import com.example.chatbar.domain.image.NovelAiImageGuidanceDraft
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
+import com.example.chatbar.domain.image.NovelAiInpaintMode
+import com.example.chatbar.domain.image.NovelAiInpaintPlan
+import com.example.chatbar.domain.image.NovelAiInpaintProcessor
 import com.example.chatbar.domain.image.NovelAiInpaintResultComposer
 import com.example.chatbar.domain.image.NovelAiPreparedImageGuidance
 import com.example.chatbar.domain.image.NovelAiPreparedPreciseReference
@@ -60,7 +63,10 @@ import com.example.chatbar.domain.image.NovelAiPromptDesigner
 import com.example.chatbar.domain.image.NovelAiPromptPlan
 import com.example.chatbar.domain.image.NovelAiPromptAnnotation
 import com.example.chatbar.domain.image.NovelAiPromptTranslationParser
-import com.example.chatbar.domain.image.NovelAiPromptTranslationSegment
+import com.example.chatbar.domain.image.LARGE_PROMPT_TEXT_THRESHOLD
+import com.example.chatbar.domain.image.promptTextLength
+import com.example.chatbar.domain.image.sameTokenInputs
+import com.example.chatbar.domain.image.trimStudioDraftHistory
 import com.example.chatbar.domain.image.NovelAiSeedMode
 import com.example.chatbar.domain.image.NovelAiStudioDraft
 import com.example.chatbar.domain.image.NovelAiStudioMetadataSelection
@@ -93,6 +99,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -103,8 +110,8 @@ import kotlinx.coroutines.withContext
 private data class PreparedImageGuidanceResult(
     val guidance: NovelAiPreparedImageGuidance,
     val updatedDraft: NovelAiImageGuidanceDraft,
-    val focusedInpaintPlan: NovelAiFocusedInpaintPlan? = null,
-    val focusedInpaintBlendMask: ByteArray? = null
+    val inpaintPlan: NovelAiInpaintPlan? = null,
+    val inpaintBlendMask: ByteArray? = null
 )
 
 enum class ImagePromptToolPhase {
@@ -137,13 +144,10 @@ private data class NovelAiPromptTranslationInput(
     val field: NovelAiPromptFieldKey,
     val text: String,
     val naturalLanguage: Boolean
-) {
-    val segments: List<NovelAiPromptTranslationSegment>
-        get() = NovelAiPromptTranslationParser.parse(text, naturalLanguage)
-}
+)
 
 data class NovelAiRecentHistoryItem(
-    val entry: NovelAiGenerationHistoryEntry,
+    val entry: com.example.chatbar.data.repository.NovelAiHistorySummary,
     val image: NovelAiGenerationHistoryImage
 )
 
@@ -269,7 +273,8 @@ class ImagePromptToolViewModel : ViewModel() {
     private val upscaleService = NovelAiUpscaleService()
     private var postProcessJob: Job? = null
 
-    private val _uiState = MutableStateFlow(ImagePromptToolUiState())
+    private val enteredAt = System.nanoTime()
+    private val _uiState = MutableStateFlow(initialState())
     val uiState: StateFlow<ImagePromptToolUiState> = _uiState.asStateFlow()
     val novelAiConfigured: StateFlow<Boolean> = credentials.configured
 
@@ -292,47 +297,82 @@ class ImagePromptToolViewModel : ViewModel() {
     private var tokenCountRevision = 0L
     private var promptTranslationRevision = 0L
     private var promptTranslationFailureShown = false
-    private var lastTokenCountRequest: Pair<NovelAiImageModel, NovelAiPromptPlan>? = null
+    private var lastTokenCountDraft: NovelAiStudioDraft? = null
+    private var translatedFields = emptyMap<NovelAiPromptFieldKey, NovelAiPromptTranslationInput>()
+    private var requestedTranslations = emptyMap<NovelAiPromptFieldKey, NovelAiPromptTranslationInput>()
+    private var fullscreenTranslationInput: NovelAiPromptTranslationInput? = null
 
     init {
-        app.novelAiTagSuggestionService.warmUp()
+        viewModelScope.launch {
+            delay(STUDIO_WARMUP_DELAY_MS)
+            app.novelAiTagSuggestionService.warmUp()
+        }
         viewModelScope.launch {
             app.streamingStopRequested.collect { stop ->
                 if (stop && (_uiState.value.isGeneratingImage || _uiState.value.postProcess.busy)) cancelActiveTask()
             }
         }
         viewModelScope.launch {
-            repository.initialize()
             repository.loadDraft()
-            val guidanceCheckpoint = repository.loadGuidanceCheckpoint()
-            _uiState.update { it.copy(guidanceCheckpoint = guidanceCheckpoint) }
-            repository.draft.collect { draft ->
-                draft ?: return@collect
-                val currentState = _uiState.value
-                if (currentState.draftLoaded &&
-                    currentState.promptEditorRevision != draft.promptContentRevision
-                ) {
-                    draftSaveJob?.cancel()
-                    resetDraftCoalescing()
-                    clearTagSuggestions()
+            combine(
+                repository.draft, repository.hasHistoryUndo, repository.guidanceCheckpoint,
+                characterRepository.characters
+            ) { draft, undo, checkpoint, cards -> StudioEditorInputs(draft, undo, checkpoint, cards) }
+                .collect { (draft, undo, checkpoint, cards) ->
+                    draft ?: return@collect
+                    val state = _uiState.value
+                    if (state.draftLoaded && state.promptEditorRevision != draft.promptContentRevision) {
+                        draftSaveJob?.cancel()
+                        resetDraftCoalescing()
+                        clearTagSuggestions()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            draft = draft,
+                            draftLoaded = true,
+                            promptEditorRevision = draft.promptContentRevision,
+                            selectedCharacterCardId = draft.importedCharacterCardId,
+                            phase = it.phase.afterDraftSync(draft.basePrompt.isBlank()),
+                            hasHistoryUndo = undo,
+                            guidanceCheckpoint = checkpoint,
+                            characterCards = cards
+                        )
+                    }
+                    scheduleTokenCount(draft)
                 }
-                val latestGuidanceCheckpoint = repository.loadGuidanceCheckpoint()
-                _uiState.update { state ->
-                    state.copy(
-                        draft = draft,
-                        draftLoaded = true,
-                        promptEditorRevision = draft.promptContentRevision,
-                        guidanceCheckpoint = latestGuidanceCheckpoint,
-                        vibeCacheMisses = countVibeCacheMisses(draft),
-                        hasHistoryUndo = repository.loadUndoDraft() != null,
-                        selectedCharacterCardId = draft.importedCharacterCardId,
-                        phase = state.phase.afterDraftSync(draft.basePrompt.isBlank())
-                    )
+        }
+        viewModelScope.launch {
+            repository.draft
+                .map { draft -> draft?.let { it.selectedModel to it.imageGuidance } }
+                .distinctUntilChanged()
+                .collect { input ->
+                    if (input == null) return@collect
+                    val draft = repository.draft.value ?: return@collect
+                    val misses = withContext(Dispatchers.IO) { countVibeCacheMisses(draft) }
+                    _uiState.update { it.copy(vibeCacheMisses = misses) }
                 }
-                scheduleTokenCount(draft)
+        }
+        viewModelScope.launch {
+            runCatching { repository.loadGuidanceCheckpoint() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                _uiState.update { it.copy(error = "读取引导编辑进度失败：${error.message}") }
             }
         }
-        observeCharacterCards()
+        viewModelScope.launch {
+            runCatching { repository.initializeHistoryUndo() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                _uiState.update { it.copy(error = "读取历史撤销失败：${error.message}") }
+            }
+        }
+        viewModelScope.launch {
+            combine(settingsRepository.appSettings, settingsRepository.isInitialized) { settings, loaded ->
+                settings.novelAiPromptTranslationConsent to loaded
+            }.distinctUntilChanged().collect { (consent, loaded) ->
+                _uiState.update {
+                    it.copy(promptTranslationConsent = consent, promptTranslationPreferenceLoaded = loaded)
+                }
+            }
+        }
         observeModelConfiguration()
         observeRecentImages()
         observeAccountUsage()
@@ -380,7 +420,6 @@ class ImagePromptToolViewModel : ViewModel() {
                 promptEditorRevision = next.promptContentRevision,
                 canUndoDraft = draftUndo.isNotEmpty(),
                 canRedoDraft = draftRedo.isNotEmpty(),
-                vibeCacheMisses = countVibeCacheMisses(next),
                 phase = if (state.isGeneratingImage) state.phase
                 else if (next.basePrompt.isBlank()) ImagePromptToolPhase.IDLE
                 else ImagePromptToolPhase.READY,
@@ -389,7 +428,6 @@ class ImagePromptToolViewModel : ViewModel() {
             )
         }
         scheduleDraftSave()
-        scheduleTokenCount(_uiState.value.draft)
     }
 
     fun updatePromptDraft(
@@ -700,6 +738,8 @@ class ImagePromptToolViewModel : ViewModel() {
                         imageGuidance = applied.imageGuidance.copy(
                             baseImage = base,
                             maskImage = mask,
+                            focusedInpaintRegion = null,
+                            inpaintMaskBounds = null,
                             action = embedded.action.takeIf {
                                 base != null && (it != NovelAiGenerationAction.INPAINT || mask != null)
                             } ?: NovelAiGenerationAction.TEXT_TO_IMAGE,
@@ -734,7 +774,6 @@ class ImagePromptToolViewModel : ViewModel() {
                     )
                 }
                 clearImportedImage()
-                scheduleTokenCount(saved)
                 onApplied()
             } catch (error: CancellationException) {
                 if (!draftSaved) discardGuidanceAssets(*importedAssets.toTypedArray())
@@ -952,7 +991,6 @@ class ImagePromptToolViewModel : ViewModel() {
                     )
                 }
                 clearTagSuggestions()
-                scheduleTokenCount(applied)
                 onApplied()
             }.onFailure { error ->
                 _uiState.update {
@@ -1177,12 +1215,16 @@ class ImagePromptToolViewModel : ViewModel() {
                     NovelAiImageUseTarget.IMAGE_TO_IMAGE -> snapshot.draft.imageGuidance.copy(
                         action = NovelAiGenerationAction.IMAGE_TO_IMAGE,
                         baseImage = asset,
-                        maskImage = null
+                        maskImage = null,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.INPAINT -> snapshot.draft.imageGuidance.copy(
                         action = NovelAiGenerationAction.INPAINT,
                         baseImage = asset,
-                        maskImage = mask
+                        maskImage = mask,
+                        focusedInpaintRegion = null,
+                        inpaintMaskBounds = null
                     )
                     NovelAiImageUseTarget.PRECISE_REFERENCE -> snapshot.draft.imageGuidance.copy(
                         referenceMode = NovelAiReferenceMode.PRECISE,
@@ -1405,7 +1447,7 @@ class ImagePromptToolViewModel : ViewModel() {
                         val preparedGuidance = preparedResult.guidance
                         val generationDraft = draft.copy(imageGuidance = preparedResult.updatedDraft)
                         generationSource = generationDraft
-                        val requestImageSize = preparedResult.focusedInpaintPlan?.requestSize
+                        val requestImageSize = preparedResult.inpaintPlan?.requestSize
                             ?: requestSettings.imageSize()
                         val images = mutableListOf<ByteArray>()
                         var streamError: String? = null
@@ -1441,13 +1483,13 @@ class ImagePromptToolViewModel : ViewModel() {
                                     )
                                 }
                                 is NovelAiImageEvent.Final -> {
-                                    val finalImage = if (preparedResult.focusedInpaintPlan != null) {
+                                    val finalImage = if (preparedResult.inpaintPlan != null) {
                                         withContext(Dispatchers.Default) {
                                             NovelAiInpaintResultComposer.compose(
                                                 generatedPng = event.image,
                                                 baseImage = requireNotNull(generationDraft.imageGuidance.baseImage),
-                                                focusedPlan = preparedResult.focusedInpaintPlan,
-                                                blendMaskAlpha = requireNotNull(preparedResult.focusedInpaintBlendMask)
+                                                focusedPlan = preparedResult.inpaintPlan,
+                                                blendMaskAlpha = requireNotNull(preparedResult.inpaintBlendMask)
                                             )
                                         }
                                     } else {
@@ -1575,7 +1617,9 @@ class ImagePromptToolViewModel : ViewModel() {
         viewModelScope.launch {
             _uiState.update { it.copy(applyingHistory = true, error = null) }
             runCatching {
-                repository.applyHistory(selected.entry, selected.image, mode)
+                val entry = repository.loadHistory(selected.entry.id) ?: error("历史记录已删除")
+                val image = entry.images.firstOrNull { it.path == selected.image.path } ?: error("历史图片已删除")
+                repository.applyHistory(entry, image, mode)
             }.onSuccess { appliedDraft ->
                 if (appliedDraft != snapshot.draft) recordDraftChange(snapshot.draft, null)
                 _uiState.update {
@@ -1588,7 +1632,6 @@ class ImagePromptToolViewModel : ViewModel() {
                         phase = if (appliedDraft.basePrompt.isBlank()) ImagePromptToolPhase.IDLE else ImagePromptToolPhase.READY
                     )
                 }
-                scheduleTokenCount(appliedDraft)
             }.onFailure { error ->
                 _uiState.update {
                     it.copy(
@@ -1601,6 +1644,7 @@ class ImagePromptToolViewModel : ViewModel() {
     }
 
     fun requestTagSuggestions(field: NovelAiPromptFieldKey, text: String, cursor: Int) {
+        app.novelAiTagSuggestionService.warmUp()
         val fragment = NovelAiTagCompletion.activeFragment(text, cursor)
         if (fragment == null) {
             clearTagSuggestions()
@@ -1661,13 +1705,12 @@ class ImagePromptToolViewModel : ViewModel() {
         naturalLanguage: Boolean
     ) {
         if (_uiState.value.promptTranslationConsent != NovelAiPromptTranslationConsent.ENABLED) return
-        schedulePromptAnnotations(
-            draft = _uiState.value.draft,
-            only = NovelAiPromptTranslationInput(field, text, naturalLanguage)
-        )
+        fullscreenTranslationInput = NovelAiPromptTranslationInput(field, text, naturalLanguage)
+        schedulePromptAnnotations(_uiState.value.draft)
     }
 
     fun restoreDraftPromptAnnotations() {
+        fullscreenTranslationInput = null
         if (_uiState.value.promptTranslationConsent == NovelAiPromptTranslationConsent.ENABLED) {
             schedulePromptAnnotations(_uiState.value.draft, delayMillis = 0L)
         }
@@ -1689,7 +1732,6 @@ class ImagePromptToolViewModel : ViewModel() {
                     hasHistoryUndo = false
                 )
             }
-            scheduleTokenCount(restored)
         }
     }
 
@@ -1800,12 +1842,15 @@ class ImagePromptToolViewModel : ViewModel() {
                 encodedById[vibe.id]?.let { vibe.copy(encodedVibe = com.example.chatbar.domain.image.NovelAiInlinePayloadStore(ChatBarApp.instance.filesDir).retain(it)) } ?: vibe
             }
         )
-        val focusedInpaint = if (guidance.action == NovelAiGenerationAction.INPAINT) {
-            NovelAiFocusedInpaintProcessor.prepare(
-                baseImage = requireNotNull(guidance.baseImage) { "聚焦重绘缺少原图" },
+        val inpaint = if (guidance.action == NovelAiGenerationAction.INPAINT) {
+            NovelAiInpaintProcessor.prepare(
+                baseImage = requireNotNull(guidance.baseImage) { "重绘缺少原图" },
                 originalMask = guidance.maskImage,
-                region = requireNotNull(guidance.focusedInpaintRegion) { "聚焦重绘缺少聚焦区域" },
-                minimumContextPixels = guidance.focusedInpaintMinimumContext
+                region = if (guidance.usesFocusedInpaint) {
+                    requireNotNull(guidance.resolvedFocusRegion()) { "聚焦重绘缺少有效聚焦区域" }
+                } else null,
+                minimumContextPixels = guidance.focusedInpaintMinimumContext,
+                allowUnpaintedRegion = guidance.effectiveInpaintMode == NovelAiInpaintMode.MANUAL_FOCUS
             )
         } else {
             null
@@ -1813,8 +1858,8 @@ class ImagePromptToolViewModel : ViewModel() {
         PreparedImageGuidanceResult(
             guidance = NovelAiPreparedImageGuidance(
                 action = guidance.action,
-                imageBase64 = focusedInpaint?.imageBase64 ?: encodedFile(guidance.baseImage),
-                maskBase64 = focusedInpaint?.maskBase64,
+                imageBase64 = inpaint?.imageBase64 ?: encodedFile(guidance.baseImage),
+                maskBase64 = inpaint?.maskBase64,
                 imageToImageStrength = guidance.imageToImageStrength,
                 imageToImageNoise = guidance.imageToImageNoise,
                 inpaintStrength = guidance.inpaintStrength,
@@ -1831,8 +1876,8 @@ class ImagePromptToolViewModel : ViewModel() {
                 vibes = preparedVibes
             ),
             updatedDraft = updated,
-            focusedInpaintPlan = focusedInpaint?.plan,
-            focusedInpaintBlendMask = focusedInpaint?.blendMaskAlpha
+            inpaintPlan = inpaint?.plan,
+            inpaintBlendMask = inpaint?.blendMaskAlpha
         )
     }
 
@@ -1861,12 +1906,14 @@ class ImagePromptToolViewModel : ViewModel() {
 
     private suspend fun cleanupGuidanceAssets(draft: NovelAiStudioDraft) {
         val undo = repository.loadUndoDraft()
+        val checkpoint = repository.loadGuidanceCheckpoint()
         val retainedHistoryPaths = (draftUndo + draftRedo)
             .flatMap { it.imageGuidance.ownedAssetPaths() }
         withContext(Dispatchers.IO) {
             guidanceAssets.cleanupOrphans(
                 draft.imageGuidance.ownedAssetPaths() +
                     undo?.imageGuidance?.ownedAssetPaths().orEmpty() +
+                    checkpoint?.ownedAssetPaths().orEmpty() +
                     retainedHistoryPaths
             )
         }
@@ -1880,9 +1927,9 @@ class ImagePromptToolViewModel : ViewModel() {
             draftUndo.isNotEmpty()
         if (!coalesced) {
             draftUndo += before
-            trimDraftHistory(draftUndo)
         }
         draftRedo.clear()
+        trimDraftHistory(draftUndo)
         lastDraftHistoryKey = historyKey
         lastDraftHistoryAt = now
     }
@@ -1893,7 +1940,7 @@ class ImagePromptToolViewModel : ViewModel() {
     }
 
     private fun trimDraftHistory(history: MutableList<NovelAiStudioDraft>) {
-        while (history.size > MAX_DRAFT_HISTORY) history.removeAt(0)
+        trimStudioDraftHistory(history)
     }
 
     private fun applyDraftHistoryState(draft: NovelAiStudioDraft) {
@@ -1905,7 +1952,6 @@ class ImagePromptToolViewModel : ViewModel() {
                 promptEditorRevision = restored.promptContentRevision,
                 canUndoDraft = draftUndo.isNotEmpty(),
                 canRedoDraft = draftRedo.isNotEmpty(),
-                vibeCacheMisses = countVibeCacheMisses(restored),
                 phase = if (it.isGeneratingImage) it.phase
                 else if (restored.basePrompt.isBlank()) ImagePromptToolPhase.IDLE
                 else ImagePromptToolPhase.READY,
@@ -1914,7 +1960,6 @@ class ImagePromptToolViewModel : ViewModel() {
             )
         }
         scheduleDraftSave()
-        scheduleTokenCount(restored)
         viewModelScope.launch { cleanupGuidanceAssets(restored) }
     }
 
@@ -1929,10 +1974,8 @@ class ImagePromptToolViewModel : ViewModel() {
 
     private fun scheduleTokenCount(draft: NovelAiStudioDraft) {
         if (!_uiState.value.draftLoaded) return
-        val request = draft.selectedModel to
-            com.example.chatbar.domain.image.NovelAiV5TextPromptPolicy.prepareForRequest(draft.toPromptPlan(), draft.activeSettings)
-        if (request == lastTokenCountRequest && _uiState.value.promptTokens.error == null) return
-        lastTokenCountRequest = request
+        if (draft.sameTokenInputs(lastTokenCountDraft) && _uiState.value.promptTokens.error == null) return
+        lastTokenCountDraft = draft
         val revision = ++tokenCountRevision
         tokenCountJob?.cancel()
         _uiState.update { state ->
@@ -1948,10 +1991,14 @@ class ImagePromptToolViewModel : ViewModel() {
             )
         }
         tokenCountJob = viewModelScope.launch {
-            delay(50)
+            val debounce = if (draft.promptTextLength() > LARGE_PROMPT_TEXT_THRESHOLD) 450L else 135L
+            delay(maxOf(debounce, remainingStudioTransitionMillis()))
             try {
                 val usage = withContext(Dispatchers.Default) {
-                    promptTokenCounter.count(request.second, request.first)
+                    val prepared = com.example.chatbar.domain.image.NovelAiV5TextPromptPolicy.prepareForRequest(
+                        draft.toPromptPlan(), draft.activeSettings
+                    )
+                    promptTokenCounter.countPrepared(prepared, draft.selectedModel)
                 }
                 if (revision != tokenCountRevision) return@launch
                 _uiState.update {
@@ -1981,48 +2028,47 @@ class ImagePromptToolViewModel : ViewModel() {
 
     private fun schedulePromptAnnotations(
         draft: NovelAiStudioDraft,
-        delayMillis: Long = PROMPT_TRANSLATION_DEBOUNCE_MS,
-        only: NovelAiPromptTranslationInput? = null
+        delayMillis: Long = PROMPT_TRANSLATION_DEBOUNCE_MS
     ) {
         if (_uiState.value.promptTranslationConsent != NovelAiPromptTranslationConsent.ENABLED) {
             cancelPromptAnnotations(clear = true)
             return
         }
-        val inputs = only?.let(::listOf) ?: draft.promptTranslationInputs()
-        val textByField = inputs.associate { it.field to it.text }
-        _uiState.update { state ->
-            val retained = if (only == null) {
-                state.promptAnnotations.mapNotNull { (field, annotations) ->
-                    val text = textByField[field] ?: return@mapNotNull null
-                    field to annotations.filter { annotation -> annotation.matches(text) }
-                }.toMap()
-            } else {
-                state.promptAnnotations + (
-                    only.field to state.promptAnnotations[only.field].orEmpty()
-                        .filter { annotation -> annotation.matches(only.text) }
-                    )
-            }
-            state.copy(promptAnnotations = retained)
-        }
+        val draftFields = draft.promptTranslationInputs().associateBy { it.field }
+        val only = fullscreenTranslationInput
+        val inputs = if (only == null) draftFields else draftFields + (only.field to only)
+        if (inputs == requestedTranslations && (promptTranslationJob?.isActive == true || inputs == translatedFields)) return
+        requestedTranslations = inputs
+        val reuse = translatedFields.filter { (key, previous) -> inputs[key] == previous }
+        val changed = inputs.filterKeys { it !in reuse }
+        translatedFields = reuse
+        _uiState.update { state -> state.copy(promptAnnotations = state.promptAnnotations.filterKeys { it in reuse }) }
         promptTranslationRevision++
         val revision = promptTranslationRevision
         promptTranslationJob?.cancel()
-        if (inputs.all { it.segments.isEmpty() }) {
-            _uiState.update { state ->
-                state.copy(
-                    promptAnnotations = if (only == null) emptyMap()
-                    else state.promptAnnotations + (only.field to emptyList())
-                )
-            }
-            return
-        }
+        if (changed.isEmpty()) return
         promptTranslationJob = viewModelScope.launch {
             try {
-                val segmentsByField = inputs.associate { it.field to it.segments }
-                delay(delayMillis)
+                delay(maxOf(delayMillis, remainingStudioTransitionMillis()))
+                val segmentsByField = withContext(Dispatchers.Default) {
+                    changed.mapValues { (_, input) ->
+                        NovelAiPromptTranslationParser.parse(input.text, input.naturalLanguage) { ensureActive() }
+                    }
+                }
                 val result = promptTranslationService.resolve(segmentsByField.values.flatten())
+                val additions = withContext(Dispatchers.Default) {
+                    segmentsByField.mapValues { (_, segments) ->
+                        segments.mapNotNull { segment ->
+                            ensureActive()
+                            result.translations[segment.cacheKey]?.let { translation ->
+                                NovelAiPromptAnnotation(segment.start, segment.end, segment.source, translation)
+                            }
+                        }
+                    }
+                }
                 if (revision != promptTranslationRevision) return@launch
-                applyPromptTranslations(segmentsByField, result.translations, only)
+                translatedFields = inputs
+                _uiState.update { it.copy(promptAnnotations = it.promptAnnotations + additions) }
                 publishPromptTranslationWarning(result.warning)
             } catch (error: CancellationException) {
                 throw error
@@ -2036,35 +2082,12 @@ class ImagePromptToolViewModel : ViewModel() {
         }
     }
 
-    private fun applyPromptTranslations(
-        segmentsByField: Map<NovelAiPromptFieldKey, List<NovelAiPromptTranslationSegment>>,
-        translations: Map<String, String>,
-        only: NovelAiPromptTranslationInput?
-    ) {
-        val resolvedByField = segmentsByField.mapValues { (_, segments) ->
-            segments.mapNotNull { segment ->
-                translations[segment.cacheKey]?.let { translation ->
-                    NovelAiPromptAnnotation(
-                        start = segment.start,
-                        end = segment.end,
-                        source = segment.source,
-                        translation = translation
-                    )
-                }
-            }
-        }
-        _uiState.update { state ->
-            state.copy(
-                promptAnnotations = if (only == null) resolvedByField
-                else state.promptAnnotations + resolvedByField
-            )
-        }
-    }
-
     private fun cancelPromptAnnotations(clear: Boolean) {
         promptTranslationRevision++
         promptTranslationJob?.cancel()
         promptTranslationJob = null
+        requestedTranslations = emptyMap()
+        translatedFields = emptyMap()
         if (clear && _uiState.value.promptAnnotations.isNotEmpty()) {
             _uiState.update { it.copy(promptAnnotations = emptyMap()) }
         }
@@ -2075,9 +2098,6 @@ class ImagePromptToolViewModel : ViewModel() {
         promptTranslationFailureShown = true
         _uiState.update { it.copy(promptTranslationNotice = warning) }
     }
-
-    private fun NovelAiPromptAnnotation.matches(text: String): Boolean =
-        start >= 0 && end in start..text.length && text.substring(start, end) == source
 
     private fun NovelAiStudioDraft.promptTranslationInputs(): List<NovelAiPromptTranslationInput> =
         buildList {
@@ -2105,6 +2125,7 @@ class ImagePromptToolViewModel : ViewModel() {
 
     private fun observeAccountUsage() {
         viewModelScope.launch {
+            delay(remainingStudioTransitionMillis())
             credentials.configured.collect { configured ->
                 if (configured) {
                     refreshAccountUsage()
@@ -2150,7 +2171,7 @@ class ImagePromptToolViewModel : ViewModel() {
 
     private fun observeModelConfiguration() {
         viewModelScope.launch {
-            settingsRepository.initialize()
+            delay(remainingStudioTransitionMillis())
             characterRepository.initialize()
             combine(
                 modelResolver.observeConfiguration(),
@@ -2205,49 +2226,65 @@ class ImagePromptToolViewModel : ViewModel() {
                         models = models,
                         selectedModelId = selectedModel?.id,
                         modelErrors = errors,
-                        modelUsable = errors.isEmpty(),
-                        promptTranslationConsent = settings.novelAiPromptTranslationConsent,
-                        promptTranslationPreferenceLoaded = true
+                        modelUsable = errors.isEmpty()
                     )
                 }
             }
         }
     }
 
-    private fun observeCharacterCards() {
-        viewModelScope.launch {
-            characterRepository.initialize()
-            characterRepository.characters.collect { cards ->
-                _uiState.update { state ->
-                    state.copy(
-                        characterCards = cards,
-                        selectedCharacterCardId = state.selectedCharacterCardId?.takeIf { id -> cards.any { it.id == id } }
-                    )
-                }
-            }
-        }
+    private fun initialState(): ImagePromptToolUiState {
+        val draft = repository.draft.value
+        return ImagePromptToolUiState(
+            draft = draft ?: NovelAiStudioDraft(),
+            draftLoaded = draft != null,
+            promptEditorRevision = draft?.promptContentRevision ?: 0L,
+            phase = ImagePromptToolPhase.IDLE.afterDraftSync(draft?.basePrompt.isNullOrBlank()),
+            promptTokens = NovelAiPromptTokenState(
+                limit = (draft?.selectedModel ?: NovelAiImageModel.V4_5_FULL).promptTokenLimit
+            ),
+            selectedCharacterCardId = draft?.importedCharacterCardId,
+            characterCards = characterRepository.cachedCharacters,
+            hasHistoryUndo = repository.hasHistoryUndo.value,
+            guidanceCheckpoint = repository.guidanceCheckpoint.value,
+            promptTranslationConsent = settingsRepository.currentAppSettings.novelAiPromptTranslationConsent,
+            promptTranslationPreferenceLoaded = settingsRepository.hasLoadedSettings
+        ).withRecentHistory(repository.cachedRecentHistory.value.orEmpty())
+    }
+
+    private fun ImagePromptToolUiState.withRecentHistory(
+        entries: List<com.example.chatbar.data.repository.NovelAiHistorySummary>
+    ): ImagePromptToolUiState {
+        val recent = entries.asSequence().flatMap { entry ->
+            entry.images.asReversed().asSequence().map { NovelAiRecentHistoryItem(entry, it) }
+        }.take(NovelAiStudioRepository.RECENT_HISTORY_LIMIT).toList()
+        val availablePaths = recent.map { it.image.path }.toSet() + imagePaths
+        return copy(
+            recentHistoryItems = recent,
+            selectedOutputPath = selectedOutputPath?.takeIf(availablePaths::contains)
+                ?: imagePaths.lastOrNull() ?: recent.firstOrNull()?.image?.path
+        )
     }
 
     private fun observeRecentImages() {
         viewModelScope.launch {
-            repository.initialize()
-            repository.history.collect { entries ->
-                val recent = entries.flatMap { entry ->
-                    entry.images.asReversed().map { image -> NovelAiRecentHistoryItem(entry, image) }
-                }.take(12)
-                _uiState.update { state ->
-                    val availablePaths = recent.map { it.image.path }.toSet() + state.imagePaths
-                    state.copy(
-                        recentHistoryItems = recent,
-                        selectedOutputPath = state.selectedOutputPath
-                            ?.takeIf(availablePaths::contains)
-                            ?: state.imagePaths.lastOrNull()
-                            ?: recent.firstOrNull()?.image?.path
-                    )
-                }
+            repository.observeRecentHistory(NovelAiStudioRepository.RECENT_HISTORY_LIMIT).catch { error ->
+                _uiState.update { it.copy(error = "读取近期图片失败：${error.message}") }
+            }.collect { entries ->
+                _uiState.update { it.withRecentHistory(entries) }
             }
         }
     }
+
+    private fun remainingStudioTransitionMillis(): Long =
+        (STUDIO_SETTLE_DELAY_MS - (System.nanoTime() - enteredAt) / 1_000_000).coerceAtLeast(0L)
+
+    private data class StudioEditorInputs(
+        val draft: NovelAiStudioDraft?,
+        val undo: Boolean,
+        val checkpoint: NovelAiImageGuidanceDraft?,
+        val cards: List<CharacterCard>
+    )
 
     override fun onCleared() {
         postProcessJob?.cancel()
@@ -2264,8 +2301,9 @@ class ImagePromptToolViewModel : ViewModel() {
     }
 
     private companion object {
-        const val MAX_DRAFT_HISTORY = 80
         const val DRAFT_HISTORY_COALESCE_MS = 800L
         const val PROMPT_TRANSLATION_DEBOUNCE_MS = 200L
+        const val STUDIO_SETTLE_DELAY_MS = 350L
+        const val STUDIO_WARMUP_DELAY_MS = 400L
     }
 }

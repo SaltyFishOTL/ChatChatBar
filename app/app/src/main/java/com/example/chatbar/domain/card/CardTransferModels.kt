@@ -54,8 +54,13 @@ data class PackagedCharacterCard(
     val extensions: String = "",
     val characterBook: WorldBook? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val chatBackgroundImageResourceIds: List<String> = emptyList()
-)
+    val chatBackgroundImageResourceIds: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mergeCharacterInfo: Boolean = false
+) {
+    val usesUnifiedCharacterInfo: Boolean
+        get() = editMode == CharacterEditMode.STRUCTURED && mergeCharacterInfo
+}
 
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
@@ -74,7 +79,9 @@ data class PackagedCharacter(
     val fishAudioVoice: FishAudioVoiceBinding? = null,
     @kotlinx.serialization.json.JsonNames("desktopEnabled")
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val unifiedInfo: String = ""
 )
 
 @Serializable

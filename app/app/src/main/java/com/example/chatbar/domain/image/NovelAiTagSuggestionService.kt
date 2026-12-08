@@ -71,9 +71,11 @@ internal class NovelAiTagSuggestionService(
         if (warming) return
         warming = true
         scope.launch(Dispatchers.IO) {
-            // Preparation failure is reported by the actual query, never by a silent success.
-            launch { try { catalog.prepareCompletion() } catch (e: Exception) { if (e is CancellationException) throw e } }
-            launch { try { dictionary.prepareCompletion() } catch (e: Exception) { if (e is CancellationException) throw e } }
+            studioPerf("tag_warmup_ms") {
+                // Preparation failure is reported by the actual query.
+                try { catalog.prepareCompletion() } catch (e: Exception) { if (e is CancellationException) throw e }
+                try { dictionary.prepareCompletion() } catch (e: Exception) { if (e is CancellationException) throw e }
+            }
         }
     }
 

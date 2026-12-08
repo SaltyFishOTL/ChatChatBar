@@ -70,7 +70,6 @@ class NovelAiDesignViewModel : ViewModel() {
     init {
         viewModelScope.launch {
             settingsRepository.initialize()
-            studioRepository.initialize()
             conversationRepository.initialize()
             val draft = studioRepository.loadDraft()
             val current = conversationRepository.currentConversation()

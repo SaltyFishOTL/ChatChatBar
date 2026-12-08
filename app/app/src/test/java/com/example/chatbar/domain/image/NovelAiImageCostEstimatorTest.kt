@@ -5,6 +5,21 @@ import org.junit.Test
 
 class NovelAiImageCostEstimatorTest {
     @Test
+    fun standardInpaintingPricesFullBaseInsteadOfSmallerOutputSetting() {
+        val base = NovelAiStudioAssetRef(path = "base.png", width = 1536, height = 1024)
+        val settings = NovelAiGenerationSettings(model = NovelAiImageModel.V4_5_FULL)
+        val standard = NovelAiImageGuidanceDraft(
+            action = NovelAiGenerationAction.INPAINT,
+            baseImage = base,
+            maskImage = base.copy(path = "mask.png"),
+            inpaintMode = NovelAiInpaintMode.STANDARD
+        )
+        val cost = NovelAiImageCostEstimator.estimate(settings, opus(), standard)
+        assertEquals(NovelAiGenerationChargeKind.ANLAS, cost.kind)
+        assertEquals(30, cost.anlas)
+    }
+
+    @Test
     fun normalV45UsesCurrentPixelPrice() {
         val cost = NovelAiImageCostEstimator.estimate(
             NovelAiGenerationSettings(model = NovelAiImageModel.V4_5_FULL),

@@ -26,6 +26,7 @@ import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
@@ -48,6 +49,19 @@ const val OMITTED_SAVE_SLOT_IMAGE_PREFIX = "chatbar-save-slot-omitted-image:"
 const val SAVE_SLOT_AUDIO_PREFIX = "chatbar-save-slot-audio:"
 private const val MAX_COMPRESSED_IMAGE_EDGE = 1600
 
+/** Imported and restored avatars may use .img filenames; preserve GIF data by its signature. */
+private fun hasGifImageHeader(file: File): Boolean = file.inputStream().use { input ->
+    val header = ByteArray(6)
+    var offset = 0
+    while (offset < header.size) {
+        val count = input.read(header, offset, header.size - offset)
+        if (count <= 0) return@use false
+        offset += count
+    }
+    val signature = String(header, Charsets.US_ASCII)
+    signature == "GIF87a" || signature == "GIF89a"
+}
+
 /** v8 存档包：正文 JSONL + 媒体文件。任何时刻最多解码一张压缩图片。 */
 class SaveSlotPackageStorage(private val context: Context) {
     companion object {
@@ -59,6 +73,29 @@ class SaveSlotPackageStorage(private val context: Context) {
         private const val VOICE_ANCHORS_ENTRY = "voice_anchors.jsonl"
         private const val IMAGE_DIR = "media/images/"
         private const val AUDIO_DIR = "media/audio/"
+
+        // Storage instances can share a filesDir. Register before opening a stage and keep
+        // ownership through validation/publication, including windows where no stream is open.
+        private val partialFilesMonitor = Any()
+        private val activePartialFiles = mutableMapOf<Path, Int>()
+
+        private fun holdPartialFile(file: File): Closeable {
+            val path = file.canonicalFile.toPath()
+            synchronized(partialFilesMonitor) {
+                activePartialFiles[path] = activePartialFiles.getOrDefault(path, 0) + 1
+            }
+            var closed = false
+            return Closeable {
+                synchronized(partialFilesMonitor) {
+                    if (!closed) {
+                        closed = true
+                        val remaining = activePartialFiles.getValue(path) - 1
+                        if (remaining == 0) activePartialFiles.remove(path)
+                        else activePartialFiles[path] = remaining
+                    }
+                }
+            }
+        }
     }
 
     private val root = File(context.filesDir, "save_slot_packages").also(File::mkdirs)
@@ -388,9 +425,9 @@ class SaveSlotPackageStorage(private val context: Context) {
                 }
                 val source = File(path)
                 require(source.isFile) { "图片文件不存在，无法写入存档：${source.name.ifBlank { path }}" }
-                val copyOriginal = imagePolicy == SaveSlotImagePolicy.ORIGINAL ||
-                    source.extension.equals("gif", ignoreCase = true)
-                val extension = if (copyOriginal) source.extension.safeExtension("jpg") else "jpg"
+                val gif = hasGifImageHeader(source)
+                val copyOriginal = imagePolicy == SaveSlotImagePolicy.ORIGINAL || gif
+                val extension = if (gif) "gif" else if (copyOriginal) source.extension.safeExtension("jpg") else "jpg"
                 imagePlans += MediaPlan(
                     source = source,
                     resourceId = resourceId,
@@ -403,7 +440,9 @@ class SaveSlotPackageStorage(private val context: Context) {
             val avatarPath = baseSlot.playerAvatar?.imagePath.takeUnless { imagePolicy == SaveSlotImagePolicy.NONE }
             val heldAvatar = PlayerAvatarMediaRetention.hold(File(context.filesDir, "images"), avatarPath)
             var published = false
+            var heldPartial: Closeable? = null
             try {
+                heldPartial = holdPartialFile(tempFile)
                 val packagedAvatar = baseSlot.playerAvatar?.let { avatar ->
                     avatar.copy(imagePath = avatarPath?.takeIf(String::isNotBlank)?.let { path ->
                         val file = File(path)
@@ -538,7 +577,11 @@ class SaveSlotPackageStorage(private val context: Context) {
                 if (published) finalFile.delete()
                 throw error
             } finally {
-                heldAvatar.close()
+                try {
+                    heldAvatar.close()
+                } finally {
+                    heldPartial?.close()
+                }
             }
         }
     }
@@ -557,7 +600,9 @@ class SaveSlotPackageStorage(private val context: Context) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             root.mkdirs()
             val staged = File(root, ".import-${UUID.randomUUID()}.part")
+            var heldPartial: Closeable? = null
             try {
+                heldPartial = holdPartialFile(staged)
                 staged.outputStream().buffered().use { output -> copyCancellable(input, output) }
                 require(staged.length() > 0L) { "存档包为空" }
                 val decoded = readManifest(staged)
@@ -582,6 +627,8 @@ class SaveSlotPackageStorage(private val context: Context) {
             } catch (error: Throwable) {
                 staged.delete()
                 throw error
+            } finally {
+                heldPartial?.close()
             }
         }
     }
@@ -616,9 +663,13 @@ class SaveSlotPackageStorage(private val context: Context) {
 
     fun cleanupPartialFiles() {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            root.listFiles { file -> file.isFile && (file.extension == "part" || file.name.startsWith(".")) }
+            root.listFiles { file -> file.isFile && file.extension == "part" }
                 .orEmpty()
-                .forEach(File::delete)
+                .forEach { file ->
+                    synchronized(partialFilesMonitor) {
+                        if (file.canonicalFile.toPath() !in activePartialFiles) file.delete()
+                    }
+                }
         }
     }
 

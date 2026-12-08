@@ -22,7 +22,7 @@ Use chatbar-model-request-runtime for provider/request failures and chatbar-long
 
 ## Model and Prompt Rules
 
-- MessageFormatRepairService declares FORMAT_REPAIR/REPAIR. Shared transport adds neutral confirmation before the existing repair input; the exact CHATBAR_FORMAT_OK protocol remains unchanged. Refusal/error output cannot become an applicable replacement.
+- MessageFormatRepairService declares FORMAT_REPAIR/REPAIR. The full repair payload is the final native user message in ordinary and experimental requests, with the GENERAL preparation before it and no assistant acknowledgement after it. Experimental replies still use `game_content`. The exact CHATBAR_FORMAT_OK protocol remains unchanged. Refusal/error output cannot become an applicable replacement.
 
 - Let an unset format-repair model follow the default chat model.
 - Treat an explicitly selected missing model ID as invalid configuration; do not silently replace it.
