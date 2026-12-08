@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +24,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.dp
 import com.example.chatbar.ui.kit.ChatBarTheme
+import kotlin.math.abs
 
 internal fun voicePlaybackTime(ms: Long): String {
     val seconds = ms.coerceAtLeast(0L) / 1_000L
@@ -61,13 +61,28 @@ internal fun VoicePlaybackProgress(
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
-                    dragged = (down.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    var dragging = false
                     try {
-                        val completed = horizontalDrag(down.id) { change ->
-                            change.consume()
-                            dragged = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed) break
+                            val delta = change.position - down.position
+                            // Leave vertical movement to the timeline, and do not turn its up
+                            // event into a tap seek, even if it later returns near the down point.
+                            if (!dragging && abs(delta.y) > viewConfiguration.touchSlop &&
+                                abs(delta.y) >= abs(delta.x)) break
+                            val fraction = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            if (!change.pressed) {
+                                change.consume()
+                                seek(fraction)
+                                break
+                            }
+                            if (!dragging && abs(delta.x) > viewConfiguration.touchSlop) dragging = true
+                            if (dragging) {
+                                change.consume()
+                                dragged = fraction
+                            }
                         }
-                        if (completed) dragged?.let(::seek)
                     } finally { dragged = null }
                 }
             },

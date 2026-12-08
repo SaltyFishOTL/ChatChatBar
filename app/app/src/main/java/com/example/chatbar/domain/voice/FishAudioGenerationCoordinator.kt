@@ -408,6 +408,7 @@ class FishAudioGenerationCoordinator(
                         drainAutoPlayLocked(request, retryInterrupted = true)
                     } else {
                         pendingAutoPlay.entries.removeAll { it.value.admissionInterrupted }
+                        drainAutoPlayLocked(request)
                     }
                 }
             }
