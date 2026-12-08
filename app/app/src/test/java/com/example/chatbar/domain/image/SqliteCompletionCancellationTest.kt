@@ -127,7 +127,7 @@ class SqliteCompletionCancellationTest {
     @Test fun activeNativeCancellationIsStillAnError() = runBlocking {
         val expected = OperationCanceledException("synthetic native cancellation while job active")
         val actual = runCatching { withCompletionCancellation<Unit> { throw expected } }.exceptionOrNull()
-        assertSame(expected, actual)
+        assertOriginalFailure(expected, actual)
     }
 
     @Test fun independentlyCancelledNativeQueryStillFailsWhileCallerIsActive() = runBlocking {
@@ -148,6 +148,14 @@ class SqliteCompletionCancellationTest {
     @Test fun successAndUnrelatedFailureKeepTheirOriginalResults() = runBlocking {
         assertEquals("unchanged", withCompletionCancellation { "unchanged" })
         val expected = IllegalStateException("synthetic non-cancellation failure")
-        assertSame(expected, runCatching { withCompletionCancellation<Unit> { throw expected } }.exceptionOrNull())
+        assertOriginalFailure(expected, runCatching { withCompletionCancellation<Unit> { throw expected } }.exceptionOrNull())
+    }
+
+    private fun assertOriginalFailure(expected: Throwable, actual: Throwable?) {
+        assertEquals(expected.javaClass, actual?.javaClass)
+        assertEquals(expected.message, actual?.message)
+        // Coroutine debug stack recovery may copy the exception and retain the original
+        // as its cause. Verify the original diagnostic survives in either runtime mode.
+        assertTrue(generateSequence(actual) { it.cause }.any { it === expected })
     }
 }
