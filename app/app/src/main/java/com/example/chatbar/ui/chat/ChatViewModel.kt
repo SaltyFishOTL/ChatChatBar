@@ -791,6 +791,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         fishAudioCoordinator.stopPlayback()
     }
 
+    fun seekVoice(voice: GeneratedVoiceMessage, positionMs: Long) {
+        if (voice.sessionId != sessionId || !canStartVoicePlayback()) return
+        ChatBarApp.instance.voicePlaybackController.seekTo(voice, positionMs)
+    }
+
     fun regenerateVoice(voiceId: String, taggedText: String) {
         fishAudioCoordinator.regenerate(voiceId, taggedText)
     }

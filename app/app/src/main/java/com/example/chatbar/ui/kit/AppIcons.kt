@@ -40,6 +40,7 @@ import com.composables.icons.lucide.MessageSquarePlus
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Pin
 import com.composables.icons.lucide.Play
+import com.composables.icons.lucide.Pause
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.Save
 import com.composables.icons.lucide.Search
@@ -105,6 +106,7 @@ object AppIcons {
     val OpenInFull: ImageVector get() = Lucide.Maximize2
     val PhotoCamera: ImageVector get() = Lucide.Camera
     val PlayArrow: ImageVector get() = Lucide.Play
+    val Pause: ImageVector get() = Lucide.Pause
     val PushPin: ImageVector get() = Lucide.Pin
     val Refresh: ImageVector get() = Lucide.RefreshCw
     val Restore: ImageVector get() = Lucide.ArchiveRestore
