@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
@@ -62,7 +64,24 @@ class JsonFileStorage(private val context: Context) {
         types: Set<String>,
         guard: suspend (suspend () -> Boolean) -> Boolean = { it() },
         delete: (String) -> Unit
+    ) = deleteRegisteredMediaChecked(candidates, types, guard, delete) { }
+
+    internal suspend fun deleteUnreferencedRegisteredMediaInBackground(
+        candidates: Set<String>, types: Set<String>, delete: (String) -> Unit
+    ) {
+        val caller = currentCoroutineContext()
+        deleteRegisteredMediaChecked(candidates, types, { it() }, delete) {
+            com.example.chatbar.domain.backup.LocalDataMaintenance.checkBackgroundAccess()
+            caller.ensureActive()
+        }
+    }
+
+    private suspend fun deleteRegisteredMediaChecked(
+        candidates: Set<String>, types: Set<String>,
+        guard: suspend (suspend () -> Boolean) -> Boolean,
+        delete: (String) -> Unit, checkActive: () -> Unit
     ) = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+        checkActive()
         if (candidates.isEmpty()) return@access
         val locks = types.sorted().map(::mutexFor)
         suspend fun <T> withLocks(index: Int, action: suspend () -> T): T =
@@ -70,13 +89,14 @@ class JsonFileStorage(private val context: Context) {
             else locks[index].withStorageAccess { withLocks(index + 1, action) }
 
         repeat(3) {
+            checkActive()
             val revisions = withLocks(0) { types.associateWith(::entityWriteRevision) }
             val unreferenced = candidates.toMutableSet()
             var scanError: Exception? = null
             try {
                 withContext(Dispatchers.IO) {
                     com.example.chatbar.domain.backup.BackupDataRegistry.retainReferencedMedia(
-                        context.filesDir, unreferenced, types
+                        context.filesDir, unreferenced, types, checkActive
                     )
                 }
             } catch (error: kotlinx.coroutines.CancellationException) {
@@ -86,12 +106,14 @@ class JsonFileStorage(private val context: Context) {
             }
             val settled = guard {
                 withLocks(0) {
+                    checkActive()
                     if (revisions.any { (type, revision) -> entityWriteRevision(type) != revision }) {
                         false
                     } else {
                         scanError?.let { throw it }
                         withContext(Dispatchers.IO) {
                             unreferenced.forEach { path ->
+                                checkActive()
                                 val held = com.example.chatbar.domain.chat.PlayerAvatarMediaRetention.deleteOrHold(
                                     File(context.filesDir, "images"), path
                                 ) { delete(path) }

@@ -25,6 +25,9 @@ class PlayerAvatarCommittedRetentionTest {
     private fun image(root: File, name: String): File = File(root, "images/player_avatar_$name.img").apply {
         parentFile!!.mkdirs(); writeText("synthetic-$name")
     }
+    private suspend fun awaitRetired(file: File) {
+        withTimeout(10_000) { while (file.exists()) delay(10) }
+    }
     private fun avatar(file: File) = PlayerAvatar(PlayerAvatarSource.IMAGE, file.absolutePath)
     private fun session(id: String, file: File) = ChatSession(id = id, characterCardId = "card", title = "synthetic", playerAvatar = avatar(file),createdAt=1,updatedAt=1)
 
@@ -33,7 +36,7 @@ class PlayerAvatarCommittedRetentionTest {
         val settings = SettingsRepository(JsonFileStorage(context(root)))
         settings.savePlayerSetting(PlayerSetting(playerAvatar = avatar(old)))
         settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar = avatar(next)))
-        assertFalse("superseded committed avatar should be reclaimed", old.exists())
+        awaitRetired(old); assertFalse("superseded committed avatar should be reclaimed", old.exists())
         assertEquals("synthetic-next", next.readText())
         assertEquals(next.absolutePath, SettingsRepository(JsonFileStorage(context(root))).getPlayerSetting().playerAvatar!!.imagePath)
     }
@@ -47,7 +50,7 @@ class PlayerAvatarCommittedRetentionTest {
         assertTrue(image.exists())
         chats.deleteSessionRecord("one"); assertTrue(image.exists())
         chats.deleteSessionRecord("two")
-        assertFalse("last committed reference has been removed",image.exists())
+        awaitRetired(image); assertFalse("last committed reference has been removed",image.exists())
     }
 
     @Test fun postCommitRefreshFailureDoesNotDeleteTheNewAvatar(): Unit = runBlocking {
@@ -57,7 +60,7 @@ class PlayerAvatarCommittedRetentionTest {
         assertTrue(runCatching { chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=avatar(next))) {
             throw IOException("synthetic post-write failure")
         } }.exceptionOrNull() is IOException)
-        assertFalse(old.exists()); assertEquals("synthetic-next",next.readText())
+        awaitRetired(old); assertFalse(old.exists()); assertEquals("synthetic-next",next.readText())
         assertEquals(next.absolutePath,ChatRepository(JsonFileStorage(context(root))).getSession("one")!!.playerAvatar!!.imagePath)
     }
 
@@ -86,7 +89,7 @@ class PlayerAvatarCommittedRetentionTest {
         assertEquals("synthetic-protected",image.readText())
         File(root,"entities/player_setting.json").writeText("{}") // Repair only this synthetic corrupt fixture.
         JsonFileStorage(context(root)).playerAvatarMedia.collectSafely()
-        assertFalse("durable candidate must survive and retry on a cold store",image.exists())
+        awaitRetired(image); assertFalse("durable candidate must survive and retry on a cold store",image.exists())
     }
 
     @Test fun anotherLiveEditorPinsTheImageUntilItsSelectionIsReleased(): Unit = runBlocking {
@@ -97,7 +100,7 @@ class PlayerAvatarCommittedRetentionTest {
         assertTrue(image.exists());editor.close()
         withTimeout(5000) { while(image.exists())delay(10) }
         storage.playerAvatarMedia.collectSafely()
-        assertFalse(image.exists())
+        awaitRetired(image); assertFalse(image.exists())
     }
 
     @Test fun aUriAliasInAnotherSessionProtectsTheSamePhysicalImage(): Unit = runBlocking {
@@ -106,7 +109,7 @@ class PlayerAvatarCommittedRetentionTest {
         settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
         chats.createSession(session("alias",image).copy(playerAvatar=avatar(image).copy(imagePath=image.toURI().toString())))
         settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertTrue(image.exists())
-        chats.deleteSessionRecord("alias");assertFalse(image.exists())
+        chats.deleteSessionRecord("alias");awaitRetired(image); assertFalse(image.exists())
     }
 
     @Test fun activeEditorPinIsRespectedByCharacterCleanup(): Unit = runBlocking {
@@ -135,7 +138,7 @@ class PlayerAvatarCommittedRetentionTest {
         val before=session("one",old).copy(playerImageProfile=PlayerImageProfile(positivePrompt="old_appearance"))
         chats.createSession(before)
         chats.saveSessionSettingsDraft(before,before.copy(playerAvatar=avatar(next),playerImageProfile=PlayerImageProfile(positivePrompt="new_appearance")))
-        assertFalse(old.exists())
+        awaitRetired(old); assertFalse(old.exists())
         chats.updateSession(before.copy(lastMessagePreview="new background preview"))
         val actual=ChatRepository(JsonFileStorage(context(root))).getSession("one")!!
         assertEquals("stale background snapshot must preserve the player's saved image",next.absolutePath,actual.playerAvatar!!.imagePath)
@@ -147,7 +150,7 @@ class PlayerAvatarCommittedRetentionTest {
     @Test fun aReclaimedManagedFileCannotBeRepublishedAsANewPlayerAvatar(): Unit = runBlocking {
         val root=temp.newFolder();val image=image(root,"retired");val settings=SettingsRepository(JsonFileStorage(context(root)))
         settings.savePlayerSetting(PlayerSetting(playerAvatar=avatar(image)))
-        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));assertFalse(image.exists())
+        settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=null));awaitRetired(image); assertFalse(image.exists())
         assertThrows(IllegalArgumentException::class.java) { runBlocking {
             settings.savePlayerSetting(settings.getPlayerSetting().copy(playerAvatar=avatar(image)))
         } }
@@ -163,7 +166,7 @@ class PlayerAvatarCommittedRetentionTest {
         held.close()
         withTimeout(5000) {while(image.exists())delay(10)}
         storage.playerAvatarMedia.collectSafely()
-        assertFalse(image.exists())
+        awaitRetired(image); assertFalse(image.exists())
     }
 
     @Test fun explicitArchiveRestoreCanReplaceTheVisualSettingsPreservedFromBackgroundWriters(): Unit = runBlocking {
@@ -173,7 +176,7 @@ class PlayerAvatarCommittedRetentionTest {
         chats.updateSession(before.copy(playerAvatar=avatar(restored),playerImageProfile=PlayerImageProfile(positivePrompt="archived")),restoreNarrativeMode=true)
         val actual=chats.getSession("one")!!
         assertEquals(restored.absolutePath,actual.playerAvatar!!.imagePath);assertEquals("archived",actual.playerImageProfile!!.positivePrompt)
-        assertFalse(old.exists());assertEquals("synthetic-restored",restored.readText())
+        awaitRetired(old); assertFalse(old.exists());assertEquals("synthetic-restored",restored.readText())
     }
 
     @Test fun globalReactivationRejectsTheSameMissingManagedPath(): Unit = runBlocking {

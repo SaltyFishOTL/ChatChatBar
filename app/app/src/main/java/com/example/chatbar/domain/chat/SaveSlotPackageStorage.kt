@@ -49,6 +49,19 @@ const val OMITTED_SAVE_SLOT_IMAGE_PREFIX = "chatbar-save-slot-omitted-image:"
 const val SAVE_SLOT_AUDIO_PREFIX = "chatbar-save-slot-audio:"
 private const val MAX_COMPRESSED_IMAGE_EDGE = 1600
 
+/** Imported and restored avatars may use .img filenames; preserve GIF data by its signature. */
+private fun hasGifImageHeader(file: File): Boolean = file.inputStream().use { input ->
+    val header = ByteArray(6)
+    var offset = 0
+    while (offset < header.size) {
+        val count = input.read(header, offset, header.size - offset)
+        if (count <= 0) return@use false
+        offset += count
+    }
+    val signature = String(header, Charsets.US_ASCII)
+    signature == "GIF87a" || signature == "GIF89a"
+}
+
 /** v8 存档包：正文 JSONL + 媒体文件。任何时刻最多解码一张压缩图片。 */
 class SaveSlotPackageStorage(private val context: Context) {
     companion object {
@@ -412,9 +425,9 @@ class SaveSlotPackageStorage(private val context: Context) {
                 }
                 val source = File(path)
                 require(source.isFile) { "图片文件不存在，无法写入存档：${source.name.ifBlank { path }}" }
-                val copyOriginal = imagePolicy == SaveSlotImagePolicy.ORIGINAL ||
-                    source.extension.equals("gif", ignoreCase = true)
-                val extension = if (copyOriginal) source.extension.safeExtension("jpg") else "jpg"
+                val gif = hasGifImageHeader(source)
+                val copyOriginal = imagePolicy == SaveSlotImagePolicy.ORIGINAL || gif
+                val extension = if (gif) "gif" else if (copyOriginal) source.extension.safeExtension("jpg") else "jpg"
                 imagePlans += MediaPlan(
                     source = source,
                     resourceId = resourceId,
