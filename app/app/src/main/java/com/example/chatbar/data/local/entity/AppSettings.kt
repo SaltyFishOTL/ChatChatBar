@@ -74,7 +74,7 @@ const val DEFAULT_CHAT_BACKGROUND_IMAGE_OPACITY = 0.16f
 const val DEFAULT_EPISODE_MAX_SOURCE_TURNS = 2
 const val MIN_EPISODE_MAX_SOURCE_TURNS = 1
 const val MAX_EPISODE_MAX_SOURCE_TURNS = 6
-const val DEFAULT_FISH_AUDIO_TTS_MODEL = "s2.1-pro-free"
+const val DEFAULT_FISH_AUDIO_TTS_MODEL = "s3-pro-free"
 
 fun AppSettings.withNormalizedAppearance(): AppSettings {
     val normalizedOpacity = chatBackgroundImageOpacity

@@ -245,6 +245,7 @@ internal object FishAudioRequestFactory {
         text: String,
         json: Json = Json { encodeDefaults = true }
     ): Request {
+        val requestModel = FishAudioTtsModels.requestModel(modelId)
         val payload = FishAudioTtsRequest(
             text = text,
             referenceId = referenceId,
@@ -258,7 +259,7 @@ internal object FishAudioRequestFactory {
             .header("Authorization", bearer(apiKey))
             .header("Content-Type", "application/json")
             .header("Accept", "audio/mpeg")
-            .header("model", modelId)
+            .header("model", requestModel)
             .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
             .build()
     }

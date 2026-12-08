@@ -77,7 +77,7 @@ import com.example.chatbar.domain.voice.FishAudioModel
 import com.example.chatbar.domain.voice.FishAudioModelPage
 import com.example.chatbar.domain.voice.FishAudioModelQuery
 import com.example.chatbar.domain.voice.FishAudioPreviewSessionCache
-import com.example.chatbar.domain.voice.FishAudioTtsModels
+import com.example.chatbar.domain.voice.VoiceGenerationPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -3333,10 +3333,9 @@ class CharacterEditViewModel(
                 } else {
                     voicePreviewSessionCache.get(model.id)
                         ?: AiBackgroundWorkManager.run(draftSessionId) {
-                            val fishModelId = settingsRepository.currentAppSettings
-                                .fishAudioTtsModelId
-                                .takeIf { it in FishAudioTtsModels.supported }
-                                ?: FishAudioTtsModels.S2_1_PRO_FREE
+                            val fishModelId = VoiceGenerationPolicy.resolveFishModelId(
+                                settingsRepository.currentAppSettings.fishAudioTtsModelId
+                            )
                             fishAudioService.synthesizePreview(
                                 apiKey = apiKey,
                                 modelId = fishModelId,
