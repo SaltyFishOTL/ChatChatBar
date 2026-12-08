@@ -83,11 +83,15 @@ internal suspend fun <T> retryVoiceAuxiliary(
 
 internal suspend fun <T> retryRejectedVoiceTts(
     onRetry: (FishAudioApiException, Int, Long) -> Unit,
+    beforeRequest: () -> Unit = {},
     request: suspend () -> T
 ): T {
     var attempt = 0
     while (true) {
         attempt++
+        // A request may have waited for a slot/backoff across a model's retirement boundary.
+        // Guard failures are terminal and must never be treated as provider rejections.
+        beforeRequest()
         try {
             return request()
         } catch (error: FishAudioApiException) {

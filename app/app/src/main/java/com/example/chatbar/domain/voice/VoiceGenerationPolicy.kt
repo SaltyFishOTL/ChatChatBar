@@ -78,9 +78,7 @@ object VoiceGenerationPolicy {
             ?.takeIf { it.fishAudioVoice != null }
 
     fun resolveFishModelId(configuredModelId: String): String =
-        configuredModelId
-            .takeIf { it in FishAudioTtsModels.supported }
-            ?: FishAudioTtsModels.S2_1_PRO_FREE
+        FishAudioTtsModels.requestModel(configuredModelId)
 
     fun requiresNarratorSelection(
         card: CharacterCard,

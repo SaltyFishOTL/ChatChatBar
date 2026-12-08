@@ -166,14 +166,11 @@ class VoiceGenerationPolicyTest {
 
     @Test
     fun `voice generation uses current supported Fish model`() {
-        assertEquals(
-            FishAudioTtsModels.S1,
-            VoiceGenerationPolicy.resolveFishModelId(FishAudioTtsModels.S1)
-        )
-        assertEquals(
-            FishAudioTtsModels.S2_1_PRO_FREE,
+        assertEquals(FishAudioTtsModels.S2_PRO,
+            VoiceGenerationPolicy.resolveFishModelId(FishAudioTtsModels.S2_PRO))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
             VoiceGenerationPolicy.resolveFishModelId("stale-model")
-        )
+        }
     }
 
     private fun narration() = CurrentVoiceSegment(

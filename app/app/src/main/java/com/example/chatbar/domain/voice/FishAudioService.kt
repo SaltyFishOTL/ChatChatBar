@@ -24,7 +24,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 class FishAudioService(
     private val storage: FishAudioStorage,
-    private val client: OkHttpClient = ProxyAwareClient.builder()
+    client: OkHttpClient = ProxyAwareClient.builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -33,6 +33,7 @@ class FishAudioService(
     private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
     private val baseUrl: String = DEFAULT_BASE_URL
 ) {
+    private val client = FishAudioTtsExecutionPolicy.protect(client)
     private val ttsSlots = Semaphore(5)
 
     suspend fun listModels(
@@ -119,6 +120,12 @@ class FishAudioService(
     private suspend fun awaitTtsResponse(request: Request): Response = retryRejectedVoiceTts(
         onRetry = { error, attempt, waitMillis ->
             android.util.Log.w("FishAudio", "TTS HTTP ${error.statusCode}; attempt $attempt/3; retry in ${waitMillis}ms")
+        },
+        beforeRequest = {
+            val model = request.header("model").orEmpty()
+            check(FishAudioTtsModels.requestModel(model) == model) {
+                "Fish Audio 请求模型与当前选择不一致；未发送语音请求。"
+            }
         }
     ) {
         // Retry explicit rejection only. A lost connection may already have incurred TTS billing.
@@ -245,6 +252,7 @@ internal object FishAudioRequestFactory {
         text: String,
         json: Json = Json { encodeDefaults = true }
     ): Request {
+        val requestModel = FishAudioTtsModels.requestModel(modelId)
         val payload = FishAudioTtsRequest(
             text = text,
             referenceId = referenceId,
@@ -258,7 +266,8 @@ internal object FishAudioRequestFactory {
             .header("Authorization", bearer(apiKey))
             .header("Content-Type", "application/json")
             .header("Accept", "audio/mpeg")
-            .header("model", modelId)
+            .header("model", requestModel)
+            .apply { FishAudioTtsExecutionPolicy.captureSelection(this, requestModel) }
             .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
             .build()
     }

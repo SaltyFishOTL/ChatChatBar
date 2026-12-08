@@ -52,7 +52,7 @@ class FishAudioRequestFactoryTest {
 
         assertEquals("/v1/tts", request.url.encodedPath)
         assertEquals("Bearer fish-key", request.header("Authorization"))
-        assertEquals(FishAudioTtsModels.S2_1_PRO_FREE, request.header("model"))
+        assertEquals(FishAudioTtsModels.S3_PRO_FREE, request.header("model"))
         assertEquals("audio/mpeg", request.header("Accept"))
         assertEquals("voice-reference", payload.referenceId)
         assertEquals("[happy]你好", payload.text)

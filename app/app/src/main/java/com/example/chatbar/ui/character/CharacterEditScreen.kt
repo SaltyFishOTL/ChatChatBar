@@ -4508,7 +4508,7 @@ private fun FishAudioVoicePickerDialog(
             }
             CbField(
                 "指定生成预览文本",
-                description = "填写后将临时生成试听音频；留空时播放原预览。每个音色本次只生成一次。"
+                description = "填写后按全局 TTS 模型临时合成（所选付费档会计费）；留空播放原样本。每个音色本次只生成一次。"
             ) {
                 CbInput(
                     generatedPreviewText,
