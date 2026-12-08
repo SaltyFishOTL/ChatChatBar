@@ -1493,7 +1493,11 @@ fun ChatScreen(
                         },
                         responding = isResponding,
                         enabled = !isArchived && isModelUsable,
-                        disabledPlaceholder = "本对话已封存",
+                        disabledPlaceholder = if (isArchived) {
+                            "本对话已封存"
+                        } else {
+                            modelConfigurationErrors.firstOrNull() ?: "模型配置不可用，请联系管理员"
+                        },
                         onImage = { chatImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                         onFull = { fullComposer = true },
                         modeAction = {
