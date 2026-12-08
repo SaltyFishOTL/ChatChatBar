@@ -1,6 +1,7 @@
 package com.example.chatbar.ui.chat
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,6 +26,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -290,6 +292,24 @@ class VoicePlaybackProgressRuntimeTest {
         assertPreserved()
     }
 
+    @Test fun slantedVerticalMotionCannotSeekPausedRecording() {
+        startA(); click("A"); await { !app.voicePlaybackController.state.value.isPlaying }
+        progress("A").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(.5f)) }
+        await { position() in 3_700L..4_300L }
+        val paused = position()
+        progress("A").performTouchInput {
+            down(Offset(width * .75f, centerY))
+            moveTo(Offset(width * .755f, centerY - 30f), 32)
+            moveTo(Offset(width * .76f, centerY - 90f), 32)
+            up()
+        }
+        assertTrue("Vertical intent must not seek paused audio", kotlin.math.abs(position() - paused) < 100)
+        assertFalse(playWhenReady()); assertPreserved()
+    }
+
+    @Test fun deniedManualStartDrainsReadyLaterBatch() = pendingAdmission("denied-later")
+    @Test fun invalidManualTargetDrainsReadyLaterBatch() = pendingAdmission("invalid-later")
+
     @Test fun pendingAutoPlaySurvivesCurrentPauseAtAdmissionGate() = pendingAdmission("pause")
     @Test fun pendingAutoPlaySurvivesCurrentResumeAtAdmissionGate() = pendingAdmission("resume")
     @Test fun pendingAutoPlayCancelledByStopAtAdmissionGate() = pendingAdmission("stop")
@@ -302,7 +322,8 @@ class VoicePlaybackProgressRuntimeTest {
     /** B is complete but blocked in actual repository admission, not already in Media3's queue. */
     private fun pendingAdmission(action: String) = runBlocking<Unit> {
         val coordinator = app.fishAudioGenerationCoordinator
-        val c = if (action == "switch") voice("C", 4_000, 4_000, 2).also {
+        val withLater = action.endsWith("-later")
+        val c = if (action == "switch" || withLater) voice("C", 4_000, 4_000, 2).also {
             app.voiceMessageRepository.save(it)
         } else null
         val expectedRows = app.voiceMessageRepository.listForMessage(session.id, message.id)
@@ -328,6 +349,8 @@ class VoicePlaybackProgressRuntimeTest {
             val generation = (privateField(coordinator, "foregroundGeneration") as AtomicLong).get()
             assertEquals(session.id, privateField(coordinator, "foregroundSessionId"))
             invokeCoordinatorSuspend("registerAutoPlay", batch, session.id, message.orderKey, generation)
+            val laterBatch = "$batch-later"
+            if (withLater) invokeCoordinatorSuspend("registerAutoPlay", laterBatch, session.id, message.orderKey + 1, generation)
             val timelineGate = privateField(app.chatRepository, "messageAppendMutex") as Mutex
             val voiceMutex = privateField(app.voiceMessageRepository, "mutex") as Mutex
             val autoMutex = privateField(coordinator, "autoPlayMutex") as Mutex
@@ -344,13 +367,16 @@ class VoicePlaybackProgressRuntimeTest {
                     await { autoMutex.isLocked && voiceMutex.isLocked &&
                         (pending[batch] == null || privateField(pending[batch]!!, "terminal") == true) }
                     assertFalse(app.voicePlaybackController.state.value.queueVoiceIds.contains(b.id))
+                    val laterFinish = if (withLater) async(start = CoroutineStart.UNDISPATCHED) {
+                        invokeCoordinatorSuspend("finishAutoPlay", laterBatch, listOf(c!!))
+                    } else null
                     val oldRequest = (privateField(coordinator, "playbackRequest") as AtomicLong).get()
                     val manual = when (action) {
                         "stop" -> { withContext(Dispatchers.Main) { coordinator.stopPlayback() }; null }
                         "switch" -> withContext(Dispatchers.Main) { coordinator.playFrom(c!!, listOf(c)) }
                         "leave" -> { compose.runOnIdle { visible = false }; null }
-                        "denied" -> withContext(Dispatchers.Main) { coordinator.playFrom(a, listOf(a)) { false } }
-                        "invalid" -> withContext(Dispatchers.Main) {
+                        "denied", "denied-later" -> withContext(Dispatchers.Main) { coordinator.playFrom(a, listOf(a)) { false } }
+                        "invalid", "invalid-later" -> withContext(Dispatchers.Main) {
                             val invalid = a.copy(audioPath=b.audioPath)
                             coordinator.playFrom(invalid, listOf(invalid))
                         }
@@ -359,7 +385,7 @@ class VoicePlaybackProgressRuntimeTest {
                     await { (privateField(coordinator, "playbackRequest") as AtomicLong).get() > oldRequest }
                     println("VP01_ADMISSION_GATE action=$action pending=${pending.containsKey(batch)} queued=${app.voicePlaybackController.state.value.queueVoiceIds}")
                     timelineGate.unlock(); gateHeld = false
-                    withTimeout(15_000) { finish.await(); manual?.join() }
+                    withTimeout(15_000) { finish.await(); laterFinish?.await(); manual?.join() }
                     withTimeout(15_000) { while (autoMutex.withLock { pending.containsKey(batch) }) delay(10) }
                     if (action == "denied" || action == "invalid") {
                         val later = "synthetic-later-${UUID.randomUUID()}"
@@ -390,6 +416,14 @@ class VoicePlaybackProgressRuntimeTest {
                         if (action == "stop" || action == "leave") assertNull(app.voicePlaybackController.state.value.currentVoiceId)
                         if (action == "stale") assertTrue(app.voicePlaybackController.state.value.isPaused)
                         if (action == "denied" || action == "invalid") assertEquals(a.id, app.voicePlaybackController.state.value.currentVoiceId)
+                        if (withLater) {
+                            assertEquals("Ready C must be drained after discarding interrupted B", listOf(a.id, c!!.id),
+                                app.voicePlaybackController.state.value.queueVoiceIds)
+                            assertFalse(pending.containsKey(laterBatch))
+                            withContext(Dispatchers.Main) { player.seekTo(7_700) }
+                            await { app.voicePlaybackController.state.value.currentVoiceId == c.id &&
+                                app.voicePlaybackController.state.value.isPlaying }
+                        }
                     }
                 } finally {
                     if (gateHeld) timelineGate.unlock()

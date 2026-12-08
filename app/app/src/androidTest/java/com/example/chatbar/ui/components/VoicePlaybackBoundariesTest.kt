@@ -1,6 +1,15 @@
 package com.example.chatbar.ui.components
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
@@ -33,6 +42,51 @@ class VoicePlaybackBoundariesTest {
             sourceText = "Synthetic", taggedText = "Synthetic", characterId = "synthetic", characterName = "Synthetic",
             voice = FishAudioVoiceBinding("synthetic", "Synthetic"), fishModelId = "synthetic", audioPath = file.path,
             durationMs = 1_000, byteLength = file.length(), createdAt = 1, updatedAt = 1)
+    }
+
+    @Test fun slantedVerticalMotionScrollsParentWithoutSeeking() {
+        lateinit var scroll: ScrollState
+        val seeks = mutableListOf<Long>()
+        compose.setContent { ChatBarTheme {
+            scroll = rememberScrollState()
+            Column(Modifier.height(200.dp).verticalScroll(scroll)) {
+                Spacer(Modifier.height(40.dp))
+                VoicePlaybackProgress(4_000, 8_000, true, "Synthetic progress", { seeks += it },
+                    Modifier.fillMaxWidth().testTag("progress"))
+                Spacer(Modifier.height(600.dp))
+            }
+        } }
+        compose.onNodeWithTag("progress").performTouchInput {
+            down(Offset(width * .75f, centerY))
+            moveTo(Offset(width * .755f, centerY - 30f), 32)
+            moveTo(Offset(width * .76f, centerY - 90f), 32)
+            up()
+        }
+        compose.runOnIdle {
+            assertTrue("Vertical swipe must reach scroll parent", scroll.value > 0)
+            assertTrue("Vertical swipe must never seek", seeks.isEmpty())
+        }
+    }
+
+    @Test fun tapAndHorizontalDragStillSeekWithoutScrollingParent() {
+        lateinit var scroll: ScrollState
+        val seeks = mutableListOf<Long>()
+        compose.setContent { ChatBarTheme {
+            scroll = rememberScrollState()
+            Column(Modifier.height(200.dp).verticalScroll(scroll)) {
+                VoicePlaybackProgress(4_000, 10_000, true, "Synthetic progress", { seeks += it },
+                    Modifier.fillMaxWidth().testTag("progress"))
+                Spacer(Modifier.height(600.dp))
+            }
+        } }
+        val progress = compose.onNodeWithTag("progress")
+        progress.performTouchInput { click(Offset(width * .7f, centerY)) }
+        compose.runOnIdle { assertEquals(1, seeks.size); assertTrue(seeks.single() in 6_900L..7_100L) }
+        progress.performTouchInput { swipe(Offset(width * .2f, centerY), Offset(width * .8f, centerY), 300) }
+        compose.runOnIdle {
+            assertEquals(2, seeks.size); assertTrue(seeks.last() in 7_900L..8_100L)
+            assertEquals(0, scroll.value)
+        }
     }
 
     @Test fun screenshotSelectionSelectsVoiceInsteadOfStartingPlayback() {
