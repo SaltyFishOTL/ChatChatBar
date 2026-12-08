@@ -21,7 +21,10 @@ class NovelAiHistoryFilterPolicyTest {
             entry("weighted", 1, listOf("e"), base = "1.5::{abcdefghijklmnopqrst}::")
         )
         val images = NovelAiHistoryFilterPolicy.filter(entries, "", null, timeZone)
-        val albums = foldHistoryImages(images, com.example.chatbar.domain.image.NovelAiHistoryFoldType.BASE)
+        val type = com.example.chatbar.domain.image.NovelAiHistoryFoldType.BASE
+        val folding = com.example.chatbar.domain.image.NovelAiHistoryFolding
+        val fingerprints = entries.associate { it.id to folding.fingerprint(folding.key(it, type)) }
+        val albums = foldHistoryImages(images, type, fingerprints)
         assertEquals(listOf(listOf("a", "b", "c", "e"), listOf("d")),
             albums.map { album -> album.images.map { it.image.path } })
     }

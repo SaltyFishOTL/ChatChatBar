@@ -9,31 +9,33 @@ data class StructuredToFreeformTransition(
 )
 
 object StructuredCharacterFreeformConverter {
-    fun createTransition(characters: List<CharacterInfo>): StructuredToFreeformTransition? =
-        convert(characters).takeIf { it.isNotBlank() }?.let {
+    fun createTransition(
+        characters: List<CharacterInfo>,
+        mergeCharacterInfo: Boolean = false
+    ): StructuredToFreeformTransition? =
+        convert(characters, mergeCharacterInfo).takeIf { it.isNotBlank() }?.let {
             StructuredToFreeformTransition(
                 targetMode = CharacterEditMode.FREEFORM,
                 freeformCharacterText = it
             )
         }
 
-    fun convert(characters: List<CharacterInfo>): String =
-        characters.mapNotNull(::convertCharacter).joinToString("\n\n")
+    fun convert(characters: List<CharacterInfo>, mergeCharacterInfo: Boolean = false): String =
+        characters.mapNotNull { convertCharacter(it, mergeCharacterInfo) }.joinToString("\n\n")
 
-    fun hasConvertibleContent(characters: List<CharacterInfo>): Boolean =
-        createTransition(characters) != null
+    fun hasConvertibleContent(characters: List<CharacterInfo>, mergeCharacterInfo: Boolean = false): Boolean =
+        createTransition(characters, mergeCharacterInfo) != null
 
-    private fun convertCharacter(character: CharacterInfo): String? {
+    private fun convertCharacter(character: CharacterInfo, mergeCharacterInfo: Boolean): String? {
         val sections = buildList {
             addSection("角色名称", character.name)
-            addSection("简介", character.profile)
-            addSection("外貌", character.appearance)
-            addSection("服装", character.clothing)
-            addSection("能力", character.abilities)
-            addSection("习惯与爱好", character.habits)
-            addSection("背景经历", character.background)
-            addSection("人际关系", character.relationships)
-            addSection("语气与口癖", character.speakingStyle)
+            if (mergeCharacterInfo) {
+                addSection("角色信息", character.unifiedInfo)
+            } else {
+                CharacterUnifiedInfoPolicy.sections(character).forEach { (title, value) ->
+                    addSection(title, value)
+                }
+            }
         }
         return sections.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
     }

@@ -13,7 +13,8 @@ enum class CharacterTextSection(val label: String) {
     BACKGROUND("背景经历"),
     RELATIONSHIPS("人际关系"),
     SPEAKING_STYLE("语气与口癖"),
-    IMAGE_PROMPT("角色 Prompt")
+    IMAGE_PROMPT("角色 Prompt"),
+    UNIFIED_INFO("角色信息")
 }
 
 data class CharacterSectionSelection(
@@ -45,7 +46,9 @@ object CharacterSectionImportPolicy {
         CharacterTextSection.SPEAKING_STYLE
     )
 
-    val transferableSections: Set<CharacterTextSection> = CharacterTextSection.entries.toSet()
+    fun transferableSections(mergeCharacterInfo: Boolean): Set<CharacterTextSection> =
+        if (mergeCharacterInfo) setOf(CharacterTextSection.UNIFIED_INFO, CharacterTextSection.IMAGE_PROMPT)
+        else worldBookSections + CharacterTextSection.IMAGE_PROMPT
 
     fun sectionValue(character: CharacterInfo, section: CharacterTextSection): String = when (section) {
         CharacterTextSection.PROFILE -> character.profile
@@ -57,11 +60,13 @@ object CharacterSectionImportPolicy {
         CharacterTextSection.RELATIONSHIPS -> character.relationships
         CharacterTextSection.SPEAKING_STYLE -> character.speakingStyle
         CharacterTextSection.IMAGE_PROMPT -> character.imagePrompt
+        CharacterTextSection.UNIFIED_INFO -> character.unifiedInfo
     }
 
     fun importIntoWorldBook(
         currentEntries: List<WorldBookEntry>,
-        sourceCharacters: List<CharacterInfo>
+        sourceCharacters: List<CharacterInfo>,
+        mergeCharacterInfo: Boolean = false
     ): WorldBookCharacterImportResult {
         val result = currentEntries.toMutableList()
         var created = 0
@@ -71,7 +76,7 @@ object CharacterSectionImportPolicy {
             .distinctBy { NamePolicy.normalize(it.name).lowercase() }
             .forEach { source ->
                 val normalizedName = NamePolicy.normalize(source.name)
-                val content = StructuredCharacterFreeformConverter.convert(listOf(source))
+                val content = StructuredCharacterFreeformConverter.convert(listOf(source), mergeCharacterInfo)
                 val existingIndex = result.indexOfFirst { entry -> NamePolicy.isSame(entry.name, normalizedName) }
                 if (existingIndex >= 0) {
                     result[existingIndex] = result[existingIndex].copy(content = content)
@@ -91,7 +96,9 @@ object CharacterSectionImportPolicy {
         characterIds: Set<String>
     ): CharacterCard = card.copy(
         characters = card.characters.map { character ->
-            if (character.id !in characterIds) character else character.copy(
+            if (character.id !in characterIds) character
+            else if (card.usesUnifiedCharacterInfo) character.copy(unifiedInfo = "")
+            else character.copy(
                 appearance = "",
                 clothing = "",
                 abilities = "",
@@ -106,7 +113,8 @@ object CharacterSectionImportPolicy {
     fun importIntoCharacterCard(
         currentCharacters: List<CharacterInfo>,
         sourceCharacters: List<CharacterInfo>,
-        selections: List<CharacterSectionSelection>
+        selections: List<CharacterSectionSelection>,
+        mergeCharacterInfo: Boolean = false
     ): CharacterCardCharacterImportResult {
         val result = currentCharacters.toMutableList()
         val sourceById = sourceCharacters.associateBy(CharacterInfo::id)
@@ -119,10 +127,10 @@ object CharacterSectionImportPolicy {
             val normalizedName = NamePolicy.normalize(source.name)
             val existingIndex = result.indexOfFirst { target -> NamePolicy.isSame(target.name, normalizedName) }
             if (existingIndex >= 0) {
-                result[existingIndex] = copySelectedSections(result[existingIndex], source, selection.sections)
+                result[existingIndex] = copySelectedSections(result[existingIndex], source, selection.sections, mergeCharacterInfo)
                 updated += 1
             } else {
-                result += copySelectedSections(CharacterInfo.create(normalizedName), source, selection.sections)
+                result += copySelectedSections(CharacterInfo.create(normalizedName), source, selection.sections, mergeCharacterInfo)
                 created += 1
             }
         }
@@ -130,6 +138,26 @@ object CharacterSectionImportPolicy {
     }
 
     private fun copySelectedSections(
+        target: CharacterInfo,
+        source: CharacterInfo,
+        sections: Set<CharacterTextSection>,
+        mergeCharacterInfo: Boolean
+    ): CharacterInfo {
+        val imported = copySelectedFields(target, source, sections)
+        val unified = source.unifiedInfo.takeIf {
+            CharacterTextSection.UNIFIED_INFO in sections && it.isNotBlank()
+        }
+        if (unified != null) {
+            return if (mergeCharacterInfo) imported.copy(unifiedInfo = unified)
+            else imported.copy(profile = unified, unifiedInfo = unified)
+        }
+        if (!mergeCharacterInfo) return imported
+        val selectedFields = copySelectedFields(CharacterInfo(id = "", name = ""), source, sections)
+        val text = CharacterUnifiedInfoPolicy.composeFromSections(selectedFields)
+        return imported.copy(unifiedInfo = CharacterUnifiedInfoPolicy.append(target.unifiedInfo, text))
+    }
+
+    private fun copySelectedFields(
         target: CharacterInfo,
         source: CharacterInfo,
         sections: Set<CharacterTextSection>

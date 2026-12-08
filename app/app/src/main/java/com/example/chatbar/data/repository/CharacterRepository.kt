@@ -17,6 +17,7 @@ class CharacterRepository(private val storage: JsonFileStorage) {
 
     private val _characters = MutableStateFlow<List<CharacterCard>>(emptyList())
     val characters: Flow<List<CharacterCard>> = _characters.asStateFlow()
+    internal val cachedCharacters: List<CharacterCard> get() = _characters.value
 
     private var initialized = false
 

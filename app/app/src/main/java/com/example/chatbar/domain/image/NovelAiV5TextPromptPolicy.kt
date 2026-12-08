@@ -6,10 +6,8 @@ import com.example.chatbar.domain.prompt.PromptTemplates
 internal object NovelAiV5TextPromptPolicy {
     // Match ECMAScript whitespace without Android's unsupported UNICODE_CHARACTER_CLASS flag.
     private const val WHITESPACE = "\\t\\n\\u000B\\f\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF"
-    private val whitespace = Regex("[$WHITESPACE]")
     private val explicitTextBlock = Regex("(?:^|[$WHITESPACE,.:\\[\\]{}、。])text:(?!:)", RegexOption.IGNORE_CASE)
     private val cjk = Regex("[\\u3000-\\u303F\\u3040-\\u309F\\u30A0-\\u30FF\\uFF00-\\uFF9F\\u4E00-\\u9FAF\\u3400-\\u4DBF]")
-    private val letterOrNumber = Regex("[\\p{L}\\p{N}]")
     private val closingQuotes = mapOf(
         '"' to '"',
         '“' to '”',
@@ -94,31 +92,25 @@ internal object NovelAiV5TextPromptPolicy {
         return source.length
     }
 
-    private fun quotedTexts(source: String): List<String> {
+    internal fun quotedTexts(source: String): List<String> {
+        val lastClosing = HashMap<Char, Int>(5)
+        source.forEachIndexed { index, char ->
+            if (char in closingQuotes.values && isClosingQuote(source, index, char)) lastClosing[char] = index
+        }
         val result = mutableListOf<String>()
         var index = 0
         while (index < source.length) {
             val opener = source[index]
             val closer = closingQuotes[opener]
             val previous = source.getOrNull(index - 1)
-            if (closer == null || opener == '\'' && previous != null &&
+            if (closer == null || (lastClosing[closer] ?: -1) <= index || opener == '\'' && previous != null &&
                 !previous.isJsWhitespace() && previous != ',' && previous != '.'
             ) {
                 index += 1
                 continue
             }
-            val singleQuote = closer == '\'' || closer == '’'
             var closingIndex = index + 1
-            while (closingIndex < source.length) {
-                val followedByLetterOrNumber = source.getOrNull(closingIndex + 1)
-                    ?.let { letterOrNumber.matches(it.toString()) } == true
-                if (source[closingIndex] == closer && !(singleQuote && followedByLetterOrNumber)) break
-                closingIndex += 1
-            }
-            if (closingIndex >= source.length) {
-                index += 1
-                continue
-            }
+            while (!isClosingQuote(source, closingIndex, closer)) closingIndex++
             source.substring(index + 1, closingIndex).trim { it.isJsWhitespace() }
                 .takeIf(String::isNotEmpty)?.let(result::add)
             index = closingIndex + 1
@@ -126,5 +118,17 @@ internal object NovelAiV5TextPromptPolicy {
         return result
     }
 
-    private fun Char.isJsWhitespace(): Boolean = whitespace.matches(toString())
+    private fun isClosingQuote(source: String, index: Int, closer: Char): Boolean {
+        if (source[index] != closer) return false
+        if (closer != '\'' && closer != '’') return true
+        val next = source.getOrNull(index + 1) ?: return true
+        val category = Character.getType(next)
+        return !next.isLetterOrDigit() && category != Character.LETTER_NUMBER.toInt() &&
+            category != Character.OTHER_NUMBER.toInt()
+    }
+
+    private fun Char.isJsWhitespace(): Boolean =
+        this in '\t'..'\r' || this == ' ' || this == '\u00A0' || this == '\u1680' ||
+            this in '\u2000'..'\u200A' || this in '\u2028'..'\u2029' ||
+            this == '\u202F' || this == '\u205F' || this == '\u3000' || this == '\uFEFF'
 }

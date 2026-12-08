@@ -80,6 +80,33 @@ class JsonFileStorageSafetyTest {
     }
 
     @Test
+    fun verifiedSingletonWritesSkipDecodeUntilTheFileChanges() = runTest {
+        val dir = temp.newFolder()
+        val storage = storage(dir)
+        var decoded = 0
+        val serializer = object : KSerializer<String> by String.serializer() {
+            override fun deserialize(decoder: Decoder): String {
+                decoded++
+                return decoder.decodeString()
+            }
+        }
+        val file = File(dir, "entities/novelai_studio_draft.json").apply {
+            parentFile!!.mkdirs()
+            writeText("\"original\"")
+        }
+        assertEquals("original", storage.loadSingleton("novelai_studio_draft", serializer))
+        storage.saveSingleton("novelai_studio_draft", "first", serializer)
+        storage.saveSingleton("novelai_studio_draft", "second", serializer)
+        assertEquals(1, decoded)
+        file.writeText("\"incomplete")
+        expectFailure<JsonFileStorage.SingletonReadException> {
+            storage.saveSingleton("novelai_studio_draft", "replacement", serializer)
+        }
+        assertEquals("\"incomplete", file.readText())
+        assertTrue(storage.singletonReadFailures.value.getValue("novelai_studio_draft").corrupt)
+    }
+
+    @Test
     fun unreadablePathIsAnIoFailureAndSuccessfulRetryClearsError() = runTest {
         val dir = temp.newFolder()
         val path = File(dir, "entities/settings.json")

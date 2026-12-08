@@ -139,6 +139,7 @@ class CharacterCardTransferService(
             PackagedCharacter(
                 name = character.name,
                 profile = character.profile,
+                unifiedInfo = character.unifiedInfo,
                 appearance = character.appearance,
                 appearanceImageResourceId = packageImage(
                     character.appearanceImage,
@@ -169,6 +170,7 @@ class CharacterCardTransferService(
                     packageImage(path, "chat-background-$index", "聊天背景图 ${index + 1}")
                 },
                 editMode = card.editMode,
+                mergeCharacterInfo = card.mergeCharacterInfo,
                 basicSetting = card.basicSetting,
                 freeformCharacterText = card.freeformCharacterText,
                 defaultImagePrompt = card.defaultImagePrompt,
@@ -256,6 +258,7 @@ class CharacterCardTransferService(
                             id = UUID.randomUUID().toString(),
                             name = character.name,
                             profile = character.profile,
+                            unifiedInfo = character.unifiedInfo,
                             appearance = character.appearance,
                             appearanceImage = character.appearanceImageResourceId?.let(imagePathMap::getValue),
                             clothing = character.clothing,
@@ -276,6 +279,7 @@ class CharacterCardTransferService(
                 chatBackground = card.chatBackgroundResourceId?.let(imagePathMap::getValue),
                 chatBackgroundImages = card.chatBackgroundImageResourceIds.map(imagePathMap::getValue).distinct(),
                 editMode = card.editMode,
+                mergeCharacterInfo = card.mergeCharacterInfo,
                 basicSetting = card.basicSetting,
                 freeformCharacterText = card.freeformCharacterText,
                 defaultImagePrompt = card.defaultImagePrompt,

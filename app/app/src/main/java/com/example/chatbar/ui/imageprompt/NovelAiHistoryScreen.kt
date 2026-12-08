@@ -44,7 +44,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,11 +78,11 @@ import com.example.chatbar.domain.image.NovelAiHistoryFoldType
 import com.example.chatbar.domain.image.NovelAiImageUseTarget
 import com.example.chatbar.domain.image.hasMissingHistorySource
 import com.example.chatbar.domain.image.recordedImageGuidance
-import com.example.chatbar.domain.image.requiresImageGuidanceReuseWarning
 import com.example.chatbar.domain.image.originalOmitted
 import com.example.chatbar.ui.components.ImagePreviewDialog
 import com.example.chatbar.ui.components.ImagePreviewItem
-import com.example.chatbar.ui.components.createChatImageLoader
+import com.example.chatbar.data.repository.NovelAiHistorySummary
+import coil.ImageLoader
 import com.example.chatbar.ui.kit.AppIcons
 import com.example.chatbar.ui.kit.ButtonVariant
 import com.example.chatbar.ui.kit.CbButton
@@ -109,7 +108,7 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 
 private data class PendingHistoryApply(
-    val entry: NovelAiGenerationHistoryEntry,
+    val entry: NovelAiHistorySummary,
     val image: NovelAiGenerationHistoryImage,
     val mode: NovelAiHistoryApplyMode
 )
@@ -125,11 +124,14 @@ fun NovelAiHistoryScreen(
     var showFolding by remember { mutableStateOf(false) }
     var selectedKey by remember { mutableStateOf<String?>(null) }
     var fullPreviewIndex by remember { mutableStateOf<Int?>(null) }
-    var pendingDelete by remember { mutableStateOf<NovelAiGenerationHistoryEntry?>(null) }
+    var pendingDelete by remember { mutableStateOf<NovelAiHistorySummary?>(null) }
     var useAsItem by remember { mutableStateOf<NovelAiHistoryImageItem?>(null) }
     var pendingApply by remember { mutableStateOf<PendingHistoryApply?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val thumbnailLoader = com.example.chatbar.ChatBarApp.instance.studioImageLoader
+    val albumCovers = remember(state.albums) { state.albums.map { it.cover } }
+    val albumsByKey = remember(state.albums) { state.albums.associateBy { it.key } }
     val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -318,13 +320,15 @@ fun NovelAiHistoryScreen(
             )
         }
         when {
+            state.filtering && state.albums.isEmpty() -> HistoryEmptyState("正在读取历史图片…")
             state.entries.isEmpty() -> HistoryEmptyState("暂无历史图片")
             state.filteredImages.isEmpty() -> HistoryEmptyState("没有符合筛选条件的图片")
             else -> key(state.parents.size, state.level.scope) { NovelAiHistoryGallery(
-                items = state.albums.map { it.cover },
+                items = albumCovers,
+                imageLoader = thumbnailLoader,
                 albums = state.albums,
                 onSelect = { item ->
-                    val album = state.albums.first { it.key == item.key }
+                    val album = albumsByKey.getValue(item.key)
                     when {
                         state.selectionMode -> viewModel.selectAlbum(album, longPress = false)
                         album.images.size > 1 -> {
@@ -336,7 +340,7 @@ fun NovelAiHistoryScreen(
                 },
                 onLongSelect = { item ->
                     searchExpanded = false
-                    viewModel.selectAlbum(state.albums.first { it.key == item.key }, longPress = true)
+                    viewModel.selectAlbum(albumsByKey.getValue(item.key), longPress = true)
                 },
                 selectionMode = state.selectionMode,
                 selectedKeys = state.selectedImageKeys,
@@ -489,8 +493,10 @@ fun NovelAiHistoryScreen(
             onDismiss = { selectedKey = null },
             onCurrentChanged = { item -> selectedKey = item.key },
             onOpenImage = { index -> fullPreviewIndex = index },
+            loadEntry = viewModel::loadDetail,
+            historyRevision = state.historyRevision,
             onApply = { entry, image, mode ->
-                if (entry.recipe.requiresImageGuidanceReuseWarning(mode)) {
+                if (entry.hasMissingHistorySource && mode != NovelAiHistoryApplyMode.FULL) {
                     pendingApply = PendingHistoryApply(entry, image, mode)
                 } else {
                     viewModel.apply(entry, image, mode)
@@ -599,14 +605,14 @@ internal fun NovelAiHistoryGallery(
     bottomContentPadding: androidx.compose.ui.unit.Dp = ChatBarSpacing.sm,
     modifier: Modifier = Modifier,
     albums: List<NovelAiHistoryAlbum> = emptyList(),
-    rangeAnchorKey: String? = null
+    rangeAnchorKey: String? = null,
+    imageLoader: ImageLoader? = null
 ) {
-    val context = LocalContext.current
-    val thumbnailLoader = remember(context) { createChatImageLoader(context) }
-    DisposableEffect(thumbnailLoader) {
-        onDispose { thumbnailLoader.shutdown() }
-    }
+    val thumbnailLoader = imageLoader ?: com.example.chatbar.ChatBarApp.instance.studioImageLoader
     val albumsByKey = remember(albums) { albums.associateBy { it.key } }
+    val selectionOrder = remember(selectedKeys) {
+        selectedKeys.mapIndexed { index, key -> key to index + 1 }.toMap()
+    }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 104.dp),
         modifier = modifier.fillMaxSize(),
@@ -622,7 +628,9 @@ internal fun NovelAiHistoryGallery(
         itemsIndexed(items, key = { _, item -> item.key }) { index, item ->
             val album = albumsByKey[item.key]
             val count = album?.images?.size ?: 1
-            val fullySelected = album?.images?.all { it.key in selectedKeys } ?: (item.key in selectedKeys)
+            val selectedCount = album?.images?.count { it.key in selectionOrder }
+                ?: if (item.key in selectionOrder) 1 else 0
+            val fullySelected = selectedCount == count
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -675,8 +683,7 @@ internal fun NovelAiHistoryGallery(
                             style = ChatBarTheme.typography.caption
                         )
                     }
-                    val selectedCount = album?.images?.count { it.key in selectedKeys } ?: if (item.key in selectedKeys) 1 else 0
-                    val selectionIndex = selectedKeys.indexOf(item.key).takeIf { it >= 0 }?.plus(1)
+                    val selectionIndex = selectionOrder[item.key]
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -864,7 +871,7 @@ private fun HoldToConfirmDeleteButton(
 
 @Composable
 private fun HistoryDateFilterDialog(
-    entries: List<NovelAiGenerationHistoryEntry>,
+    entries: List<NovelAiHistorySummary>,
     current: NovelAiHistoryDateFilter?,
     onDismiss: () -> Unit,
     onClear: () -> Unit,
@@ -952,13 +959,27 @@ internal fun HistoryDetailDialog(
     onDismiss: () -> Unit,
     onCurrentChanged: (NovelAiHistoryImageItem) -> Unit,
     onOpenImage: (Int) -> Unit,
-    onApply: (NovelAiGenerationHistoryEntry, NovelAiGenerationHistoryImage, NovelAiHistoryApplyMode) -> Unit,
+    loadEntry: suspend (String) -> NovelAiGenerationHistoryEntry?,
+    historyRevision: Long = 0,
+    onApply: (NovelAiHistorySummary, NovelAiGenerationHistoryImage, NovelAiHistoryApplyMode) -> Unit,
     onUseAs: (NovelAiHistoryImageItem) -> Unit,
-    onDeleteBatch: (NovelAiGenerationHistoryEntry) -> Unit
+    onDeleteBatch: (NovelAiHistorySummary) -> Unit
 ) {
     val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(items.indices)) { items.size }
     val currentIndex = pagerState.currentPage.coerceIn(items.indices)
     val current = items[currentIndex]
+    var detail by remember(current.entry, historyRevision) { mutableStateOf<NovelAiGenerationHistoryEntry?>(null) }
+    var detailError by remember(current.entry, historyRevision) { mutableStateOf<String?>(null) }
+    LaunchedEffect(current.entry, historyRevision) {
+        try {
+            detail = loadEntry(current.entry.id)
+            if (detail == null) detailError = "历史记录已删除"
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            detailError = "读取生成参数失败：${error.message}"
+        }
+    }
 
     LaunchedEffect(pagerState.currentPage, items) {
         items.getOrNull(pagerState.currentPage)?.let(onCurrentChanged)
@@ -997,21 +1018,22 @@ internal fun HistoryDetailDialog(
                     color = ChatBarTheme.colors.mutedForeground,
                     style = ChatBarTheme.typography.caption
                 )
-                val fullReproductionAvailable = !current.entry.recipe.recordedImageGuidance.hasMissingHistorySource()
+                val fullReproductionAvailable = !current.entry.hasMissingHistorySource
+                val actionsEnabled = !busy && detail != null
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     NovelAiImageAction(
                         AppIcons.Restore,
                         if (fullReproductionAvailable) "完整复现" else "缺少来源",
                         "完整复现",
-                        !busy && fullReproductionAvailable,
+                        actionsEnabled && fullReproductionAvailable,
                         Modifier.weight(1f)
                     ) {
                         onApply(current.entry, current.image, NovelAiHistoryApplyMode.FULL)
                     }
-                    NovelAiImageAction(AppIcons.Tune, "复用", "复用设置并使用新 Seed", !busy, Modifier.weight(1f)) {
+                    NovelAiImageAction(AppIcons.Tune, "复用", "复用设置并使用新 Seed", actionsEnabled, Modifier.weight(1f)) {
                         onApply(current.entry, current.image, NovelAiHistoryApplyMode.NEW_SEED)
                     }
-                    NovelAiImageAction(AppIcons.Seed, "Seed", "仅复用 Seed", !busy, Modifier.weight(1f)) {
+                    NovelAiImageAction(AppIcons.Seed, "Seed", "仅复用 Seed", actionsEnabled, Modifier.weight(1f)) {
                         onApply(current.entry, current.image, NovelAiHistoryApplyMode.SEED_ONLY)
                     }
                     NovelAiImageAction(AppIcons.AddPhotoAlternate, "用作", "用作图像引导", !busy && !current.image.originalOmitted, Modifier.weight(1f)) {
@@ -1020,7 +1042,11 @@ internal fun HistoryDetailDialog(
                 }
                 CbDivider(Modifier.padding(vertical = ChatBarSpacing.sm))
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 320.dp)) {
-                    item { HistoryDetailContent(current, onDeleteBatch) }
+                    item {
+                        val record = detail
+                        if (record == null) CbText(detailError ?: "正在读取生成参数…")
+                        else HistoryDetailContent(current, record.recipe, onDeleteBatch)
+                    }
                 }
             }
         }
@@ -1030,9 +1056,9 @@ internal fun HistoryDetailDialog(
 @Composable
 private fun HistoryDetailContent(
     item: NovelAiHistoryImageItem,
-    onDeleteBatch: (NovelAiGenerationHistoryEntry) -> Unit
+    recipe: com.example.chatbar.domain.image.NovelAiGenerationRecipe,
+    onDeleteBatch: (NovelAiHistorySummary) -> Unit
 ) {
-    val recipe = item.entry.recipe
     val settings = recipe.settings
     val size = settings.imageSize()
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

@@ -856,7 +856,9 @@ class WorldBookEditViewModel(
         val source = _availableCharacterCards.value.firstOrNull { it.id == sourceCardId } ?: return null
         val selected = source.characters.filter { it.id in characterIds }
         if (selected.isEmpty()) return null
-        val result = CharacterSectionImportPolicy.importIntoWorldBook(entries.toList(), selected)
+        val result = CharacterSectionImportPolicy.importIntoWorldBook(
+            entries.toList(), selected, source.usesUnifiedCharacterInfo
+        )
         entries.clear()
         entries.addAll(result.entries)
         scheduleDraftSave()

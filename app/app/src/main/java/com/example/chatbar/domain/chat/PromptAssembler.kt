@@ -378,6 +378,11 @@ class PromptAssembler {
         val characterText = (when (card.editMode) {
             CharacterEditMode.FREEFORM -> card.freeformCharacterText.trim()
             CharacterEditMode.STRUCTURED -> card.characters.mapNotNull { character ->
+                if (card.usesUnifiedCharacterInfo) {
+                    return@mapNotNull character.unifiedInfo.trim().takeIf(String::isNotBlank)?.let {
+                        "角色名称: ${character.name.trim()}\n$it"
+                    }
+                }
                 buildList {
                     character.name.trim().takeIf { it.isNotEmpty() }?.let { add("角色名称: $it") }
                     character.profile.trim().takeIf { it.isNotEmpty() }?.let { add("简介: $it") }

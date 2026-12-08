@@ -77,6 +77,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import coil.ImageLoader
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
+import java.io.File
 import kotlin.math.roundToInt
 import com.example.chatbar.data.local.entity.NovelAiPromptTranslationConsent
 import com.example.chatbar.domain.card.SharedImageDestination
@@ -86,6 +91,7 @@ import com.example.chatbar.domain.image.NovelAiCharacterPromptDraft
 import com.example.chatbar.domain.image.NovelAiGenerationSettings
 import com.example.chatbar.domain.image.NovelAiGenerationAction
 import com.example.chatbar.domain.image.NovelAiStudioDraft
+import com.example.chatbar.domain.image.LARGE_PROMPT_TEXT_THRESHOLD
 import com.example.chatbar.domain.image.NovelAiGenerationChargeKind
 import com.example.chatbar.domain.image.NovelAiHistoryApplyMode
 import com.example.chatbar.domain.image.NovelAiImageModel
@@ -102,7 +108,6 @@ import com.example.chatbar.domain.image.NovelAiStudioPngMetadata
 import com.example.chatbar.domain.image.NovelAiTagCompletion
 import com.example.chatbar.domain.image.NovelAiPromptAnnotation
 import com.example.chatbar.domain.image.NovelAiPromptWrapPolicy
-import com.example.chatbar.domain.image.requiresImageGuidanceReuseWarning
 import com.example.chatbar.ui.kit.AppIcons
 import com.example.chatbar.ui.components.ImageMosaicEditor
 import com.example.chatbar.ui.components.ImagePreviewDialog
@@ -386,7 +391,7 @@ fun ImagePromptToolScreen(
             onSelectRecent = viewModel::selectRecentImage,
             onApplyRecent = { mode ->
                 val selected = state.selectedRecentHistoryItem
-                if (selected != null && selected.entry.recipe.requiresImageGuidanceReuseWarning(mode)) {
+                if (selected != null && mode != NovelAiHistoryApplyMode.FULL && selected.entry.hasMissingHistorySource) {
                     pendingRecentApply = mode
                 } else {
                     viewModel.applySelectedRecentHistory(mode)
@@ -415,36 +420,36 @@ fun ImagePromptToolScreen(
                 CbButton("关闭", viewModel::clearHistoryUndo, variant = ButtonVariant.Ghost, size = ButtonSize.Sm)
             }
         }
+        val editorRevision by androidx.compose.runtime.rememberUpdatedState(state.promptEditorRevision)
+        val openPromptEditor = remember(viewModel) {
+            { title: String, value: TextFieldValue, field: NovelAiPromptFieldKey?, naturalLanguage: Boolean,
+                onApply: (TextFieldValue) -> Unit ->
+                activeTagEditTarget = null
+                viewModel.clearTagSuggestions()
+                fullscreenEdit = StudioFullscreenEditRequest(title, value, field, naturalLanguage, editorRevision, onApply)
+            }
+        }
+        val onTagTarget = remember { { target: StudioTagEditTarget -> activeTagEditTarget = target } }
+        val onTagEnd = remember(viewModel) {
+            { field: NovelAiPromptFieldKey ->
+                if (activeTagEditTarget?.field == field) {
+                    activeTagEditTarget = null
+                    viewModel.clearTagSuggestions()
+                }
+            }
+        }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(ChatBarSpacing.md)
         ) {
-            item {
-                key(state.promptEditorRevision) {
-                    PromptSection(
-                        state = state,
-                        viewModel = viewModel,
-                        onEditPositions = { positionEditorDraft = state.draft },
-                        onFullscreenEdit = { title, value, field, naturalLanguage, onApply ->
-                            activeTagEditTarget = null
-                            viewModel.clearTagSuggestions()
-                            fullscreenEdit = StudioFullscreenEditRequest(
-                                title = title,
-                                value = value,
-                                field = field,
-                                naturalLanguage = naturalLanguage,
-                                editorRevision = state.promptEditorRevision,
-                                onApply = onApply
-                            )
-                        },
-                        onTagEditTarget = { activeTagEditTarget = it },
-                        onTagEditEnd = { field ->
-                            if (activeTagEditTarget?.field == field) activeTagEditTarget = null
-                            viewModel.clearTagSuggestions()
-                        }
-                    )
-                }
-            }
+            promptItems(
+                state = state,
+                viewModel = viewModel,
+                onEditPositions = { positionEditorDraft = state.draft },
+                onFullscreenEdit = openPromptEditor,
+                onTagEditTarget = onTagTarget,
+                onTagEditEnd = onTagEnd
+            )
             item {
                 GenerationSettingsSection(
                     state.draft.activeSettings,
@@ -1224,11 +1229,9 @@ private fun StudioFullscreenPromptEditor(
     val editorState = rememberFullscreenTextEditorState(request.value)
     var lastTranslationText by remember { mutableStateOf<String?>(null) }
     var suppressSuggestionFor by remember { mutableStateOf<Pair<String, Int>?>(null) }
-    val wrappingTransformation = promptTagWrappingOutputTransformation(request.naturalLanguage)
-    val editorTextStyle = promptEditorTextStyle(translationEnabled)
-    val visibleAnnotations = annotations.filter { annotation ->
-        annotation.matches(editorState.value.text)
-    }
+    val largePrompt = editorState.textFieldState.text.length > LARGE_PROMPT_TEXT_THRESHOLD
+    val wrappingTransformation = promptTagWrappingOutputTransformation(request.naturalLanguage, largePrompt)
+    val editorTextStyle = promptEditorTextStyle(translationEnabled, largePrompt)
 
     FullscreenTextEditor(
         state = editorState,
@@ -1256,8 +1259,9 @@ private fun StudioFullscreenPromptEditor(
         textOverlay = { layout, scrollOffset, rawText ->
             PromptTranslationOverlay(
                 layout = layout,
-                annotations = visibleAnnotations.filter { it.matches(rawText) },
-                scrollOffsetPx = scrollOffset
+                annotations = annotations,
+                scrollOffsetPx = scrollOffset,
+                rawText = rawText
             )
         },
         onDraftValueChange = { value ->
@@ -1279,6 +1283,11 @@ private fun StudioFullscreenPromptEditor(
             }
         },
         topContent = {
+            if (largePrompt) CbText(
+                "长 Prompt · 已启用简化排版",
+                color = ChatBarTheme.colors.mutedForeground,
+                style = ChatBarTheme.typography.caption
+            )
             FullscreenTagSuggestionBar(
                 suggestions = suggestions,
                 onInsertTag = { candidate ->
@@ -1355,8 +1364,11 @@ private fun OutputPanel(
     onInsertTag: (String) -> Unit
 ) {
     val selectedPath = state.selectedOutputPath
+    val canOpenSelected = selectedPath != null &&
+        !selectedPath.startsWith(com.example.chatbar.domain.chat.OMITTED_SAVE_SLOT_IMAGE_PREFIX)
     val selectedModel: Any? = selectedPath ?: state.imagePreview
     val selectedRecent = state.selectedRecentHistoryItem
+    val outputLoader = com.example.chatbar.ChatBarApp.instance.studioImageLoader
     CbSurface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1379,12 +1391,18 @@ private fun OutputPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(ChatBarSpacing.sm)
             ) {
-                selectedModel?.takeIf { !expanded }?.let { model ->
-                    AsyncImage(
-                        model = model,
+                if (!expanded) {
+                    val edge = if (compactTagSuggestions != null) 40.dp else 48.dp
+                    if (selectedModel == null) {
+                        Spacer(Modifier.size(edge))
+                    } else StudioOutputImage(
+                        model = selectedModel,
+                        loader = outputLoader,
                         contentDescription = "当前输出缩略图",
+                        width = edge,
+                        height = edge,
                         modifier = Modifier
-                            .size(if (compactTagSuggestions != null) 40.dp else 48.dp)
+                            .size(edge)
                             .clip(RoundedCornerShape(ChatBarShape.sm))
                             .clickable(onClick = onToggle),
                         contentScale = ContentScale.Crop
@@ -1442,7 +1460,7 @@ private fun OutputPanel(
                             AppIcons.AddPhotoAlternate,
                             "用作",
                             "用作图像引导",
-                            !state.applyingHistory && !state.isBusy
+                            canOpenSelected && !state.applyingHistory && !state.isBusy
                         ) { onUseAs(path) }
                     }
                     CbIconButton(
@@ -1459,22 +1477,23 @@ private fun OutputPanel(
                 ) {
                     item {
                         if (selectedModel == null) {
-                            Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
+                            Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
                                 CbText("生成结果会显示在这里", color = ChatBarTheme.colors.mutedForeground)
                             }
                         } else {
-                            AsyncImage(
-                                model = selectedModel,
-                                contentDescription = "当前生成结果",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(200.dp)
-                                    .clip(RoundedCornerShape(ChatBarShape.md))
-                                    .clickable(enabled = selectedPath != null) {
-                                        selectedPath?.let(onOpenImage)
-                                    },
-                                contentScale = ContentScale.Fit
-                            )
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                StudioOutputImage(
+                                    model = selectedModel,
+                                    loader = outputLoader,
+                                    contentDescription = "当前生成结果",
+                                    width = maxWidth,
+                                    height = 200.dp,
+                                    modifier = Modifier.fillMaxWidth().height(200.dp)
+                                        .clip(RoundedCornerShape(ChatBarShape.md))
+                                        .clickable(enabled = canOpenSelected) { selectedPath?.let(onOpenImage) },
+                                    contentScale = ContentScale.Fit
+                                )
+                            }
                         }
                     }
                     val showStreamingPreviews = state.isBusy && state.completedPreviews.isNotEmpty()
@@ -1485,6 +1504,7 @@ private fun OutputPanel(
                                     itemsIndexed(state.completedPreviews) { index, preview ->
                                         OutputThumbnail(
                                             model = preview,
+                                            loader = outputLoader,
                                             contentDescription = "本批第 ${index + 1} 张",
                                             selected = selectedPath == state.imagePaths.getOrNull(index),
                                             onClick = { onSelect(index) }
@@ -1497,6 +1517,7 @@ private fun OutputPanel(
                                     ) { index, item ->
                                         OutputThumbnail(
                                             model = item.image.path,
+                                            loader = outputLoader,
                                             contentDescription = "近期图片 ${index + 1}",
                                             selected = selectedPath == item.image.path,
                                             onClick = { onSelectRecent(item.image.path) }
@@ -1524,6 +1545,7 @@ private fun OutputPanel(
 @Composable
 private fun OutputThumbnail(
     model: Any,
+    loader: ImageLoader,
     contentDescription: String,
     selected: Boolean,
     onClick: () -> Unit
@@ -1536,13 +1558,51 @@ private fun OutputThumbnail(
             if (selected) ChatBarTheme.colors.primary else ChatBarTheme.colors.border
         )
     ) {
-        AsyncImage(
+        StudioOutputImage(
             model = model,
+            loader = loader,
+            width = 68.dp,
+            height = 68.dp,
             contentDescription = contentDescription,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop
         )
     }
+}
+
+@Composable
+private fun StudioOutputImage(
+    model: Any,
+    loader: ImageLoader,
+    width: Dp,
+    height: Dp,
+    contentDescription: String,
+    modifier: Modifier,
+    contentScale: ContentScale
+) {
+    if (model is String && model.startsWith(com.example.chatbar.domain.chat.OMITTED_SAVE_SLOT_IMAGE_PREFIX)) {
+        Box(modifier.background(ChatBarTheme.colors.surfaceSubtle), contentAlignment = Alignment.Center) {
+            CbText("仅元数据", style = ChatBarTheme.typography.caption)
+        }
+        return
+    }
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val widthPx = with(density) { width.roundToPx().coerceAtLeast(1) }
+    val heightPx = with(density) { height.roundToPx().coerceAtLeast(1) }
+    val request = remember(model, context, widthPx, heightPx, contentScale) {
+        if (model is String) {
+            studioThumbnailRequest(context, File(model), widthPx, heightPx, contentScale == ContentScale.Crop)
+        } else ImageRequest.Builder(context)
+            .data(model)
+            .size(widthPx, heightPx)
+            .precision(Precision.EXACT)
+            .scale(if (contentScale == ContentScale.Crop) Scale.FILL else Scale.FIT)
+            .crossfade(false)
+            .build()
+    }
+    AsyncImage(model = request, contentDescription = contentDescription, modifier = modifier,
+        imageLoader = loader, contentScale = contentScale)
 }
 
 @Composable
@@ -1563,8 +1623,7 @@ internal fun ImagePreviewPanel(
     )
 }
 
-@Composable
-private fun PromptSection(
+private fun androidx.compose.foundation.lazy.LazyListScope.promptItems(
     state: ImagePromptToolUiState,
     viewModel: ImagePromptToolViewModel,
     onEditPositions: () -> Unit,
@@ -1573,54 +1632,57 @@ private fun PromptSection(
     onTagEditEnd: (NovelAiPromptFieldKey) -> Unit
 ) {
     val draft = state.draft
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = ChatBarSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(ChatBarSpacing.md)
-    ) {
-        SectionCard("角色卡") {
-            CharacterCardImport(state, viewModel)
-        }
-        val translationEnabled =
-            state.promptTranslationConsent == NovelAiPromptTranslationConsent.ENABLED
+    val translationEnabled = state.promptTranslationConsent == NovelAiPromptTranslationConsent.ENABLED
+    val revision = state.promptEditorRevision
+    val annotations = state.promptAnnotations
+    item(key = "card-import") {
+        PromptListSection { SectionCard("角色卡") { CharacterCardImport(state, viewModel) } }
+    }
+    item(key = "prompt-actions") {
         val promptClipboard = LocalClipboardManager.current
-        SectionCard(
-            title = "Prompt",
-            titleAction = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CbIconButton(
-                        imageVector = AppIcons.ContentPaste,
-                        contentDescription = "粘贴覆盖正向提示词",
-                        onClick = { viewModel.pastePositivePrompt(promptClipboard.getText()?.text.orEmpty()) },
-                        modifier = Modifier.size(48.dp),
-                        enabled = state.draftLoaded && !state.applyingHistory && !state.isBusy,
-                        tint = ChatBarTheme.colors.mutedForeground
-                    )
-                    CbIconButton(
-                        imageVector = AppIcons.Erase,
-                        contentDescription = "清空提示词（基础负面词恢复角色卡或 APP 默认）",
-                        onClick = viewModel::clearPrompts,
-                        modifier = Modifier.size(48.dp),
-                        enabled = state.draftLoaded && !state.applyingHistory && !state.isBusy,
-                        tint = ChatBarTheme.colors.mutedForeground
-                    )
-                    CbIconButton(
-                        imageVector = AppIcons.Translate,
-                        contentDescription = if (translationEnabled) {
-                            "关闭 Prompt 中文翻译"
-                        } else {
-                            "开启 Prompt 中文翻译"
-                        },
-                        onClick = { viewModel.setPromptTranslationEnabled(!translationEnabled) },
-                        modifier = Modifier.size(48.dp),
-                        tint = if (translationEnabled) {
-                            ChatBarTheme.colors.primary
-                        } else {
-                            ChatBarTheme.colors.mutedForeground
-                        }
-                    )
+        PromptListSection {
+            SectionCard(
+                title = "Prompt",
+                titleAction = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CbIconButton(
+                            imageVector = AppIcons.ContentPaste,
+                            contentDescription = "粘贴覆盖正向提示词",
+                            onClick = { viewModel.pastePositivePrompt(promptClipboard.getText()?.text.orEmpty()) },
+                            modifier = Modifier.size(48.dp),
+                            enabled = state.draftLoaded && !state.applyingHistory && !state.isBusy,
+                            tint = ChatBarTheme.colors.mutedForeground
+                        )
+                        CbIconButton(
+                            imageVector = AppIcons.Erase,
+                            contentDescription = "清空提示词（基础负面词恢复角色卡或 APP 默认）",
+                            onClick = viewModel::clearPrompts,
+                            modifier = Modifier.size(48.dp),
+                            enabled = state.draftLoaded && !state.applyingHistory && !state.isBusy,
+                            tint = ChatBarTheme.colors.mutedForeground
+                        )
+                        CbIconButton(
+                            imageVector = AppIcons.Translate,
+                            contentDescription = if (translationEnabled) {
+                                "关闭 Prompt 中文翻译"
+                            } else {
+                                "开启 Prompt 中文翻译"
+                            },
+                            onClick = { viewModel.setPromptTranslationEnabled(!translationEnabled) },
+                            modifier = Modifier.size(48.dp),
+                            tint = if (translationEnabled) {
+                                ChatBarTheme.colors.primary
+                            } else {
+                                ChatBarTheme.colors.mutedForeground
+                            }
+                        )
+                    }
                 }
-            }
-        ) {
+            ) {}
+        }
+    }
+    item(key = "style") {
+        PromptListSection {
             val styleField = NovelAiPromptFieldKey("style")
             CollapsibleHeader(
                 title = "画风 Prompt",
@@ -1629,18 +1691,47 @@ private fun PromptSection(
                 onClick = { viewModel.updateDraft { it.copy(styleExpanded = !it.styleExpanded) } }
             )
             if (draft.styleExpanded) {
+                key(revision) {
+                    TagPromptInput(
+                        label = "画风 Prompt",
+                        value = draft.stylePrompt,
+                        field = styleField,
+                        editorRevision = revision,
+                        annotations = annotations[styleField].orEmpty(),
+                        translationEnabled = translationEnabled,
+                        minLines = 3,
+                        editorHeight = 104.dp,
+                        onValueChange = { value ->
+                            viewModel.updatePromptDraft(revision, "prompt:style") { draft ->
+                                draft.copy(stylePrompt = value)
+                            }
+                        },
+                        onSuggest = viewModel::requestTagSuggestions,
+                        onTagEditTarget = onTagEditTarget,
+                        onTagEditEnd = onTagEditEnd,
+                        onFullscreenEdit = onFullscreenEdit
+                    )
+                }
+            }
+        }
+    }
+    item(key = "base") {
+        PromptListSection {
+            val baseField = NovelAiPromptFieldKey("base")
+            key(revision) {
                 TagPromptInput(
-                    label = "画风 Prompt",
-                    value = draft.stylePrompt,
-                    field = styleField,
-                    editorRevision = state.promptEditorRevision,
-                    annotations = state.promptAnnotations[styleField].orEmpty(),
+                    label = "基础 Prompt",
+                    value = draft.basePrompt,
+                    field = baseField,
+                    editorRevision = revision,
+                    annotations = annotations[baseField].orEmpty(),
                     translationEnabled = translationEnabled,
+                    naturalLanguage = false,
                     minLines = 3,
-                    editorHeight = 104.dp,
+                    editorHeight = 150.dp,
                     onValueChange = { value ->
-                        viewModel.updatePromptDraft(state.promptEditorRevision, "prompt:style") { draft ->
-                            draft.copy(stylePrompt = value)
+                        viewModel.updatePromptDraft(revision, "prompt:base") { draft ->
+                            draft.copy(basePrompt = value)
                         }
                     },
                     onSuggest = viewModel::requestTagSuggestions,
@@ -1649,27 +1740,10 @@ private fun PromptSection(
                     onFullscreenEdit = onFullscreenEdit
                 )
             }
-            val baseField = NovelAiPromptFieldKey("base")
-            TagPromptInput(
-                label = "基础 Prompt",
-                value = draft.basePrompt,
-                field = baseField,
-                editorRevision = state.promptEditorRevision,
-                annotations = state.promptAnnotations[baseField].orEmpty(),
-                translationEnabled = translationEnabled,
-                naturalLanguage = false,
-                minLines = 3,
-                editorHeight = 150.dp,
-                onValueChange = { value ->
-                    viewModel.updatePromptDraft(state.promptEditorRevision, "prompt:base") { draft ->
-                        draft.copy(basePrompt = value)
-                    }
-                },
-                onSuggest = viewModel::requestTagSuggestions,
-                onTagEditTarget = onTagEditTarget,
-                onTagEditEnd = onTagEditEnd,
-                onFullscreenEdit = onFullscreenEdit
-            )
+        }
+    }
+    item(key = "extra") {
+        PromptListSection {
             CollapsibleHeader(
                 title = "补充Prompt",
                 summary = if (draft.extraExpanded) "收起" else if (draft.extraPrompt.isBlank()) "空" else "已启用 · 参与生图",
@@ -1678,25 +1752,27 @@ private fun PromptSection(
             )
             if (draft.extraExpanded) {
                 val extraField = NovelAiPromptFieldKey("extra")
-                TagPromptInput(
-                    label = "补充Prompt",
-                    value = draft.extraPrompt,
-                    field = extraField,
-                    editorRevision = state.promptEditorRevision,
-                    annotations = state.promptAnnotations[extraField].orEmpty(),
-                    translationEnabled = translationEnabled,
-                    minLines = 3,
-                    editorHeight = 104.dp,
-                    onValueChange = { value ->
-                        viewModel.updatePromptDraft(state.promptEditorRevision, "prompt:extra") { draft ->
-                            draft.copy(extraPrompt = value)
-                        }
-                    },
-                    onSuggest = viewModel::requestTagSuggestions,
-                    onTagEditTarget = onTagEditTarget,
-                    onTagEditEnd = onTagEditEnd,
-                    onFullscreenEdit = onFullscreenEdit
-                )
+                key(revision) {
+                    TagPromptInput(
+                        label = "补充Prompt",
+                        value = draft.extraPrompt,
+                        field = extraField,
+                        editorRevision = revision,
+                        annotations = annotations[extraField].orEmpty(),
+                        translationEnabled = translationEnabled,
+                        minLines = 3,
+                        editorHeight = 104.dp,
+                        onValueChange = { value ->
+                            viewModel.updatePromptDraft(revision, "prompt:extra") { draft ->
+                                draft.copy(extraPrompt = value)
+                            }
+                        },
+                        onSuggest = viewModel::requestTagSuggestions,
+                        onTagEditTarget = onTagEditTarget,
+                        onTagEditEnd = onTagEditEnd,
+                        onFullscreenEdit = onFullscreenEdit
+                    )
+                }
                 CbText(
                     "用于微调，不影响历史按基础 Prompt 折叠；AI 填充时清空",
                     color = ChatBarTheme.colors.mutedForeground,
@@ -1704,13 +1780,17 @@ private fun PromptSection(
                 )
             } else if (draft.extraPrompt.isNotBlank()) {
                 CbText(
-                    draft.extraPrompt,
+                    draft.extraPrompt.take(500),
                     color = ChatBarTheme.colors.primary,
                     style = ChatBarTheme.typography.caption,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+    }
+    item(key = "positions") {
+        PromptListSection {
             if (draft.selectedModel == NovelAiImageModel.V5_FULL) {
                 CbText(
                     "V5：正向 Prompt 中直接写引号内容会自动生成 Text: 块；手写 Text: 后自动功能停用",
@@ -1726,20 +1806,27 @@ private fun PromptSection(
                 CbIconButton(AppIcons.Edit, "编辑角色位置", onEditPositions,
                     enabled = draft.activeCharacters.isNotEmpty() && state.draftLoaded && !state.isBusy)
             }
-            draft.characters.forEachIndexed { index, character ->
-                key(character.id) {
-                    CharacterPromptEditor(
-                        index,
-                        character,
-                        state,
-                        viewModel,
-                        onFullscreenEdit,
-                        onTagEditTarget,
-                        onTagEditEnd
-                    )
-                }
+        }
+    }
+    itemsIndexed(draft.characters, key = { _, character -> character.id }) { index, character ->
+        PromptListSection {
+            key(revision) {
+                CharacterPromptEditor(
+                    index = index, canMoveDown = index < draft.characters.lastIndex,
+                    character = character, editorRevision = revision, translationEnabled = translationEnabled,
+                    positiveAnnotations = annotations[NovelAiPromptFieldKey("character", character.id)].orEmpty(),
+                    negativeAnnotations = annotations[NovelAiPromptFieldKey("character_negative", character.id)].orEmpty(),
+                    viewModel = viewModel, onFullscreenEdit = onFullscreenEdit,
+                    onTagEditTarget = onTagEditTarget, onTagEditEnd = onTagEditEnd
+                )
             }
-            CbButton("添加角色 Prompt", viewModel::addCharacter, variant = ButtonVariant.Outline)
+        }
+    }
+    item(key = "add-character") {
+        PromptListSection { CbButton("添加角色 Prompt", viewModel::addCharacter, variant = ButtonVariant.Outline) }
+    }
+    item(key = "negative") {
+        PromptListSection {
             CollapsibleHeader(
                 title = "基础负面 Prompt",
                 summary = if (draft.negativeExpanded) "收起" else "已设置",
@@ -1748,27 +1835,38 @@ private fun PromptSection(
             )
             if (draft.negativeExpanded) {
                 val negativeField = NovelAiPromptFieldKey("negative")
-                TagPromptInput(
-                    label = "基础负面 Prompt",
-                    value = draft.negativePrompt,
-                    field = negativeField,
-                    editorRevision = state.promptEditorRevision,
-                    annotations = state.promptAnnotations[negativeField].orEmpty(),
-                    translationEnabled = translationEnabled,
-                    minLines = 3,
-                    onValueChange = { value ->
-                        viewModel.updatePromptDraft(state.promptEditorRevision, "prompt:negative") { draft ->
-                            draft.copy(negativePrompt = value)
-                        }
-                    },
-                    onSuggest = viewModel::requestTagSuggestions,
-                    onTagEditTarget = onTagEditTarget,
-                    onTagEditEnd = onTagEditEnd,
-                    onFullscreenEdit = onFullscreenEdit
-                )
+                key(revision) {
+                    TagPromptInput(
+                        label = "基础负面 Prompt",
+                        value = draft.negativePrompt,
+                        field = negativeField,
+                        editorRevision = revision,
+                        annotations = annotations[negativeField].orEmpty(),
+                        translationEnabled = translationEnabled,
+                        minLines = 3,
+                        onValueChange = { value ->
+                            viewModel.updatePromptDraft(revision, "prompt:negative") { draft ->
+                                draft.copy(negativePrompt = value)
+                            }
+                        },
+                        onSuggest = viewModel::requestTagSuggestions,
+                        onTagEditTarget = onTagEditTarget,
+                        onTagEditEnd = onTagEditEnd,
+                        onFullscreenEdit = onFullscreenEdit
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun PromptListSection(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = ChatBarSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(ChatBarSpacing.sm),
+        content = content
+    )
 }
 
 @Composable
@@ -1792,8 +1890,12 @@ private fun CharacterCardImport(state: ImagePromptToolUiState, viewModel: ImageP
 @Composable
 private fun CharacterPromptEditor(
     index: Int,
+    canMoveDown: Boolean,
     character: NovelAiCharacterPromptDraft,
-    state: ImagePromptToolUiState,
+    editorRevision: Long,
+    translationEnabled: Boolean,
+    positiveAnnotations: List<NovelAiPromptAnnotation>,
+    negativeAnnotations: List<NovelAiPromptAnnotation>,
     viewModel: ImagePromptToolViewModel,
     onFullscreenEdit: (String, TextFieldValue, NovelAiPromptFieldKey?, Boolean, (TextFieldValue) -> Unit) -> Unit,
     onTagEditTarget: (StudioTagEditTarget) -> Unit,
@@ -1808,7 +1910,7 @@ private fun CharacterPromptEditor(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CbText("角色 ${index + 1}" + if (character.enabled) "" else " · 已停用", Modifier.weight(1f), style = ChatBarTheme.typography.label)
                 CbButton("上移", { viewModel.moveCharacter(character.id, -1) }, enabled = index > 0, variant = ButtonVariant.Ghost, size = ButtonSize.Xs)
-                CbButton("下移", { viewModel.moveCharacter(character.id, 1) }, enabled = index < state.draft.characters.lastIndex, variant = ButtonVariant.Ghost, size = ButtonSize.Xs)
+                CbButton("下移", { viewModel.moveCharacter(character.id, 1) }, enabled = canMoveDown, variant = ButtonVariant.Ghost, size = ButtonSize.Xs)
                 CbIconButton(
                     if (character.enabled) AppIcons.ExpandLess else AppIcons.ExpandMore,
                     if (character.enabled) "折叠角色（不参与生图）" else "展开角色（参与生图）",
@@ -1826,15 +1928,15 @@ private fun CharacterPromptEditor(
                     label = "角色正向",
                     value = character.prompt,
                     field = characterField,
-                    editorRevision = state.promptEditorRevision,
-                    annotations = state.promptAnnotations[characterField].orEmpty(),
-                    translationEnabled = state.promptTranslationConsent == NovelAiPromptTranslationConsent.ENABLED,
+                    editorRevision = editorRevision,
+                    annotations = positiveAnnotations,
+                    translationEnabled = translationEnabled,
                     minLines = 2,
                     editorHeight = 104.dp,
                     onValueChange = { value ->
                         viewModel.updateCharacterPrompt(
                             character.id,
-                            state.promptEditorRevision,
+                            editorRevision,
                             "prompt:character:${character.id}"
                         ) { it.copy(prompt = value) }
                     },
@@ -1855,15 +1957,15 @@ private fun CharacterPromptEditor(
                         label = "角色负面",
                         value = character.negativePrompt,
                         field = negativeField,
-                        editorRevision = state.promptEditorRevision,
-                        annotations = state.promptAnnotations[negativeField].orEmpty(),
-                        translationEnabled = state.promptTranslationConsent == NovelAiPromptTranslationConsent.ENABLED,
+                        editorRevision = editorRevision,
+                        annotations = negativeAnnotations,
+                        translationEnabled = translationEnabled,
                         minLines = 2,
                         editorHeight = 104.dp,
                         onValueChange = { value ->
                             viewModel.updateCharacterPrompt(
                                 character.id,
-                                state.promptEditorRevision,
+                                editorRevision,
                                 "prompt:character_negative:${character.id}"
                             ) { it.copy(negativePrompt = value) }
                         },
@@ -2035,11 +2137,43 @@ private fun TagPromptInput(
     onTagEditEnd: (NovelAiPromptFieldKey) -> Unit,
     onFullscreenEdit: (String, TextFieldValue, NovelAiPromptFieldKey?, Boolean, (TextFieldValue) -> Unit) -> Unit
 ) {
+    var selectionStart by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1) }
+    var selectionEnd by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1) }
+    var focused by remember { mutableStateOf(false) }
+    val selectedRange = TextRange(
+        if (selectionStart < 0) value.length else selectionStart.coerceAtMost(value.length),
+        if (selectionEnd < 0) value.length else selectionEnd.coerceAtMost(value.length)
+    )
+    val largePrompt = value.length > LARGE_PROMPT_TEXT_THRESHOLD
+    if (largePrompt && !focused) {
+        val open = {
+            onFullscreenEdit(label, TextFieldValue(value, selectedRange), field, naturalLanguage) { next ->
+                selectionStart = next.selection.start
+                selectionEnd = next.selection.end
+                onValueChange(next.text)
+            }
+        }
+        CbField(label, modifier = Modifier.fillMaxWidth(), onFullscreenEdit = open) {
+            CbText(
+                value.take(500),
+                color = ChatBarTheme.colors.mutedForeground,
+                style = ChatBarTheme.typography.body,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+            CbText("${value.length} 字符 · 编辑时使用简化排版", style = ChatBarTheme.typography.caption)
+            CbButton("全屏编辑", open, variant = ButtonVariant.Outline, size = ButtonSize.Sm)
+        }
+        return
+    }
     val fieldState = rememberCbTextFieldState(
         value = value,
+        initialSelection = selectedRange,
         onValueChange = { next ->
+            selectionStart = next.selection.start
+            selectionEnd = next.selection.end
             if (next.text != value) onValueChange(next.text)
-            onSuggest(field, next.text, next.selection.end)
+            if (focused) onSuggest(field, next.text, next.selection.end)
         }
     )
     fun insertTag(tag: String) {
@@ -2078,36 +2212,37 @@ private fun TagPromptInput(
             onFullscreenEdit(label, authoritativeValue, field, naturalLanguage, applyFullscreenValue)
         }
     ) {
-        Box(Modifier.fillMaxWidth()) {
-            val visibleAnnotations = annotations.filter { annotation ->
-                annotation.matches(fieldState.text.toString())
-            }
-            val wrappingTransformation = promptTagWrappingOutputTransformation(naturalLanguage)
+        Column(Modifier.fillMaxWidth()) {
+            val simpleLayout = fieldState.text.length > LARGE_PROMPT_TEXT_THRESHOLD
+            val wrappingTransformation = promptTagWrappingOutputTransformation(naturalLanguage, simpleLayout)
+            if (simpleLayout) CbText("长 Prompt · 已启用简化排版", style = ChatBarTheme.typography.caption)
             CbInput(
                 state = fieldState,
                 modifier = Modifier.height(editorHeight),
                 singleLine = false,
                 minLines = minLines,
                 expand = true,
-                textStyle = promptEditorTextStyle(translationEnabled),
+                textStyle = promptEditorTextStyle(translationEnabled, simpleLayout),
                 outputTransformation = wrappingTransformation,
                 textOverlay = { layout, scrollOffset ->
                     PromptTranslationOverlay(
                         layout = layout,
-                        annotations = visibleAnnotations,
-                        scrollOffsetPx = scrollOffset
+                        annotations = annotations,
+                        scrollOffsetPx = scrollOffset,
+                        rawText = fieldState.text
                     )
                 },
                 onFocusChanged = { isFocused ->
-                    if (isFocused) publishEditTarget() else onTagEditEnd(field)
+                    focused = isFocused
+                    if (isFocused) {
+                        publishEditTarget()
+                        onSuggest(field, fieldState.text.toString(), fieldState.selection.end)
+                    } else onTagEditEnd(field)
                 }
             )
         }
     }
 }
-
-private fun NovelAiPromptAnnotation.matches(text: String): Boolean =
-    start >= 0 && end in start..text.length && text.substring(start, end) == source
 
 @Composable
 private fun StudioMultilineInput(

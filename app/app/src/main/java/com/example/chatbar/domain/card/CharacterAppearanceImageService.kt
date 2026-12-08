@@ -1,6 +1,7 @@
 package com.example.chatbar.domain.card
 
 import com.example.chatbar.data.local.entity.AppSettings
+import com.example.chatbar.data.local.entity.CharacterInfo
 import com.example.chatbar.data.local.entity.ModelConfig
 import com.example.chatbar.domain.chat.ChatApiMessage
 import com.example.chatbar.domain.chat.StreamingChatService
@@ -17,12 +18,35 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 
 @Serializable
 data class CharacterAppearanceImageDraft(
     val appearance: String = "",
     val clothing: String = ""
 )
+
+internal fun CharacterAppearanceImageDraft.copyText(): String = when {
+    appearance.isBlank() -> clothing.takeIf(String::isNotBlank).orEmpty()
+    clothing.isBlank() -> appearance
+    else -> labeledSections()
+}
+
+internal fun CharacterAppearanceImageDraft.applyTo(character: CharacterInfo, mergeCharacterInfo: Boolean): CharacterInfo =
+    if (mergeCharacterInfo) {
+        character.copy(unifiedInfo = CharacterUnifiedInfoPolicy.append(character.unifiedInfo, labeledSections()))
+    } else {
+        character.copy(
+            appearance = appearance.ifBlank { character.appearance },
+            clothing = clothing.ifBlank { character.clothing }
+        )
+    }
+
+private fun CharacterAppearanceImageDraft.labeledSections(): String =
+    listOf("外貌" to appearance, "服装" to clothing)
+        .mapNotNull { (label, text) -> text.takeIf(String::isNotBlank)?.let { "$label：$it" } }
+        .joinToString("\n\n")
 
 data class CharacterAppearanceImageModelRoute(
     val currentModelLabel: String,
@@ -110,12 +134,13 @@ class CharacterAppearanceImageService(
             raw.extractJsonObjectCandidates()
                 .mapIndexedNotNull { index, candidate ->
                     runCatching {
-                        json.decodeFromString(
+                        val fields = json.parseToJsonElement(candidate) as? JsonObject ?: return@runCatching null
+                        if ("appearance" !in fields && "clothing" !in fields) return@runCatching null
+                        json.decodeFromJsonElement(
                             CharacterAppearanceImageDraft.serializer(),
-                            candidate
+                            fields
                         ).normalized()
                     }.getOrNull()
-                        ?.takeIf(CharacterAppearanceImageDraft::hasContent)
                         ?.let { index to it }
                 }
                 .maxWithOrNull(
@@ -143,12 +168,14 @@ internal fun selectCharacterAppearanceImageModel(
 
 private fun CharacterAppearanceImageDraft.normalized(): CharacterAppearanceImageDraft =
     copy(
-        appearance = appearance.trim(),
-        clothing = clothing.trim()
+        appearance = appearance.visibleResult(),
+        clothing = clothing.visibleResult()
     )
 
-private fun CharacterAppearanceImageDraft.hasContent(): Boolean =
-    appearance.isNotBlank() || clothing.isNotBlank()
+private fun String.visibleResult(): String =
+    trim().takeUnless {
+        it.trimEnd('。', '.', '！', '!') in setOf("图片中未清楚展示", "未知", "看不清", "未展示")
+    }.orEmpty()
 
 private fun CharacterAppearanceImageDraft.contentScore(): Int =
     listOf(appearance, clothing).count(String::isNotBlank)

@@ -69,6 +69,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import java.io.File
@@ -82,6 +83,7 @@ fun CbField(
     description: String? = null,
     error: String? = null,
     onFullscreenEdit: (() -> Unit)? = null,
+    fullscreenTouchSize: Dp = 22.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = ChatBarTheme.colors
@@ -92,7 +94,7 @@ fun CbField(
                 Spacer(Modifier.width(ChatBarSpacing.xs))
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(fullscreenTouchSize)
                         .clip(RoundedCornerShape(ChatBarShape.xs))
                         .clickable(role = Role.Button, onClick = onFullscreenEdit),
                     contentAlignment = Alignment.Center
@@ -254,11 +256,12 @@ fun rememberCbTextFieldState(
 @Composable
 fun rememberCbTextFieldState(
     value: String,
+    initialSelection: TextRange = TextRange(value.length),
     onValueChange: (TextFieldValue) -> Unit
 ): TextFieldState {
     val state = rememberTextFieldState(
         initialText = value,
-        initialSelection = TextRange(value.length)
+        initialSelection = initialSelection
     )
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
@@ -616,7 +619,7 @@ fun FullscreenTextEditor(
     canConfirm: (TextFieldValue) -> Boolean = { true },
     outputTransformation: OutputTransformation? = null,
     textStyle: TextStyle? = null,
-    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, String) -> Unit)? = null,
+    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, CharSequence) -> Unit)? = null,
     onDraftValueChange: ((TextFieldValue) -> Unit)? = null,
     topContent: (@Composable ColumnScope.() -> Unit)? = null
 ) {
@@ -664,7 +667,7 @@ private fun CursorAwareFullscreenTextField(
     modifier: Modifier = Modifier,
     outputTransformation: OutputTransformation? = null,
     textStyle: TextStyle? = null,
-    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, String) -> Unit)? = null
+    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, CharSequence) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -741,7 +744,7 @@ private fun CursorAwareFullscreenTextField(
             this,
             textLayoutResult,
             scrollState.value,
-            state.text.toString()
+            state.text
         )
         CharacterCount(
             length = state.text.length,

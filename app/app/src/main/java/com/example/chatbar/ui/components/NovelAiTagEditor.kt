@@ -213,9 +213,7 @@ internal fun NovelAiFullscreenTagEditor(
         textStyle = promptEditorTextStyle(assistance.enabled),
         outputTransformation = promptTagWrappingOutputTransformation(false),
         textOverlay = { layout, scroll, raw ->
-            PromptTranslationOverlay(layout, assistance.annotations.filter {
-                it.end <= raw.length && raw.substring(it.start, it.end) == it.source
-            }, scroll)
+            PromptTranslationOverlay(layout, assistance.annotations, scroll, raw)
         },
         topContent = {
             TagEditorSuggestions(assistance) {
