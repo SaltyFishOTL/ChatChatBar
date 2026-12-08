@@ -333,12 +333,11 @@ class NovelAiPromptDesigner(
             model = model,
             onDelta = { text -> progress.updateStage(PROMPT_DESIGN_STAGE, text) }
         )
-        val designed = if (playerIdentity == null) parseOrRepair(raw, model) { text ->
+        val processed = if (playerIdentity == null) promptPostProcessor.process(parseOrRepair(raw, model) { text ->
             progress.updateStage(PROMPT_REPAIR_STAGE, text)
-        } else momentPlayerDesign(progress, model).complete(raw, userPrompt, playerIdentity)
-        val processed = promptPostProcessor.process(designed).prompt
-        return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
-            PlayerImageIdentityPolicy.apply(processed, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS))
+        }) else momentPlayerDesign(progress, model).complete(raw, userPrompt, playerIdentity)
+        return@withAiTaskRun convert(card, if (playerIdentity == null) processed.prompt else
+            PlayerImageIdentityPolicy.apply(processed.prompt, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS))
     }
 
     suspend fun designForMomentDebug(
@@ -411,12 +410,11 @@ class NovelAiPromptDesigner(
             input = debugMessages(finalRequestMessages),
             output = raw
         )
-        val designed = if (playerIdentity == null) parseOrRepairDebug(
+        val processed = if (playerIdentity == null) promptPostProcessor.process(parseOrRepairDebug(
             raw = raw, model = model,
             onDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
             exchanges = exchanges,
-        ) else momentPlayerDesign(progress, model, exchanges).complete(raw, userPrompt, playerIdentity)
-        val processed = promptPostProcessor.process(designed)
+        )) else momentPlayerDesign(progress, model, exchanges).complete(raw, userPrompt, playerIdentity)
         exchanges += postProcessDebugExchange(processed)
         return@withAiTaskRun NovelAiPromptDebugResult(
             plan = convert(card, if (playerIdentity == null) processed.prompt else
@@ -763,9 +761,7 @@ class NovelAiPromptDesigner(
         progress: NovelAiPromptProgress,
         model: ModelConfig,
         exchanges: MutableList<NovelAiPromptDebugExchange>? = null,
-    ) = MomentPlayerImageDesign(json, ::parse, normalizeCaption = { caption ->
-        promptPostProcessor.process(DesignedImagePrompt(baseCaption = caption)).prompt.effectiveBaseCaption
-    }) { stage, messages, title ->
+    ) = MomentPlayerImageDesign(json, ::parse, processDesign = promptPostProcessor::process) { stage, messages, title ->
         val raw = streamCompletion(stage, messages, model) { text ->
             progress.updateStage(if (stage == AiTaskStage.REPAIR) PROMPT_REPAIR_STAGE else PROMPT_DESIGN_STAGE, text)
         }

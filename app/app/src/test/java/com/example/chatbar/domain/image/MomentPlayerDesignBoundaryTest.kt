@@ -78,6 +78,44 @@ class MomentPlayerDesignBoundaryTest {
         }
     }
 
+    @Test fun chineseCommaAliasUsesSameInputForValidationAndOutgoingCaption() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"pose，smile"}""" else visible }) { server ->
+            assertNotNull(runCatching { design(server, appearance = profile.copy(negativePrompt = "glasses"),
+                rules = listOf(NovelAiTagRewriteRule(listOf("pose,smile"), listOf("glasses")))) }.exceptionOrNull())
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun chineseCommaAliasCanProduceSafeCaptionWithoutFalseRejection() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"glasses，walking"}""" else visible }) { server ->
+            val body = wire(design(server, appearance = profile.copy(negativePrompt = "glasses"),
+                rules = listOf(NovelAiTagRewriteRule(listOf("glasses,walking"), listOf("hat")))))
+            assertEquals("silver_hair, hat", captions(body, "v4_prompt")[1])
+            assertEquals("glasses", captions(body, "v4_negative_prompt")[1]); assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun playerAndNpcUseExactlyOneSharedPostprocessResult() = runBlocking {
+        for (debug in listOf(false, true)) mock({ _, request -> if (isCaption(request))
+            """{"playerCaption":"spectacles, walking"}""" else visible.replace("standing", "spectacles, standing") }) { server ->
+            val body = wire(design(server, debug, profile.copy(negativePrompt = "earrings"), rules = listOf(
+                NovelAiTagRewriteRule(listOf("spectacles"), listOf("glasses")),
+                NovelAiTagRewriteRule(listOf("glasses"), listOf("eyewear")))))
+            assertEquals(listOf("glasses, standing", "silver_hair, glasses, walking"), captions(body, "v4_prompt"))
+            assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun absentPlayerNpcStillUsesExactlyOnePostprocessPass() = runBlocking {
+        for (debug in listOf(false, true)) mock({ _, _ -> absent.replace("standing", "spectacles, standing") }) { server ->
+            val body = wire(design(server, debug, rules = listOf(
+                NovelAiTagRewriteRule(listOf("spectacles"), listOf("glasses")),
+                NovelAiTagRewriteRule(listOf("glasses"), listOf("eyewear")))))
+            assertEquals(listOf("glasses, standing"), captions(body, "v4_prompt"))
+            assertEquals(1, server.requests.size)
+        }
+    }
+
     @Test fun identityRepairAndNegativeConflictShareOneRepairBudget() = runBlocking {
         mock({ n, request -> if (isCaption(request)) """{"playerCaption":"glasses, walking"}"""
             else if (n == 0) visible.replace("\"playerInScene\":true,", "") else visible }) { server ->

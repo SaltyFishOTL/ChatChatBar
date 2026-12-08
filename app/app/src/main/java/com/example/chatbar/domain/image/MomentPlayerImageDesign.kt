@@ -14,12 +14,12 @@ import kotlinx.serialization.json.booleanOrNull
 internal class MomentPlayerImageDesign(
     private val json: Json,
     private val parse: (String) -> DesignedImagePrompt?,
-    private val normalizeCaption: (String) -> String,
+    private val processDesign: (DesignedImagePrompt) -> NovelAiPromptPostProcessResult,
     private val request: suspend (AiTaskStage, List<ChatApiMessage>, String) -> String,
 ) {
     private var repaired = false
 
-    suspend fun complete(raw: String, context: String, identity: PlayerImageIdentity): DesignedImagePrompt {
+    suspend fun complete(raw: String, context: String, identity: PlayerImageIdentity): NovelAiPromptPostProcessResult {
         val original = objectOrNull(raw)
         val slots = original?.get("characters") as? JsonArray
         require(slots == null || slots.size <= NOVEL_AI_MAX_CHARACTER_PROMPTS) {
@@ -48,7 +48,7 @@ internal class MomentPlayerImageDesign(
             }
             result
         }
-        if (designed.playerInScene != true) return designed
+        if (designed.playerInScene != true) return processDesign(designed)
         require(identity.positivePrompt.isNotBlank()) {
             "玩家已出场但没有可用外貌：请填写专用 Prompt，或重新选择当前卡内有外貌 Prompt 的人物。"
         }
@@ -58,15 +58,10 @@ internal class MomentPlayerImageDesign(
         val system = PromptTemplates.MOMENT_PLAYER_CAPTION_SYSTEM
         val first = request(AiTaskStage.GENERATE, listOf(ChatApiMessage.text("system", system),
             ChatApiMessage.text("user", input)), "朋友圈玩家人物 Prompt")
-        val caption = captionOrNull(first, identity.negativePrompt) ?: captionOrNull(repair(listOf(
+        return captionDesignOrNull(first, designed, identity.negativePrompt) ?: captionDesignOrNull(repair(listOf(
             ChatApiMessage.text("system", system),
             ChatApiMessage.text("user", PromptTemplates.momentPlayerCaptionRepairInput(input, first)),
-        )), identity.negativePrompt) ?: error("朋友圈玩家人物 Prompt 修复后仍无法解析或包含固定负面词；请重试设计。")
-        // Only the player caption is writable. No field from this reply can alter scene/cast/positions.
-        return designed.copy(characters = designed.characters.map { character ->
-            if (character.sourceId == PlayerImageIdentityPolicy.PLAYER) character.copy(caption = caption,
-                adjustment = "") else character
-        })
+        )), designed, identity.negativePrompt) ?: error("朋友圈玩家人物 Prompt 修复后仍无法解析或包含固定负面词；请重试设计。")
     }
 
     private suspend fun repair(messages: List<ChatApiMessage>): String {
@@ -84,21 +79,30 @@ internal class MomentPlayerImageDesign(
         null
     }
 
-    private fun captionOrNull(raw: String, negativePrompt: String): String? {
+    private fun captionDesignOrNull(
+        raw: String, designed: DesignedImagePrompt, negativePrompt: String
+    ): NovelAiPromptPostProcessResult? {
         val caption = (objectOrNull(raw)?.get("playerCaption") as? JsonPrimitive)?.takeIf { it.isString }
             ?.content?.trim()?.takeIf(String::isNotBlank) ?: return null
-        if (negativePrompt.isBlank()) return caption
-        // Compare the positive text the shared postprocessor will emit, including aliases.
+        // Only this model-owned player field may change. Run the actual postprocessor once;
+        // validation, caller output and debug rewrites all use this same result object.
+        val processed = processDesign(designed.copy(characters = designed.characters.map { character ->
+            if (character.sourceId == PlayerImageIdentityPolicy.PLAYER) character.copy(caption = caption,
+                adjustment = "") else character
+        }))
+        if (negativePrompt.isBlank()) return processed
         // Fixed negative text is injected unchanged; positive rewrite rules must not alter
         // its comparison terms (or create restrictions absent from the actual request).
         // This checks only the returned player field, never filters NPCs or mutates saved words.
-        val positive = comparisonText(normalizeCaption(caption.replace('，', ',')))
+        val positive = comparisonText(processed.prompt.characters.single {
+            it.sourceId == PlayerImageIdentityPolicy.PLAYER
+        }.effectiveCaption)
         val forbidden = negativePrompt.replace('，', ',').split(',', '\n', '\r')
             .map(::comparisonText).filter(String::isNotBlank)
         if (forbidden.any { word ->
             Regex("(?<![\\p{L}\\p{N}])${Regex.escape(word)}(?![\\p{L}\\p{N}])").containsMatchIn(positive)
         }) return null
-        return caption
+        return processed
     }
 
     private fun comparisonText(value: String): String = value
