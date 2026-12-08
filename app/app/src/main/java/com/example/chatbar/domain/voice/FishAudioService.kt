@@ -119,6 +119,12 @@ class FishAudioService(
     private suspend fun awaitTtsResponse(request: Request): Response = retryRejectedVoiceTts(
         onRetry = { error, attempt, waitMillis ->
             android.util.Log.w("FishAudio", "TTS HTTP ${error.statusCode}; attempt $attempt/3; retry in ${waitMillis}ms")
+        },
+        beforeRequest = {
+            val model = request.header("model").orEmpty()
+            check(FishAudioTtsModels.requestModel(model) == model) {
+                "Fish Audio 请求模型与当前选择不一致；未发送语音请求。"
+            }
         }
     ) {
         // Retry explicit rejection only. A lost connection may already have incurred TTS billing.
