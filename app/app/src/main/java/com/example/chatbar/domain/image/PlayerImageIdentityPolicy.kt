@@ -54,10 +54,14 @@ object PlayerImageIdentityPolicy {
     fun validateRepair(original: JsonObject, repaired: DesignedImagePrompt, identity: PlayerImageIdentity) {
         val slots = original["characters"] as? JsonArray
         val sources = slots.orEmpty().map { (it as? JsonObject)?.string("sourceId") }
+        val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
         val originalPlayerCount = sources.count { it == PLAYER }
         val presence = (original["playerInScene"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
-        val clearPresence = presence?.takeIf {
-            originalPlayerCount == if (it) 1 else 0
+        val clearPresence = presence?.takeUnless { visible ->
+            // Missing/invalid identities are not evidence that an explicit player disappeared.
+            // Only already-known contradictory identities make the Boolean itself ambiguous.
+            if (visible) sources.isNotEmpty() && sources.all { it in known && it != PLAYER }
+            else originalPlayerCount > 0
         }
         require(clearPresence == null || repaired.playerInScene == clearPresence) {
             "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"
@@ -70,7 +74,6 @@ object PlayerImageIdentityPolicy {
             (slots == null || slots.size == repaired.characters.size)) {
             "身份修正改动了原场景或人物数量，未发送图片请求；请重新设计。"
         }
-        val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
         slots.orEmpty().forEachIndexed { index, element ->
             val before = element as? JsonObject ?: return@forEachIndexed
             val after = repaired.characters[index]
@@ -92,6 +95,12 @@ object PlayerImageIdentityPolicy {
                 }
             }
         }
+    }
+
+    /** Capacity cannot be repaired while retaining the original ordered slots. */
+    fun validateInitialCapacity(original: JsonObject, maxCharacters: Int) {
+        val slots = original["characters"] as? JsonArray ?: return
+        require(slots.size <= maxCharacters) { "场景人物超过生图上限，请缩小场景后重试。" }
     }
 
     private fun JsonObject.string(key: String): String? =

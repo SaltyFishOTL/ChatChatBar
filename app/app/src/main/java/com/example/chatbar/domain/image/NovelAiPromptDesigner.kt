@@ -779,6 +779,7 @@ class NovelAiPromptDesigner(
         validateRepair: ((JsonObject, DesignedImagePrompt) -> Unit)? = null
     ): DesignedImagePrompt {
         val original = if (validateRepair == null) null else repairSnapshot(raw)
+        if (original != null) PlayerImageIdentityPolicy.validateInitialCapacity(original, NOVEL_AI_MAX_CHARACTER_PROMPTS)
         val initial = parse(raw)
         val identityFailure = initial?.let { prompt ->
             try {

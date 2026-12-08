@@ -31,6 +31,79 @@ class PlayerImageDesignRepairTest {
     private val missing = visible.replace("\"playerInScene\":true,", "")
     private val anchor = "SYNTHETIC_ANCHOR_PLAYER_AND_OTHER_AT_WINDOW"
 
+    @Test fun missingPlayerSourceCannotEraseExplicitPresenceDuringRepair() = runBlocking {
+        val original = visible.replace(",\"sourceId\":\"player\"", "")
+        val removed = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        withResponses(listOf(original, removed)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun unknownPlayerSourceCannotEraseExplicitPresenceDuringRepair() = runBlocking {
+        val original = visible.replace("\"sourceId\":\"player\"", "\"sourceId\":\"character:unknown\"")
+        val removed = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        withResponses(listOf(original, removed)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun duplicatePlayerIdsCannotEraseExplicitPresenceDuringRepair() = runBlocking {
+        val original = visible.replace("character:other", "player")
+        val removed = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("character:other", "new").replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        withResponses(listOf(original, removed)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun genuineConflictWithAllKnownNonPlayerIdentitiesCanBeRepaired() = runBlocking {
+        for (source in listOf("character:other", "new")) {
+            val repaired = absent.replace("character:other", source)
+            val original = repaired.replace("\"playerInScene\":false", "\"playerInScene\":true")
+            withResponses(listOf(original, repaired)) { server ->
+                val wire = designWire(server, direct)
+                assertEquals(listOf("brown_hair, standing"), captions(wire))
+                assertFalse(wire.toString().contains("silver_hair"))
+                assertEquals(2, server.requests.size)
+            }
+        }
+    }
+
+    @Test fun rawOverCapacityIsRejectedBeforeRepairEvenWhenOtherFieldCannotDecode() = runBlocking {
+        val raw = buildJsonObject {
+            putJsonObject("baseCaption") { put("invalid", true) }; put("playerInScene", false)
+            putJsonArray("characters") { repeat(NOVEL_AI_MAX_CHARACTER_PROMPTS + 1) {
+                addJsonObject { put("caption", "standing"); put("sourceId", "new") }
+            } }
+        }.toString()
+        withResponses(listOf(raw, absent)) { server ->
+            val error = runCatching { designWire(server, direct) }.exceptionOrNull()
+            assertTrue(error!!.message.orEmpty().contains("上限"))
+            assertEquals(1, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun exactlyAtCapacityMayFillPlayerIdentityAndKeepAllOtherSlots() = runBlocking {
+        val repaired = buildJsonObject {
+            put("baseCaption", "outdoors"); put("playerInScene", true)
+            putJsonArray("characters") { repeat(NOVEL_AI_MAX_CHARACTER_PROMPTS) { index ->
+                addJsonObject { put("caption", "standing"); put("sourceId", if (index == 0) "player" else "new") }
+            } }
+        }.toString()
+        val original = repaired.replace(",\"sourceId\":\"player\"", "")
+        withResponses(listOf(original, repaired)) { server ->
+            val words = captions(designWire(server, direct))
+            assertEquals(NOVEL_AI_MAX_CHARACTER_PROMPTS, words.size)
+            assertEquals("silver_hair, standing", words[0]); assertTrue(words.drop(1).all { it == "standing" })
+            assertEquals(2, server.requests.size)
+        }
+    }
+
     @Test fun legalJsonMissingPresenceGetsOneRepairWithOriginalSceneAndFixedWordsInOnlyPlayerSlot() = runBlocking {
         for (natural in listOf(false, true)) withResponses(listOf(missing, visible)) { server ->
             val wire = designWire(server, direct, natural)
@@ -354,7 +427,7 @@ class PlayerImageDesignRepairTest {
         withResponses(listOf(raw, raw, absent)) { server ->
             val error = runCatching { designWire(server, direct) }.exceptionOrNull()
             assertTrue(error!!.message.orEmpty().contains("上限"))
-            assertEquals(2, server.requests.size)
+            assertEquals(1, server.requests.size)
             assertEquals(0, server.serializedImageRequests.get())
         }
     }
