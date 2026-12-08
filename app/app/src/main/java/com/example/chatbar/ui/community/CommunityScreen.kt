@@ -572,14 +572,18 @@ private fun CharacterDetailContent(detail: CommunityItemDetail.Character) {
     DetailSection("人物 ${card.characters.size}") {
         card.characters.forEachIndexed { index, character ->
             DetailField("${index + 1}. ${character.name}", buildString {
-                appendLabeled("简介", character.profile)
-                appendLabeled("外貌", character.appearance)
-                appendLabeled("服装", character.clothing)
-                appendLabeled("能力", character.abilities)
-                appendLabeled("习惯", character.habits)
-                appendLabeled("背景", character.background)
-                appendLabeled("关系", character.relationships)
-                appendLabeled("语气", character.speakingStyle)
+                if (card.usesUnifiedCharacterInfo) {
+                    appendLabeled("角色信息", character.unifiedInfo)
+                } else {
+                    appendLabeled("简介", character.profile)
+                    appendLabeled("外貌", character.appearance)
+                    appendLabeled("服装", character.clothing)
+                    appendLabeled("能力", character.abilities)
+                    appendLabeled("习惯", character.habits)
+                    appendLabeled("背景", character.background)
+                    appendLabeled("关系", character.relationships)
+                    appendLabeled("语气", character.speakingStyle)
+                }
                 appendLabeled("生图提示词", character.imagePrompt)
             })
         }

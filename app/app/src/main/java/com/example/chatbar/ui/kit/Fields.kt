@@ -69,6 +69,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import java.io.File
@@ -82,6 +83,7 @@ fun CbField(
     description: String? = null,
     error: String? = null,
     onFullscreenEdit: (() -> Unit)? = null,
+    fullscreenTouchSize: Dp = 22.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = ChatBarTheme.colors
@@ -92,7 +94,7 @@ fun CbField(
                 Spacer(Modifier.width(ChatBarSpacing.xs))
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(fullscreenTouchSize)
                         .clip(RoundedCornerShape(ChatBarShape.xs))
                         .clickable(role = Role.Button, onClick = onFullscreenEdit),
                     contentAlignment = Alignment.Center

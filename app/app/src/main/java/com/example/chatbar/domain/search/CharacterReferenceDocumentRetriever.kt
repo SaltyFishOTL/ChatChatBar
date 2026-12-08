@@ -172,6 +172,10 @@ internal fun buildCharacterReferenceDocumentQuery(
             CharacterEditMode.STRUCTURED -> currentCard.characters.forEachIndexed { index, character ->
                 appendLine("人物 ${index + 1}：")
                 appendCardQueryField("姓名", character.name)
+                if (currentCard.usesUnifiedCharacterInfo) {
+                    appendCardQueryField("角色信息", character.unifiedInfo)
+                    return@forEachIndexed
+                }
                 appendCardQueryField("简介", character.profile)
                 appendCardQueryField("外貌", character.appearance)
                 appendCardQueryField("服装", character.clothing)

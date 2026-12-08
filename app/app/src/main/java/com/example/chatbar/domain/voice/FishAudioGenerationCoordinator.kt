@@ -78,6 +78,7 @@ private data class VoiceGenerationTarget(
     val anchorId: String?,
     val sourceOrder: Long,
     val character: CharacterInfo,
+    val speakingStyle: String,
     val sourceKind: String
 )
 
@@ -916,6 +917,7 @@ class FishAudioGenerationCoordinator(
                     anchorId = null,
                     sourceOrder = 0L,
                     character = character,
+                    speakingStyle = if (context.card.usesUnifiedCharacterInfo) character.unifiedInfo else character.speakingStyle,
                     sourceKind = VoiceGenerationPolicy.sourceKind(segment)
                 )
             )
@@ -943,6 +945,7 @@ class FishAudioGenerationCoordinator(
                 anchorId = anchored.anchor.id,
                 sourceOrder = anchored.anchor.sourceOrder,
                 character = character,
+                speakingStyle = if (context.card.usesUnifiedCharacterInfo) character.unifiedInfo else character.speakingStyle,
                 sourceKind = VoiceGenerationPolicy.sourceKind(segment)
             )
         }
@@ -1083,7 +1086,7 @@ class FishAudioGenerationCoordinator(
         id = targetId,
         text = text,
         characterName = character.name,
-        speakingStyle = character.speakingStyle
+        speakingStyle = speakingStyle
     )
 
     private fun normalizeVoiceText(value: String): String =

@@ -302,7 +302,18 @@ class CharacterRewriteService(
                     )
                     val kept = current.characters
                         .filterNot { it.id in deletedIds }
-                        .map { it.toFullRewriteDraft(patchesById[it.id]) }
+                        .map { existing ->
+                            val patch = patchesById[existing.id]
+                            if (current.usesUnifiedCharacterInfo) {
+                                (patch ?: CharacterRewriteCharacterDraft()).copy(
+                                    id = existing.id,
+                                    name = patch?.name.patch(existing.name),
+                                    imagePrompt = patch?.imagePrompt.patch(existing.imagePrompt)
+                                )
+                            } else {
+                                existing.toFullRewriteDraft(patch)
+                            }
+                        }
                     CharacterRewriteDraft(
                         name = normalized.name.patch(current.name),
                         greeting = normalized.greeting.patch(current.greeting),
@@ -337,7 +348,9 @@ class CharacterRewriteService(
                     defaultImageNegativePrompt = PromptTemplates.effectiveCharacterNaiNegativePrompt(
                         current.defaultImageNegativePrompt
                     ),
-                    characters = mergeStructuredCharacters(current.characters, normalized, idFactory)
+                    characters = mergeStructuredCharacters(
+                        current.characters, normalized, idFactory, current.usesUnifiedCharacterInfo
+                    )
                 )
                 CharacterEditMode.FREEFORM -> current.copy(
                     name = normalized.name.patch(current.name),
@@ -361,7 +374,10 @@ private fun CharacterCard.toRewriteCurrent(): JsonObject = buildJsonObject {
     putNonBlank("defaultImagePrompt", defaultImagePrompt)
     when (editMode) {
         CharacterEditMode.STRUCTURED -> {
-            val visibleCharacters = characters.mapNotNull(CharacterInfo::toRewriteCurrentCharacter)
+            val visibleCharacters = characters.mapNotNull { character ->
+                val active = if (usesUnifiedCharacterInfo) CharacterUnifiedInfoPolicy.forSectionBasedAi(character) else character
+                active.toRewriteCurrentCharacter()
+            }
             if (visibleCharacters.isNotEmpty()) {
                 put("characters", buildJsonArray {
                     visibleCharacters.forEach { add(it) }
@@ -462,13 +478,21 @@ private fun CharacterRewriteCharacterDraft.toFullNewCharacterDraft(): CharacterR
 private fun mergeStructuredCharacters(
     current: List<CharacterInfo>,
     draft: CharacterRewriteDraft,
-    idFactory: () -> String
+    idFactory: () -> String,
+    mergeCharacterInfo: Boolean
 ): List<CharacterInfo> {
     val deletedIds = draft.deleteCharacterIds.map(String::trim).filter(String::isNotBlank).toSet()
     val (patchesById, additions) = resolveRewriteCharacterTargets(current, deletedIds, draft.characters)
     val kept = current
         .filterNot { it.id in deletedIds }
-        .map { existing -> patchesById[existing.id]?.let(existing::rewriteWith) ?: existing }
+        .map { existing ->
+            val patch = patchesById[existing.id]
+            when {
+                patch == null -> existing
+                mergeCharacterInfo -> existing.rewriteUnifiedWith(patch)
+                else -> existing.rewriteWith(patch)
+            }
+        }
         .toMutableList()
     additions.forEach { addition ->
         kept += CharacterInfo(
@@ -483,7 +507,7 @@ private fun mergeStructuredCharacters(
             relationships = addition.relationships.orEmpty(),
             speakingStyle = addition.speakingStyle.orEmpty(),
             imagePrompt = addition.imagePrompt.orEmpty()
-        )
+        ).let { if (mergeCharacterInfo) CharacterUnifiedInfoPolicy.seed(it) else it }
     }
     return kept
 }
@@ -547,6 +571,28 @@ private fun CharacterInfo.rewriteWith(draft: CharacterRewriteCharacterDraft): Ch
         speakingStyle = draft.speakingStyle.patch(speakingStyle),
         imagePrompt = draft.imagePrompt.patch(imagePrompt)
     )
+
+private fun CharacterInfo.rewriteUnifiedWith(draft: CharacterRewriteCharacterDraft): CharacterInfo {
+    val changedProfile = draft.profile?.takeIf { it != unifiedInfo.trim() && it != profile.trim() }.orEmpty()
+    val updatedSections = CharacterInfo(
+        id = id,
+        name = name,
+        profile = changedProfile,
+        appearance = draft.appearance?.takeIf { it != appearance.trim() }.orEmpty(),
+        clothing = draft.clothing?.takeIf { it != clothing.trim() }.orEmpty(),
+        abilities = draft.abilities?.takeIf { it != abilities.trim() }.orEmpty(),
+        habits = draft.habits?.takeIf { it != habits.trim() }.orEmpty(),
+        background = draft.background?.takeIf { it != background.trim() }.orEmpty(),
+        relationships = draft.relationships?.takeIf { it != relationships.trim() }.orEmpty(),
+        speakingStyle = draft.speakingStyle?.takeIf { it != speakingStyle.trim() }.orEmpty()
+    )
+    val text = CharacterUnifiedInfoPolicy.composeFromSections(updatedSections)
+    return copy(
+        name = draft.name.patch(name),
+        imagePrompt = draft.imagePrompt.patch(imagePrompt),
+        unifiedInfo = if (changedProfile.isBlank()) CharacterUnifiedInfoPolicy.append(unifiedInfo, text) else text
+    )
+}
 
 private fun CharacterRewriteDraft.constrainedTo(currentCard: CharacterCard): CharacterRewriteDraft {
     val normalized = normalized()

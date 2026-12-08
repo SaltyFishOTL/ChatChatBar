@@ -65,6 +65,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -121,6 +122,8 @@ import com.example.chatbar.data.local.entity.WorldBookEntry
 import com.example.chatbar.data.local.entity.WorldBookPosition
 import com.example.chatbar.domain.card.CharacterAutoFillDraft
 import com.example.chatbar.domain.card.CharacterSectionImportPolicy
+import com.example.chatbar.domain.card.copyText
+import com.example.chatbar.domain.card.CharacterAutoFillService
 import com.example.chatbar.domain.card.CharacterSectionSelection
 import com.example.chatbar.domain.card.CharacterTextSection
 import com.example.chatbar.domain.draft.CharacterOpenModalKind
@@ -293,6 +296,7 @@ fun CharacterEditScreen(
 
     var editCharacter by remember { mutableStateOf<CharacterInfo?>(null) }
     var characterDialogDraft by remember { mutableStateOf<CharacterInfo?>(null) }
+    val characterDialogScroll = remember(characterDialogDraft?.id) { ScrollState(0) }
     var showCharacterDialog by remember { mutableStateOf(false) }
     var showAutoFillDialog by remember { mutableStateOf(false) }
     var showRewriteDialog by remember { mutableStateOf(false) }
@@ -310,6 +314,7 @@ fun CharacterEditScreen(
     }
     var pendingImageCrop by remember { mutableStateOf<PendingImageCrop?>(null) }
     var pendingEditMode by remember { mutableStateOf<CharacterEditMode?>(null) }
+    var confirmSplitCharacterInfo by remember { mutableStateOf(false) }
     var confirmConvertToFreeform by remember { mutableStateOf(false) }
     var fullscreenField by remember { mutableStateOf<Pair<String, String>?>(null) }
     var fullscreenOnChange by remember { mutableStateOf<((String) -> Unit)?>(null) }
@@ -772,6 +777,32 @@ fun CharacterEditScreen(
                 )
             }
             if (viewModel.editMode == CharacterEditMode.STRUCTURED) {
+                val changeMergeMode: (Boolean) -> Unit = { enabled ->
+                    if (!enabled && viewModel.charactersList.any { it.unifiedInfo.isNotBlank() }) {
+                        confirmSplitCharacterInfo = true
+                    } else {
+                        viewModel.updateMergeCharacterInfo(enabled)
+                    }
+                }
+                CbSurface(Modifier.fillMaxWidth(), border = BorderStroke(1.dp, ChatBarTheme.colors.border)) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .toggleable(viewModel.mergeCharacterInfo, role = Role.Switch, onValueChange = changeMergeMode)
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            CbText("合并人物信息", style = ChatBarTheme.typography.label)
+                            CbText(
+                                "将每位人物的简介、外貌、服装、能力、习惯、背景等合并为单个【角色信息】栏位，保留头像、识图、音色与生图提示词。",
+                                style = ChatBarTheme.typography.caption,
+                                color = ChatBarTheme.colors.mutedForeground
+                            )
+                        }
+                        CbSwitch(viewModel.mergeCharacterInfo, onCheckedChange = null)
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     CbButton(
                         "导入其他角色卡角色",
@@ -801,7 +832,8 @@ fun CharacterEditScreen(
                         variant = ButtonVariant.Outline
                     )
                     CbText(
-                        "按姓名、简介、外貌等字段整理为清晰自由文本；原分段数据继续保留。",
+                        if (viewModel.mergeCharacterInfo) "按人物名称和角色信息整理为自由文本；原分段数据继续保留。"
+                        else "按姓名、简介、外貌等字段整理为清晰自由文本；原分段数据继续保留。",
                         color = ChatBarTheme.colors.mutedForeground,
                         style = ChatBarTheme.typography.caption
                     )
@@ -821,6 +853,7 @@ fun CharacterEditScreen(
                     CharacterRow(
                         character = character,
                         canDelete = true,
+                        mergeCharacterInfo = viewModel.mergeCharacterInfo,
                         onEnabledChange = { checked ->
                             viewModel.charactersList[index] = character.copy(enabled = checked)
                             viewModel.scheduleDraftSave()
@@ -1100,7 +1133,7 @@ fun CharacterEditScreen(
         )
     }
 
-    if (showCharacterDialog) {
+    if (showCharacterDialog && charDlgFullscreen == null) {
         val characterDraft = characterDialogDraft ?: editCharacter ?: CharacterInfo.create("")
         CharacterDialog(
             original = editCharacter,
@@ -1110,6 +1143,8 @@ fun CharacterEditScreen(
                     existing.name.trim().equals(characterDraft.name.trim(), ignoreCase = true)
             },
             structured = viewModel.editMode == CharacterEditMode.STRUCTURED,
+            mergeCharacterInfo = viewModel.mergeCharacterInfo,
+            characterScrollState = characterDialogScroll,
             avatarImageState = avatarImageState,
             appearanceImageState = appearanceImageState,
             appearanceProgress = viewModel.appearanceProgress,
@@ -1144,24 +1179,32 @@ fun CharacterEditScreen(
             },
             onPickAppearanceImage = {
                 pickImage { path ->
-                    viewModel.generateCharacterAppearanceFromImage(characterDraft, path)
+                    val current = characterDialogDraft
+                    if (showCharacterDialog && current?.id == characterDraft.id) {
+                        viewModel.generateCharacterAppearanceFromImage(current, path)
+                    } else {
+                        viewModel.deleteTransientImage(path)
+                    }
                 }
+            },
+            onRetryAppearanceImage = {
+                viewModel.retryCharacterAppearanceFromImage(characterDialogDraft ?: characterDraft)
+            },
+            onEditAppearanceImage = { appearance, clothing ->
+                viewModel.updateCharacterAppearanceDraft(characterDraft.id, appearance, clothing)
             },
             onCancelAppearanceImage = viewModel::cancelCharacterAppearanceImageGeneration,
             onDiscardAppearanceImage = {
                 viewModel.clearCharacterAppearanceImageCandidate(characterDraft.id)
             },
             onApplyAppearanceImage = {
-                viewModel.applyCharacterAppearanceImageCandidate(characterDraft.id)?.let { draft ->
-                    val currentDraft = characterDialogDraft ?: characterDraft
-                    val updated = currentDraft.copy(
-                        appearance = draft.appearance.ifBlank { currentDraft.appearance },
-                        clothing = draft.clothing.ifBlank { currentDraft.clothing }
-                    )
+                viewModel.applyCharacterAppearanceImageCandidate(characterDialogDraft ?: characterDraft)?.let { updated ->
                     characterDialogDraft = updated
                     viewModel.updateOpenModalState(
                         CharacterOpenModalState(CharacterOpenModalKind.CHARACTER, character = updated)
                     )
+                    val message = if (viewModel.mergeCharacterInfo) "已追加到角色信息" else "已应用外貌与服装"
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 }
             },
             onClearAvatar = { currentPath ->
@@ -1210,6 +1253,7 @@ fun CharacterEditScreen(
             dialogVisible = pendingCoverImageGeneration == null,
             onCropCoverAvatar = ::cropCoverAvatar,
             state = autoFillState,
+            unifiedCurrentCharacters = viewModel.charactersList.toList().takeIf { viewModel.mergeCharacterInfo },
             progress = viewModel.autoFillProgress,
             models = autoFillModels,
             defaultModelId = autoFillDefaultModelId,
@@ -1426,6 +1470,21 @@ fun CharacterEditScreen(
             )
         }
     }
+    if (confirmSplitCharacterInfo) {
+        CbDialog(
+            onDismissRequest = { confirmSplitCharacterInfo = false },
+            title = "切回分项编辑？",
+            dismiss = { CbButton("取消", { confirmSplitCharacterInfo = false }, variant = ButtonVariant.Ghost) },
+            confirm = {
+                CbButton("切回分项", {
+                    viewModel.updateMergeCharacterInfo(false)
+                    confirmSplitCharacterInfo = false
+                })
+            }
+        ) {
+            CbText("将恢复使用各分项原有内容，合并后的【角色信息】正文会保留但不参与发送。")
+        }
+    }
     if (confirmConvertToFreeform && viewModel.editMode == CharacterEditMode.STRUCTURED) {
         CbDialog(
             onDismissRequest = { confirmConvertToFreeform = false },
@@ -1568,8 +1627,9 @@ private fun CharacterCardCharacterImportDialog(
 ) {
     var selectedCardId by remember(cards) { mutableStateOf(cards.firstOrNull()?.id) }
     val selectedCard = cards.firstOrNull { it.id == selectedCardId }
+    val transferableSections = CharacterSectionImportPolicy.transferableSections(selectedCard?.usesUnifiedCharacterInfo == true)
     val availableSections = selectedCard?.characters.orEmpty().associate { character ->
-        character.id to CharacterSectionImportPolicy.transferableSections.filter { section ->
+        character.id to transferableSections.filter { section ->
             CharacterSectionImportPolicy.sectionValue(character, section).isNotBlank()
         }.toSet()
     }
@@ -2062,6 +2122,7 @@ private fun characterDraftSnapshot(viewModel: CharacterEditViewModel): String = 
     append(viewModel.chatBackground.orEmpty()).append('|')
     append(viewModel.chatBackgroundImages.joinToString("\u001e")).append('|')
     append(viewModel.editMode.name).append('|')
+    append(viewModel.mergeCharacterInfo).append('|')
     append(viewModel.basicSetting).append('|')
     append(viewModel.freeformCharacterText).append('|')
     append(viewModel.defaultImagePrompt).append('|')
@@ -2083,6 +2144,7 @@ private fun characterDraftSnapshot(viewModel: CharacterEditViewModel): String = 
             it.enabled.toString(),
             it.name,
             it.profile,
+            it.unifiedInfo,
             it.appearance,
             it.appearanceImage.orEmpty(),
             it.clothing,
@@ -2321,6 +2383,7 @@ private fun CharacterRow(
     character: CharacterInfo,
     canDelete: Boolean,
     showProfile: Boolean = true,
+    mergeCharacterInfo: Boolean = false,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onEnabledChange: ((Boolean) -> Unit)? = null
@@ -2333,8 +2396,14 @@ private fun CharacterRow(
             }
             Column(Modifier.weight(1f)) {
                 CbText(character.name.ifBlank { "未命名角色" }, style = ChatBarTheme.typography.heading)
-                if (showProfile && character.profile.isNotBlank()) {
-                    CbText(character.profile, color = ChatBarTheme.colors.mutedForeground, maxLines = 1)
+                val summary = if (mergeCharacterInfo) {
+                    remember(character.unifiedInfo) {
+                        character.unifiedInfo.lineSequence().map(String::trim)
+                            .filter(String::isNotBlank).take(2).joinToString(" ")
+                    }
+                } else character.profile
+                if (showProfile && summary.isNotBlank()) {
+                    CbText(summary, color = ChatBarTheme.colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 character.fishAudioVoice?.let { voice ->
                     CbText("音色：${voice.title}", color = ChatBarTheme.colors.mutedForeground, maxLines = 1)
@@ -2374,6 +2443,7 @@ private fun CharacterAutoFillDialog(
     dialogVisible: Boolean,
     onCropCoverAvatar: (String) -> Unit,
     state: CharacterAutoFillUiState,
+    unifiedCurrentCharacters: List<CharacterInfo>?,
     progress: AiStreamProgress,
     models: List<ModelConfig>,
     defaultModelId: String?,
@@ -2660,7 +2730,7 @@ private fun CharacterAutoFillDialog(
                 }
             }
             state.draft?.let { draft ->
-                AutoFillDraftPreview(draft)
+                AutoFillDraftPreview(draft, unifiedCurrentCharacters)
                 CbDivider()
             }
             if (state.streamingText.isNotBlank() && state.draft == null) {
@@ -3276,31 +3346,54 @@ private fun CoverImagePreview(
 }
 
 @Composable
-private fun AutoFillDraftPreview(draft: CharacterAutoFillDraft) {
+private fun AutoFillDraftPreview(draft: CharacterAutoFillDraft, unifiedCurrentCharacters: List<CharacterInfo>?) {
+    val unifiedPreview = remember(draft, unifiedCurrentCharacters) {
+        unifiedCurrentCharacters?.let { current ->
+            var previewId = 0
+            val byId = current.associateBy { it.id }
+            CharacterAutoFillService.mergeCharacters(
+                current,
+                draft.characters,
+                idFactory = { "__autofill_preview_${previewId++}" },
+                mergeCharacterInfo = true
+            ).filter { it != byId[it.id] }
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         CbText("候选预览", style = ChatBarTheme.typography.heading)
         PreviewField("角色卡名称", draft.name)
         PreviewField("开场白", draft.greeting)
         PreviewField("基本设定", draft.basicSetting)
         PreviewField("NovelAI 默认风格", draft.defaultImagePrompt)
-        draft.characters.forEachIndexed { index, character ->
-            CbSurface(
-                Modifier.fillMaxWidth(),
-                border = BorderStroke(1.dp, ChatBarTheme.colors.border)
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CbText("人物 ${index + 1}: ${character.name.ifBlank { "未命名" }}", style = ChatBarTheme.typography.heading)
-                    CharacterPreviewField("简介", character.profile)
-                    CharacterPreviewField("外貌", character.appearance)
-                    CharacterPreviewField("服装", character.clothing)
-                    CharacterPreviewField("能力", character.abilities)
-                    CharacterPreviewField("习惯/爱好", character.habits)
-                    CharacterPreviewField("背景", character.background)
-                    CharacterPreviewField("关系", character.relationships)
-                    CharacterPreviewField("语气", character.speakingStyle)
+        if (unifiedPreview != null) {
+            unifiedPreview.forEachIndexed { index, character ->
+                CandidateCharacterPreview(index, character.name) {
+                    CharacterPreviewField("角色信息", character.unifiedInfo)
                     CharacterPreviewField("NAI 人物提示词", character.imagePrompt)
                 }
             }
+        } else draft.characters.forEachIndexed { index, character ->
+            CandidateCharacterPreview(index, character.name) {
+                CharacterPreviewField("简介", character.profile)
+                CharacterPreviewField("外貌", character.appearance)
+                CharacterPreviewField("服装", character.clothing)
+                CharacterPreviewField("能力", character.abilities)
+                CharacterPreviewField("习惯/爱好", character.habits)
+                CharacterPreviewField("背景", character.background)
+                CharacterPreviewField("关系", character.relationships)
+                CharacterPreviewField("语气", character.speakingStyle)
+                CharacterPreviewField("NAI 人物提示词", character.imagePrompt)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CandidateCharacterPreview(index: Int, name: String, content: @Composable () -> Unit) {
+    CbSurface(Modifier.fillMaxWidth(), border = BorderStroke(1.dp, ChatBarTheme.colors.border)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            CbText("人物 ${index + 1}: ${name.ifBlank { "未命名" }}", style = ChatBarTheme.typography.heading)
+            content()
         }
     }
 }
@@ -3642,131 +3735,168 @@ private fun PromptDebugBlock(title: String, text: String) {
 
 @Composable
 private fun CharacterAppearanceImageEditor(
-    character: CharacterInfo,
+    characterId: String,
     state: CharacterAppearanceImageUiState,
+    mergeCharacterInfo: Boolean,
+    progress: AiStreamProgress,
     onPick: () -> Unit,
+    onRetry: () -> Unit,
     onCancel: () -> Unit,
     onDiscard: () -> Unit,
-    onApply: () -> Unit
+    onApply: () -> Unit,
+    onEdit: (String, String) -> Unit,
+    onFullscreen: (String, String, (String) -> Unit) -> Unit
 ) {
-    val activeState = state.takeIf { it.characterId == character.id }
-    CbField(
-        "从图片填充外貌与服装",
-        description = "优先使用当前对话模型；若它不是多模态模型，则使用其关联视觉模型。应用后只替换有识别结果的字段。"
-    ) {
-        CbButton(
-            if (activeState?.sourcePath.isNullOrBlank()) "上传图片并识别" else "重新上传并识别",
-            onPick,
-            modifier = Modifier.fillMaxWidth(),
-            enabled = activeState?.isGenerating != true,
-            variant = ButtonVariant.Outline
-        )
-    }
-    activeState?.takeIf { stateValue ->
-        stateValue.isGenerating ||
-            !stateValue.sourcePath.isNullOrBlank() ||
-            stateValue.draft != null ||
-            !stateValue.error.isNullOrBlank()
-    }?.let { active ->
-        CbSurface(
-            Modifier.fillMaxWidth(),
-            color = ChatBarTheme.colors.muted,
-            border = BorderStroke(
-                1.dp,
-                if (active.error.isNullOrBlank()) {
-                    ChatBarTheme.colors.border
-                } else {
-                    ChatBarTheme.colors.destructive
-                }
-            )
+    val active = state.takeIf { it.characterId == characterId }
+    val sourcePath = active?.sourcePath
+    if (active == null || sourcePath == null) {
+        CbField(
+            "从图片识别外貌与服装",
+            description = "识别结果可先修改或复制，再决定是否应用。"
         ) {
-            Column(
-                Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                active.sourcePath?.takeIf(String::isNotBlank)?.let { path ->
+            CbButton(
+                "上传图片并识别",
+                onPick,
+                variant = ButtonVariant.Outline,
+                icon = AppIcons.AddPhotoAlternate
+            )
+        }
+        return
+    }
+
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val currentState by rememberUpdatedState(active)
+    val currentEdit by rememberUpdatedState(onEdit)
+    fun copyText(text: String, message: String) {
+        clipboard.setText(AnnotatedString(text))
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+    var showImage by remember(sourcePath) { mutableStateOf(false) }
+    val colors = ChatBarTheme.colors
+    CbSurface(
+        Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, colors.border)
+    ) {
+        Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(48.dp).clickable(role = Role.Button) { showImage = true },
+                    contentAlignment = Alignment.CenterStart
+                ) {
                     AsyncImage(
-                        model = path,
-                        contentDescription = "待识别人物参考图",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(ChatBarTheme.colors.background),
-                        contentScale = ContentScale.Fit
+                        model = sourcePath,
+                        contentDescription = "预览识别参考图",
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(ChatBarShape.md)),
+                        contentScale = ContentScale.Crop
                     )
                 }
-                active.modelRoute?.let { route ->
+                Column(Modifier.weight(1f)) {
                     CbText(
-                        if (route.usesLinkedVisionModel) {
-                            "当前对话模型：${route.currentModelLabel} · 视觉模型：${route.analysisModelLabel}"
-                        } else {
-                            "当前对话模型：${route.analysisModelLabel}"
-                        },
-                        color = ChatBarTheme.colors.mutedForeground,
-                        style = ChatBarTheme.typography.caption
+                        if (active.isGenerating) "正在识别…" else active.statusText,
+                        style = ChatBarTheme.typography.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    active.modelRoute?.let { route ->
+                        val prefix = if (route.usesLinkedVisionModel) "视觉模型" else "对话模型"
+                        CbText(
+                            "$prefix · ${route.analysisModelLabel}",
+                            color = colors.mutedForeground,
+                            style = ChatBarTheme.typography.caption,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 if (active.isGenerating) {
-                    CbProgress(0.2f)
+                    CbIconButton(AppIcons.Stop, "取消识别", onCancel, Modifier.size(48.dp), tint = colors.destructive)
+                } else {
+                    CbIconButton(AppIcons.Refresh, "重试识别", onRetry, Modifier.size(48.dp))
+                    CbIconButton(AppIcons.AddPhotoAlternate, "更换图片并重新识别", onPick, Modifier.size(48.dp))
+                    CbIconButton(AppIcons.Close, "关闭识别卡片", onDiscard, Modifier.size(48.dp))
                 }
-                CbText(
-                    active.statusText,
-                    color = ChatBarTheme.colors.mutedForeground,
-                    style = ChatBarTheme.typography.caption
+            }
+            if (active.isGenerating) {
+                CbProgress(0.2f)
+                AiStreamProgressPanel(progress)
+            }
+            active.error?.let { CbText(it, color = colors.destructive, style = ChatBarTheme.typography.caption) }
+            if (active.hasResult) {
+                AppearanceResultField(
+                    label = "外貌特征",
+                    value = active.appearanceText,
+                    placeholder = "未识别出外貌特征，可手动补充",
+                    enabled = !active.isGenerating,
+                    onChange = { currentEdit(it, currentState.clothingText) },
+                    onCopy = { copyText(active.appearanceText, "已复制外貌特征") },
+                    onFullscreen = onFullscreen
                 )
-                active.draft?.let { draft ->
-                    CharacterPreviewField(
-                        "外貌特征",
-                        draft.appearance.ifBlank { "图片中未清楚展示" }
+                AppearanceResultField(
+                    label = "服装",
+                    value = active.clothingText,
+                    placeholder = "未识别出服装，可手动补充",
+                    enabled = !active.isGenerating,
+                    onChange = { currentEdit(currentState.appearanceText, it) },
+                    onCopy = { copyText(active.clothingText, "已复制服装") },
+                    onFullscreen = onFullscreen
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                ) {
+                    CbButton(
+                        "全部复制",
+                        { copyText(active.result.copyText(), "已复制外貌与服装") },
+                        enabled = active.canApply,
+                        variant = ButtonVariant.Outline,
+                        size = ButtonSize.Sm,
+                        icon = AppIcons.ContentCopy
                     )
-                    CharacterPreviewField(
-                        "服装",
-                        draft.clothing.ifBlank { "图片中未清楚展示" }
+                    CbButton(
+                        if (mergeCharacterInfo) "追加" else "应用",
+                        onApply,
+                        enabled = active.canApply,
+                        size = ButtonSize.Sm,
+                        icon = AppIcons.Check
                     )
-                }
-                active.error?.takeIf(String::isNotBlank)?.let { error ->
-                    CbText(error, color = ChatBarTheme.colors.destructive)
-                }
-                when {
-                    active.isGenerating -> {
-                        CbButton(
-                            "取消识别",
-                            onCancel,
-                            modifier = Modifier.fillMaxWidth(),
-                            variant = ButtonVariant.Destructive
-                        )
-                    }
-                    active.draft != null -> {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CbButton(
-                                "丢弃",
-                                onDiscard,
-                                modifier = Modifier.weight(1f),
-                                variant = ButtonVariant.Ghost
-                            )
-                            CbButton(
-                                "应用并替换",
-                                onApply,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                    else -> {
-                        CbButton(
-                            "丢弃",
-                            onDiscard,
-                            modifier = Modifier.fillMaxWidth(),
-                            variant = ButtonVariant.Ghost
-                        )
-                    }
                 }
             }
         }
     }
+    if (showImage) ImagePreviewDialog(path = sourcePath, onDismiss = { showImage = false })
+}
+
+@Composable
+private fun AppearanceResultField(
+    label: String,
+    value: String,
+    placeholder: String,
+    enabled: Boolean,
+    onChange: (String) -> Unit,
+    onCopy: () -> Unit,
+    onFullscreen: (String, String, (String) -> Unit) -> Unit
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        CbText(label, Modifier.weight(1f), style = ChatBarTheme.typography.label)
+        CbIconButton(AppIcons.ContentCopy, "复制$label", onCopy, Modifier.size(48.dp), enabled = value.isNotBlank())
+        CbIconButton(
+            AppIcons.OpenInFull,
+            "全屏编辑$label",
+            { onFullscreen(label, value, onChange) },
+            Modifier.size(48.dp),
+            enabled = enabled
+        )
+    }
+    CbInput(
+        value,
+        onChange,
+        placeholder = placeholder,
+        enabled = enabled,
+        singleLine = false,
+        minLines = 3,
+        maxLines = 6
+    )
 }
 
 @Composable
@@ -3775,6 +3905,8 @@ internal fun CharacterDialog(
     value: CharacterInfo,
     nameConflict: Boolean,
     structured: Boolean,
+    mergeCharacterInfo: Boolean = false,
+    characterScrollState: ScrollState = rememberScrollState(),
     avatarImageState: CharacterAvatarImageUiState,
     appearanceImageState: CharacterAppearanceImageUiState,
     appearanceProgress: AiStreamProgress,
@@ -3785,6 +3917,8 @@ internal fun CharacterDialog(
     onDismiss: () -> Unit,
     onPickImage: (((String) -> Unit) -> Unit),
     onPickAppearanceImage: () -> Unit,
+    onRetryAppearanceImage: () -> Unit = {},
+    onEditAppearanceImage: (String, String) -> Unit = { _, _ -> },
     onCancelAppearanceImage: () -> Unit,
     onDiscardAppearanceImage: () -> Unit,
     onApplyAppearanceImage: () -> Unit,
@@ -3805,7 +3939,6 @@ internal fun CharacterDialog(
     var promptValue by remember(value.id) { mutableStateOf(TextFieldValue(value.imagePrompt)) }
     var promptFocused by remember(value.id) { mutableStateOf(false) }
     var promptFullscreen by remember(value.id) { mutableStateOf(false) }
-    val characterScrollState = rememberScrollState()
     LaunchedEffect(value.imagePrompt) {
         if (promptValue.text != value.imagePrompt) promptValue = TextFieldValue(value.imagePrompt)
     }
@@ -3847,7 +3980,7 @@ internal fun CharacterDialog(
             if (nameConflict) {
                 CbText("人物名称不能重复。", color = ChatBarTheme.colors.destructive, style = ChatBarTheme.typography.caption)
             }
-            if (structured) {
+            if (structured && !mergeCharacterInfo) {
                 CbField("简介", onFullscreenEdit = { onFullscreen("简介", value.profile, { onValueChange(value.copy(profile = it)) }) }) {
                     CbInput(value.profile, { onValueChange(value.copy(profile = it)) }, placeholder = "一句话概括身份设定", singleLine = false, minLines = 2)
                 }
@@ -3871,15 +4004,38 @@ internal fun CharacterDialog(
                 onDownloadCandidate = { path -> onSaveAvatarToGallery(path) }
             )
             if (structured) {
-            CharacterAppearanceImageEditor(
-                character = value,
-                state = appearanceImageState,
-                onPick = onPickAppearanceImage,
-                onCancel = onCancelAppearanceImage,
-                onDiscard = onDiscardAppearanceImage,
-                onApply = onApplyAppearanceImage
-            )
-            if (appearanceImageState.characterId == value.id) AiStreamProgressPanel(appearanceProgress)
+                CharacterAppearanceImageEditor(
+                    characterId = value.id,
+                    state = appearanceImageState,
+                    mergeCharacterInfo = mergeCharacterInfo,
+                    progress = appearanceProgress,
+                    onPick = onPickAppearanceImage,
+                    onRetry = onRetryAppearanceImage,
+                    onCancel = onCancelAppearanceImage,
+                    onDiscard = onDiscardAppearanceImage,
+                    onApply = onApplyAppearanceImage,
+                    onEdit = onEditAppearanceImage,
+                    onFullscreen = onFullscreen
+                )
+            }
+            if (structured && mergeCharacterInfo) {
+                val updateInfo: (String) -> Unit = { onValueChange(value.copy(unifiedInfo = it)) }
+                CbField(
+                    "角色信息",
+                    onFullscreenEdit = { onFullscreen("角色信息", value.unifiedInfo, updateInfo) },
+                    fullscreenTouchSize = 48.dp
+                ) {
+                    CbInput(
+                        value.unifiedInfo,
+                        updateInfo,
+                        placeholder = "自由编写该角色的简介、外貌、服装、能力、习惯爱好、背景经历、人际关系、语气与口癖…",
+                        singleLine = false,
+                        minLines = 8,
+                        maxLines = 12
+                    )
+                }
+            }
+            if (structured && !mergeCharacterInfo) {
             CbField("外貌特征", onFullscreenEdit = { onFullscreen("外貌特征", value.appearance, { onValueChange(value.copy(appearance = it)) }) }) {
                 CbInput(value.appearance, { onValueChange(value.copy(appearance = it)) }, singleLine = false, minLines = 2)
             }

@@ -408,14 +408,17 @@ class CharacterAutoFillService(
                 defaultImageNegativePrompt = PromptTemplates.effectiveCharacterNaiNegativePrompt(
                     current.defaultImageNegativePrompt
                 ),
-                characters = mergeCharacters(current.characters, normalizedDraft.characters, idFactory)
+                characters = mergeCharacters(
+                    current.characters, normalizedDraft.characters, idFactory, current.usesUnifiedCharacterInfo
+                )
             )
         }
 
         fun mergeCharacters(
             current: List<CharacterInfo>,
             draft: List<CharacterAutoFillCharacterDraft>,
-            idFactory: () -> String = { UUID.randomUUID().toString() }
+            idFactory: () -> String = { UUID.randomUUID().toString() },
+            mergeCharacterInfo: Boolean = false
         ): List<CharacterInfo> {
             val draftCharacters = draft
                 .map(CharacterAutoFillCharacterDraft::normalized)
@@ -423,19 +426,19 @@ class CharacterAutoFillService(
             if (draftCharacters.isEmpty()) return current
             if (current.canCreateCharacterList()) {
                 return draftCharacters
-                    .map { it.toCharacterInfo(idFactory) }
+                    .map { it.toCharacterInfo(idFactory, mergeCharacterInfo) }
             }
             val usedDraftIndexes = mutableSetOf<Int>()
             val mergedExisting = current.mapIndexed { index, existing ->
                 val selected = draftCharacters.selectForSlot(index, existing, usedDraftIndexes)
-                if (selected == null) existing else existing.mergeBlank(selected)
+                if (selected == null) existing else existing.mergeBlank(selected, mergeCharacterInfo)
             }
             val existingNames = mergedExisting.characterInfoNameKeys()
             val appended = draftCharacters.createdCharactersToAppend(
                 usedDraftIndexes = usedDraftIndexes,
                 initialNameKeys = existingNames
             )
-                .map { it.toCharacterInfo(idFactory) }
+                .map { it.toCharacterInfo(idFactory, mergeCharacterInfo) }
             return mergedExisting + appended
         }
 
@@ -510,19 +513,22 @@ private fun CharacterCard.toLockedDraft(): CharacterAutoFillDraft =
         characters = if (characters.isDefaultEmptyCharacterList()) {
             emptyList()
         } else {
-            characters.map {
-            CharacterAutoFillCharacterDraft(
-                name = it.name,
-                profile = it.profile,
-                appearance = it.appearance,
-                clothing = it.clothing,
-                abilities = it.abilities,
-                habits = it.habits,
-                background = it.background,
-                relationships = it.relationships,
-                speakingStyle = it.speakingStyle,
-                imagePrompt = it.imagePrompt
-            )
+            characters.map { character ->
+                val active = if (usesUnifiedCharacterInfo) {
+                    CharacterUnifiedInfoPolicy.forSectionBasedAi(character)
+                } else character
+                CharacterAutoFillCharacterDraft(
+                    name = active.name,
+                    profile = active.profile,
+                    appearance = active.appearance,
+                    clothing = active.clothing,
+                    abilities = active.abilities,
+                    habits = active.habits,
+                    background = active.background,
+                    relationships = active.relationships,
+                    speakingStyle = active.speakingStyle,
+                    imagePrompt = active.imagePrompt
+                )
             }
         }
     )
@@ -538,7 +544,7 @@ private fun CharacterCard.buildFillTargets(): JsonObject = buildJsonObject {
         val characterTargets = buildJsonArray {
             if (!characters.canCreateCharacterList()) {
                 characters.forEachIndexed { index, character ->
-                    val fields = character.blankFieldNames()
+                    val fields = character.blankFieldNames(usesUnifiedCharacterInfo)
                     if (fields.isNotEmpty()) {
                         add(buildJsonObject {
                             put("mode", "fillCharacterSlot")
@@ -585,21 +591,35 @@ private val characterFieldNames = listOf(
     "imagePrompt"
 )
 
-private fun CharacterInfo.blankFieldNames(): List<String> = buildList {
+private fun CharacterInfo.blankFieldNames(mergeCharacterInfo: Boolean): List<String> = buildList {
     if (name.isBlank()) add("name")
-    if (profile.isBlank()) add("profile")
-    if (appearance.isBlank()) add("appearance")
-    if (clothing.isBlank()) add("clothing")
-    if (abilities.isBlank()) add("abilities")
-    if (habits.isBlank()) add("habits")
-    if (background.isBlank()) add("background")
-    if (relationships.isBlank()) add("relationships")
-    if (speakingStyle.isBlank()) add("speakingStyle")
+    if (mergeCharacterInfo) {
+        if (unifiedInfo.isBlank()) addAll(characterFieldNames.filterNot { it == "name" || it == "imagePrompt" })
+    } else {
+        if (profile.isBlank()) add("profile")
+        if (appearance.isBlank()) add("appearance")
+        if (clothing.isBlank()) add("clothing")
+        if (abilities.isBlank()) add("abilities")
+        if (habits.isBlank()) add("habits")
+        if (background.isBlank()) add("background")
+        if (relationships.isBlank()) add("relationships")
+        if (speakingStyle.isBlank()) add("speakingStyle")
+    }
     if (imagePrompt.isBlank()) add("imagePrompt")
 }
 
-private fun CharacterInfo.mergeBlank(draft: CharacterAutoFillCharacterDraft): CharacterInfo =
-    copy(
+private fun CharacterInfo.mergeBlank(
+    draft: CharacterAutoFillCharacterDraft,
+    mergeCharacterInfo: Boolean
+): CharacterInfo {
+    if (mergeCharacterInfo) {
+        return copy(
+            name = name.fillBlank(draft.name),
+            imagePrompt = imagePrompt.fillBlank(draft.imagePrompt),
+            unifiedInfo = unifiedInfo.fillBlank(draft.composedInfo())
+        )
+    }
+    return copy(
         name = name.fillBlank(draft.name),
         profile = profile.fillBlank(draft.profile),
         appearance = appearance.fillBlank(draft.appearance),
@@ -611,8 +631,15 @@ private fun CharacterInfo.mergeBlank(draft: CharacterAutoFillCharacterDraft): Ch
         speakingStyle = speakingStyle.fillBlank(draft.speakingStyle),
         imagePrompt = imagePrompt.fillBlank(draft.imagePrompt)
     )
+}
 
-private fun CharacterAutoFillCharacterDraft.toCharacterInfo(idFactory: () -> String): CharacterInfo =
+private fun CharacterAutoFillCharacterDraft.composedInfo(): String =
+    CharacterUnifiedInfoPolicy.composeFromSections(toCharacterInfo({ "" }, false))
+
+private fun CharacterAutoFillCharacterDraft.toCharacterInfo(
+    idFactory: () -> String,
+    mergeCharacterInfo: Boolean
+): CharacterInfo =
     CharacterInfo(
         id = idFactory(),
         name = name,
@@ -625,7 +652,7 @@ private fun CharacterAutoFillCharacterDraft.toCharacterInfo(idFactory: () -> Str
         relationships = relationships,
         speakingStyle = speakingStyle,
         imagePrompt = imagePrompt
-    )
+    ).let { if (mergeCharacterInfo) CharacterUnifiedInfoPolicy.seed(it) else it }
 
 private fun List<CharacterAutoFillCharacterDraft>.selectForSlot(
     slotIndex: Int,
@@ -667,7 +694,7 @@ private fun CharacterAutoFillDraft.constrainedToTargets(currentCard: CharacterCa
     } else {
         val usedDraftIndexes = mutableSetOf<Int>()
         val existingMatches = currentCard.characters.mapIndexedNotNull { index, existing ->
-            if (existing.blankFieldNames().isEmpty()) {
+            if (existing.blankFieldNames(currentCard.usesUnifiedCharacterInfo).isEmpty()) {
                 null
             } else {
                 draftCharacters.selectForSlot(index, existing, usedDraftIndexes)
@@ -714,6 +741,7 @@ private fun String.nameKey(): String =
 private fun List<CharacterInfo>.isDefaultEmptyCharacterList(): Boolean =
     size == 1 && single().let {
         it.name.isBlank() &&
+            it.unifiedInfo.isBlank() &&
             it.profile.isBlank() &&
             it.appearance.isBlank() &&
             it.clothing.isBlank() &&

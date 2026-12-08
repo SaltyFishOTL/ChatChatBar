@@ -61,8 +61,13 @@ data class CharacterCard(
     val updatedAt: Long,
     /** Original chat images available to new and existing conversations; default remains chatBackground. */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val chatBackgroundImages: List<String> = emptyList()
+    val chatBackgroundImages: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mergeCharacterInfo: Boolean = false
 ) {
+    val usesUnifiedCharacterInfo: Boolean
+        get() = editMode == CharacterEditMode.STRUCTURED && mergeCharacterInfo
+
     val effectiveBotName: String
         get() = botName.takeIf(String::isNotBlank) ?: name
 
@@ -124,7 +129,9 @@ data class CharacterInfo(
     val fishAudioVoice: FishAudioVoiceBinding? = null,
     @kotlinx.serialization.json.JsonNames("desktopEnabled")
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val unifiedInfo: String = ""
 ) {
     companion object {
         @OptIn(ExperimentalUuidApi::class)

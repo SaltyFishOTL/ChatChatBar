@@ -40,9 +40,15 @@ data class WorldBookScanContext(
                 }
             } else {
                 card.characters.forEach { character ->
-                    description.addAll(listOf(character.name, character.profile, character.appearance,
-                        character.clothing, character.abilities, character.background, character.relationships))
-                    personality.addAll(listOf(character.habits, character.speakingStyle))
+                    description += character.name
+                    if (card.usesUnifiedCharacterInfo) {
+                        description += character.unifiedInfo
+                        personality += character.unifiedInfo
+                    } else {
+                        description.addAll(listOf(character.profile, character.appearance,
+                            character.clothing, character.abilities, character.background, character.relationships))
+                        personality.addAll(listOf(character.habits, character.speakingStyle))
+                    }
                 }
             }
             fun render(parts: List<String>) = PlaceholderRenderer.render(

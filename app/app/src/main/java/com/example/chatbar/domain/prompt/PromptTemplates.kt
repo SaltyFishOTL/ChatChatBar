@@ -319,6 +319,10 @@ object PromptTemplates {
         } else {
             characters.take(8).forEachIndexed { index, character ->
                 appendLine("角色[$index]：${character.name.ifBlank { "（空）" }}")
+                if (usesUnifiedCharacterInfo) {
+                    if (character.unifiedInfo.isNotBlank()) appendLine("角色信息：${character.unifiedInfo.take(1400)}")
+                    return@forEachIndexed
+                }
                 listOf(
                     "简介" to character.profile,
                     "外貌" to character.appearance,
@@ -482,14 +486,18 @@ object PromptTemplates {
                     card.characters.forEach { character ->
                         add(buildJsonObject {
                             put("姓名", character.name)
-                            put("概况", character.profile)
-                            put("外貌", character.appearance)
-                            put("服装", character.clothing)
-                            put("能力", character.abilities)
-                            put("习惯", character.habits)
-                            put("背景", character.background)
-                            put("关系", character.relationships)
-                            put("说话风格", character.speakingStyle)
+                            if (card.usesUnifiedCharacterInfo) {
+                                put("角色信息", character.unifiedInfo)
+                            } else {
+                                put("概况", character.profile)
+                                put("外貌", character.appearance)
+                                put("服装", character.clothing)
+                                put("能力", character.abilities)
+                                put("习惯", character.habits)
+                                put("背景", character.background)
+                                put("关系", character.relationships)
+                                put("说话风格", character.speakingStyle)
+                            }
                         })
                     }
                 })
@@ -1640,6 +1648,9 @@ user 需求：
         } else {
             card.characters.take(6).forEachIndexed { index, character ->
                 appendLine()
+                if (card.usesUnifiedCharacterInfo) {
+                    appendCharacterCardCoverField("Character ${index + 1} information", character.unifiedInfo)
+                }
                 appendCharacterCardCoverField("Character ${index + 1} image prompt", character.imagePrompt)
             }
         }
@@ -1670,12 +1681,12 @@ user 需求：
             "- ${card.name}: 参考上方角色卡设定摘要"
         } else {
             card.characters.joinToString("\n") { character ->
-                "- ${character.name}: ${momentCharacterDetail(character)}"
+                "- ${character.name}: ${momentCharacterDetail(character, card.usesUnifiedCharacterInfo)}"
             }
         }
 
-    private fun momentCharacterDetail(character: CharacterInfo): String =
-        listOfNotNull(
+    private fun momentCharacterDetail(character: CharacterInfo, merged: Boolean): String =
+        (if (merged) character.unifiedInfo.trim() else listOfNotNull(
             momentInlinePart("简介", character.profile),
             momentInlinePart("外貌", character.appearance),
             momentInlinePart("服装", character.clothing),
@@ -1684,7 +1695,7 @@ user 需求：
             momentInlinePart("背景", character.background),
             momentInlinePart("关系", character.relationships),
             momentInlinePart("说话方式", character.speakingStyle)
-        ).joinToString("；").ifBlank { "参考上方角色卡设定摘要" }
+        ).joinToString("；")).ifBlank { "参考上方角色卡设定摘要" }
 
     private fun momentSummaryLine(label: String, value: String): String? =
         value.trim()
