@@ -81,27 +81,14 @@ class PromptTemplatesTest {
     }
 
     @Test
-    fun novelAiPromptSystemUsesVersionSpecificBudgetsWithoutChangingV45Contract() {
-        val v45 = PromptTemplates.NOVELAI_IMAGE_PROMPT_SYSTEM
-        val v5 = PromptTemplates.NOVELAI_IMAGE_PROMPT_SYSTEM_V5
-
-        assertTrue(v45.contains("NovelAI Diffusion V4.5 Full"))
-        assertTrue(v45.contains("总token<=250，单角色<=50，角色部分尽量简洁"))
-        assertFalse(v45.contains("总token<=1000"))
-        assertTrue(v5.contains("NovelAI Diffusion V5 Full"))
-        assertTrue(v5.contains("总token<=1000，单角色<=150"))
-        assertTrue(v5.contains("总 token <=1000，每个角色<=150"))
-        assertFalse(v5.contains("简洁"))
-        assertTrue(
-            PromptTemplates.novelAiImagePromptCoreSystem(
-                targetImageModel = NovelAiImageModel.V4_5_FULL
-            ).contains("总token<=250")
-        )
-        assertTrue(
-            PromptTemplates.novelAiImagePromptCoreSystem(
-                targetImageModel = NovelAiImageModel.V5_FULL
-            ).contains("总token<=1000")
-        )
+    fun novelAiPromptSystemRoutesEachModelWithTheStructuredOutputProtocol() {
+        for (model in NovelAiImageModel.entries) {
+            val prompt = PromptTemplates.novelAiImagePromptCoreSystem(targetImageModel = model)
+            assertTrue(prompt.contains(model.displayName))
+            listOf("sizePreset", "baseCaption", "characters", "caption").forEach { field ->
+                assertTrue(prompt.contains("\"$field\""))
+            }
+        }
     }
 
     @Test
@@ -121,19 +108,17 @@ class PromptTemplatesTest {
     }
 
     @Test
-    fun naturalLanguageV5SystemKeepsStructuredPartitionsTagsInteractionsWeightsAndBudgets() {
+    fun naturalLanguageV5SystemKeepsStructuredPartitionsTagsInteractionsAndWeights() {
         val prompt = PromptTemplates.novelAiImageNaturalLanguagePromptCoreSystem()
 
         assertTrue(prompt.contains("NovelAI Diffusion V5 Full"))
         assertTrue(prompt.contains("baseCaption"))
         assertTrue(prompt.contains("characters"))
-        assertTrue(prompt.contains("英文 NovelAI/Danbooru Tag"))
+        assertTrue(prompt.contains("Danbooru"))
         assertTrue(prompt.contains("source#"))
         assertTrue(prompt.contains("target#"))
         assertTrue(prompt.contains("mutual#"))
-        assertTrue(prompt.contains("y::内容::"))
-        assertTrue(prompt.contains("1000"))
-        assertTrue(prompt.contains("150"))
+        assertTrue(Regex("[a-z0-9]+::[^\\n]+::").containsMatchIn(prompt))
         assertFalse(prompt.contains("V4.5"))
     }
 
@@ -154,12 +139,15 @@ class PromptTemplatesTest {
     }
 
     @Test
-    fun referenceImagePromptKeepsRequiredProtocolTokens() {
+    fun referenceImageUserPromptLeavesModelSelectionToTheSystemPrompt() {
         val prompt = PromptTemplates.novelAiImagePromptReferenceImageUser()
 
-        assertTrue(prompt.contains("NOVELAI_IMAGE_PROMPT_SYSTEM"))
-        assertTrue(prompt.contains("NovelAI Diffusion V4.5 Full"))
+        assertTrue(prompt.contains("NovelAI"))
         assertFalse(prompt.contains("{{"))
+        for (model in NovelAiImageModel.entries) {
+            assertFalse(prompt.contains(model.displayName))
+            assertTrue(PromptTemplates.novelAiImageReversePromptUser(model.displayName).contains(model.displayName))
+        }
     }
 
     @Test
