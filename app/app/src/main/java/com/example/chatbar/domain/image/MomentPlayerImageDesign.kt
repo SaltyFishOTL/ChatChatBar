@@ -5,6 +5,7 @@ import com.example.chatbar.domain.prompt.AiTaskStage
 import com.example.chatbar.domain.prompt.PromptTemplates
 import com.example.chatbar.domain.prompt.rethrowIfAiTaskTerminalFailure
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -13,11 +14,17 @@ import kotlinx.serialization.json.booleanOrNull
 internal class MomentPlayerImageDesign(
     private val json: Json,
     private val parse: (String) -> DesignedImagePrompt?,
+    private val normalizeCaption: (String) -> String,
     private val request: suspend (AiTaskStage, List<ChatApiMessage>, String) -> String,
 ) {
     private var repaired = false
 
     suspend fun complete(raw: String, context: String, identity: PlayerImageIdentity): DesignedImagePrompt {
+        val original = objectOrNull(raw)
+        val slots = original?.get("characters") as? JsonArray
+        require(slots == null || slots.size <= NOVEL_AI_MAX_CHARACTER_PROMPTS) {
+            "场景人物超过生图上限，请缩小场景后重试。"
+        }
         val initial = parse(raw)
         val failure = if (initial == null) "生图设计 JSON 无法解析" else runCatching {
             PlayerImageIdentityPolicy.validateDesign(initial, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS)
@@ -30,7 +37,7 @@ internal class MomentPlayerImageDesign(
             ))
             val result = parse(response) ?: error("朋友圈生图设计修复后仍无法解析；请重试设计。")
             PlayerImageIdentityPolicy.validateDesign(result, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS)
-            objectOrNull(raw)?.let { original ->
+            original?.let { original ->
                 // Missing source IDs do not make an explicit presence decision unknown.
                 val presence = (original["playerInScene"] as? JsonPrimitive)
                     ?.takeUnless { it.isString }?.booleanOrNull
@@ -51,10 +58,10 @@ internal class MomentPlayerImageDesign(
         val system = PromptTemplates.MOMENT_PLAYER_CAPTION_SYSTEM
         val first = request(AiTaskStage.GENERATE, listOf(ChatApiMessage.text("system", system),
             ChatApiMessage.text("user", input)), "朋友圈玩家人物 Prompt")
-        val caption = captionOrNull(first) ?: captionOrNull(repair(listOf(
+        val caption = captionOrNull(first, identity.negativePrompt) ?: captionOrNull(repair(listOf(
             ChatApiMessage.text("system", system),
             ChatApiMessage.text("user", PromptTemplates.momentPlayerCaptionRepairInput(input, first)),
-        ))) ?: error("朋友圈玩家人物 Prompt 修复后仍无法解析；请重试设计。")
+        )), identity.negativePrompt) ?: error("朋友圈玩家人物 Prompt 修复后仍无法解析或包含固定负面词；请重试设计。")
         // Only the player caption is writable. No field from this reply can alter scene/cast/positions.
         return designed.copy(characters = designed.characters.map { character ->
             if (character.sourceId == PlayerImageIdentityPolicy.PLAYER) character.copy(caption = caption,
@@ -77,7 +84,25 @@ internal class MomentPlayerImageDesign(
         null
     }
 
-    private fun captionOrNull(raw: String): String? =
-        (objectOrNull(raw)?.get("playerCaption") as? JsonPrimitive)?.takeIf { it.isString }
-            ?.content?.trim()?.takeIf(String::isNotBlank)
+    private fun captionOrNull(raw: String, negativePrompt: String): String? {
+        val caption = (objectOrNull(raw)?.get("playerCaption") as? JsonPrimitive)?.takeIf { it.isString }
+            ?.content?.trim()?.takeIf(String::isNotBlank) ?: return null
+        if (negativePrompt.isBlank()) return caption
+        // Compare what the shared postprocessor will emit, including canonical tag aliases.
+        // This checks only the returned player field, never filters NPCs or mutates saved words.
+        val positive = comparisonText(normalizeCaption(caption.replace('，', ',')))
+        val forbidden = normalizeCaption(negativePrompt.replace('，', ',')).split(',', '\n', '\r')
+            .map(::comparisonText).filter(String::isNotBlank)
+        if (forbidden.any { word ->
+            Regex("(?<![\\p{L}\\p{N}])${Regex.escape(word)}(?![\\p{L}\\p{N}])").containsMatchIn(positive)
+        }) return null
+        return caption
+    }
+
+    private fun comparisonText(value: String): String = value
+        .replace(Regex("""\(([^()]+):[+-]?(?:\d+(?:\.\d*)?|\.\d+)\)""")) { it.groupValues[1] }
+        .replace(Regex("""[+-]?(?:\d+(?:\.\d*)?|\.\d+)::"""), "")
+        .replace("::", "")
+        .replace(Regex("""[{}\[\]]"""), "")
+        .normalizeTagLookupKey()
 }

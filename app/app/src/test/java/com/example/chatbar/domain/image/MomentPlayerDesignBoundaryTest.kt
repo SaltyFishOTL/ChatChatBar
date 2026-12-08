@@ -23,6 +23,88 @@ class MomentPlayerDesignBoundaryTest {
     private val absent = """{"baseCaption":"outdoors","playerInScene":false,"characters":[{"caption":"standing","sourceId":"character:npc"}]}"""
     private val caption = """{"playerCaption":"walking"}"""
 
+    @Test fun fixedNegativeCannotBeCopiedIntoPlayerPositiveInNormalOrDebug() = runBlocking {
+        for (debug in listOf(false, true)) for (bad in listOf("glasses, walking", "{{GLASSES}}, walking",
+            "1.2::glasses::, walking", "(glasses:1.2), walking", "wearing glasses, walking")) {
+            mock({ _, request -> if (isCaption(request)) buildJsonObject { put("playerCaption", bad) }.toString() else visible }) { server ->
+                assertNotNull(runCatching { design(server, debug, profile.copy(negativePrompt = "glasses")) }.exceptionOrNull())
+                assertEquals(3, server.requests.size)
+            }
+        }
+    }
+
+    @Test fun negativeConflictRepairsOnceAndPreservesNpcWithSameWord() = runBlocking {
+        for (debug in listOf(false, true)) mock({ n, request -> if (isCaption(request))
+            if (n == 1) """{"playerCaption":"glasses, walking"}""" else caption
+            else visible.replace("standing", "glasses, standing") }) { server ->
+            val body = wire(design(server, debug, profile.copy(negativePrompt = "glasses")))
+            assertEquals(listOf("glasses, standing", "silver_hair, walking"), captions(body, "v4_prompt"))
+            assertEquals(listOf("", "glasses"), captions(body, "v4_negative_prompt"))
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun negativeComparisonNormalizesChineseCommasUnderscoresAndWeights() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"1.2::red eyes::, walking"}""" else visible }) { server ->
+            assertNotNull(runCatching { design(server, appearance = profile.copy(negativePrompt = "red_eyes，glasses")) }.exceptionOrNull())
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun canonicalizedPlayerAliasCannotBypassNegativeConstraint() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"spectacles, walking"}""" else visible }) { server ->
+            assertNotNull(runCatching { design(server, appearance = profile.copy(negativePrompt = "glasses"),
+                rules = listOf(NovelAiTagRewriteRule(listOf("spectacles"), listOf("glasses")))) }.exceptionOrNull())
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun identityRepairAndNegativeConflictShareOneRepairBudget() = runBlocking {
+        mock({ n, request -> if (isCaption(request)) """{"playerCaption":"glasses, walking"}"""
+            else if (n == 0) visible.replace("\"playerInScene\":true,", "") else visible }) { server ->
+            assertNotNull(runCatching { design(server, appearance = profile.copy(negativePrompt = "glasses")) }.exceptionOrNull())
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun overCapacityStopsBeforeIdentityRepairInNormalAndDebug() = runBlocking {
+        val raw = cast(NOVEL_AI_MAX_CHARACTER_PROMPTS + 1)
+        for (debug in listOf(false, true)) mock({ _, _ -> raw }) { server ->
+            val error = runCatching { design(server, debug) }.exceptionOrNull()
+            assertTrue(error!!.message.orEmpty().contains("上限")); assertEquals(1, server.requests.size)
+        }
+    }
+
+    @Test fun rawOverCapacityStopsBeforeRepairEvenWithMalformedScene() = runBlocking {
+        val raw = cast(NOVEL_AI_MAX_CHARACTER_PROMPTS + 1).replace("\"outdoors\"", "{}")
+        mock({ n, _ -> if (n == 0) raw else absent }) { server ->
+            val error = runCatching { design(server) }.exceptionOrNull()
+            assertTrue(error!!.message.orEmpty().contains("上限")); assertEquals(1, server.requests.size)
+        }
+    }
+
+    @Test fun distinctPlayerTermsAndNpcNegativeWordRemainUsable() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"walking, glass_floor"}"""
+            else visible.replace("standing", "glasses, standing") }) { server ->
+            val body = wire(design(server, appearance = profile.copy(negativePrompt = "glasses")))
+            assertEquals(listOf("glasses, standing", "silver_hair, walking, glass_floor"), captions(body, "v4_prompt"))
+            assertEquals(listOf("", "glasses"), captions(body, "v4_negative_prompt")); assertEquals(2, server.requests.size)
+        }
+    }
+
+    @Test fun exactlyAtCapacityWithoutPlayerNeedsOnlySceneRequest() = runBlocking {
+        mock({ _, _ -> cast(NOVEL_AI_MAX_CHARACTER_PROMPTS) }) { server ->
+            assertEquals(NOVEL_AI_MAX_CHARACTER_PROMPTS, wire(design(server))["parameters"]!!.jsonObject["v4_prompt"]!!
+                .jsonObject["caption"]!!.jsonObject["char_captions"]!!.jsonArray.size)
+            assertEquals(1, server.requests.size)
+        }
+    }
+
+    private fun cast(count: Int) = buildJsonObject {
+        put("baseCaption", "outdoors"); put("playerInScene", false)
+        putJsonArray("characters") { repeat(count) { addJsonObject { put("caption", "standing"); put("sourceId", "new") } } }
+    }.toString()
+
     @Test fun absentPlayerCannotLeakFixedAppearanceThroughSceneModelCopying() = runBlocking {
         for (debug in listOf(false, true)) mock({ _, request ->
             // A model which copies appearance when exposed to it, including when player is absent.
@@ -124,7 +206,8 @@ class MomentPlayerDesignBoundaryTest {
     }
 
     private fun isCaption(request: JsonObject) = request.toString().contains("moment_player_caption")
-    private suspend fun design(server: Mock, debug: Boolean = false, appearance: PlayerImageProfile = profile): NovelAiPromptPlan {
+    private suspend fun design(server: Mock, debug: Boolean = false, appearance: PlayerImageProfile = profile,
+        rules: List<NovelAiTagRewriteRule> = emptyList()): NovelAiPromptPlan {
         val research = NovelAiTagResearchService(object : NovelAiTagSearchPlanner {
             override suspend fun decide(taskInput: String, characterPrompts: List<Pair<String, String>>,
                 imageBase64s: List<String>, model: ModelConfig, playerName: String?, botName: String,
@@ -134,7 +217,7 @@ class MomentPlayerDesignBoundaryTest {
             override suspend fun search(query: String): NovelAiTagSearchOutcome = error("No external calls")
         })
         val designer = NovelAiPromptDesigner(StreamingChatService(allowCleartextHttp = { true }), research,
-            NovelAiPromptPostProcessor(emptyList()))
+            NovelAiPromptPostProcessor(rules))
         val model = ModelConfig(id = "mock", displayName = "Synthetic", baseUrl = server.url, apiKey = "synthetic-key", modelName = "mock", createdAt = 1)
         val identity = PlayerImageIdentityPolicy.resolve(appearance, card, "Player")
         return withTimeout(10_000) {

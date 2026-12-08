@@ -763,7 +763,9 @@ class NovelAiPromptDesigner(
         progress: NovelAiPromptProgress,
         model: ModelConfig,
         exchanges: MutableList<NovelAiPromptDebugExchange>? = null,
-    ) = MomentPlayerImageDesign(json, ::parse) { stage, messages, title ->
+    ) = MomentPlayerImageDesign(json, ::parse, normalizeCaption = { caption ->
+        promptPostProcessor.process(DesignedImagePrompt(baseCaption = caption)).prompt.effectiveBaseCaption
+    }) { stage, messages, title ->
         val raw = streamCompletion(stage, messages, model) { text ->
             progress.updateStage(if (stage == AiTaskStage.REPAIR) PROMPT_REPAIR_STAGE else PROMPT_DESIGN_STAGE, text)
         }
