@@ -24,7 +24,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 class FishAudioService(
     private val storage: FishAudioStorage,
-    private val client: OkHttpClient = ProxyAwareClient.builder()
+    client: OkHttpClient = ProxyAwareClient.builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -33,6 +33,7 @@ class FishAudioService(
     private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
     private val baseUrl: String = DEFAULT_BASE_URL
 ) {
+    private val client = FishAudioTtsExecutionPolicy.protect(client)
     private val ttsSlots = Semaphore(5)
 
     suspend fun listModels(
@@ -266,6 +267,7 @@ internal object FishAudioRequestFactory {
             .header("Content-Type", "application/json")
             .header("Accept", "audio/mpeg")
             .header("model", requestModel)
+            .apply { FishAudioTtsExecutionPolicy.captureSelection(this, requestModel) }
             .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
             .build()
     }
