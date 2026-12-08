@@ -143,6 +143,9 @@ data class NovelAiCodexEvidence(
  *   `novelAiImageNaturalLanguagePromptRevisionUser`
  * - 对话场景输入：`novelAiImagePromptAssistantScene`、`novelAiImagePromptConversation`
  * - 对话玩家身份与固定外貌协议：`playerImageIdentitySystem`
+ * - 朋友圈身份修复：`momentPlayerIdentityRepairSystem`、`momentPlayerIdentityRepairInput`
+ * - 朋友圈玩家槽外貌参考：`MOMENT_PLAYER_CAPTION_SYSTEM`、`momentPlayerCaptionInput`、`momentPlayerCaptionRepairInput`
+ * - 旧朋友圈完整外貌扩展（不再用于场景设计）：`momentPlayerImageIdentitySystem`
  *
  * ### 5. 长期记忆、RAG 与语音标签
  * - 记忆分层 system：`MEMORY_EPISODE_SYSTEM`、`MEMORY_COMPRESSION_PLANNER_SYSTEM`、
@@ -160,7 +163,7 @@ data class NovelAiCodexEvidence(
  * 仅改正文但用途不变时也必须核对目录仍准确。模板常量与其构建函数保持相邻。
  */
 object PromptTemplates {
-    /** Chat-only identity extension; fixed appearance is applied locally. */
+    /** Identity-only extension; fixed appearance is applied locally. */
     fun playerImageIdentitySystem(
         playerName: String?, playerCharacterName: String?, characters: List<Pair<String, String>>,
     ): String {
@@ -183,6 +186,47 @@ object PromptTemplates {
         """.trimIndent()
     }
 
+
+    /** Legacy full-reference context; do not expose fixed words to the scene writer. */
+    fun momentPlayerImageIdentitySystem(
+        playerName: String?, playerCharacterName: String?, characters: List<Pair<String, String>>,
+        positivePrompt: String, negativePrompt: String,
+    ): String = playerImageIdentitySystem(playerName, playerCharacterName, characters) + "\n\n" +
+        "朋友圈图片的玩家固定外貌参考（不是出场要求；只用于理解玩家，不要复制到场景或其他人物；玩家槽仍只写动态内容）：\n" +
+        buildJsonObject {
+            put("sourceId", "player")
+            put("positivePrompt", positivePrompt)
+            put("negativePrompt", negativePrompt)
+        }.toString()
+
+    fun momentPlayerIdentityRepairSystem(
+        playerName: String?, playerCharacterName: String?, characters: List<Pair<String, String>>,
+    ): String = NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM + "\n\n" +
+        playerImageIdentitySystem(playerName, playerCharacterName, characters) + "\n" +
+        "仅修正格式和缺失或冲突的身份字段。保留原设计已明确的场景、人物数量、顺序、内容、坐标、尺寸和合法唯一身份；不得重新设计。根据原图片意图判定缺失身份，不能从人数猜测玩家。"
+
+    fun momentPlayerIdentityRepairInput(context: String, raw: String, failure: String): String =
+        buildJsonObject {
+            put("imageIntent", context); put("originalResponse", raw); put("validationError", failure)
+        }.toString()
+
+    const val MOMENT_PLAYER_CAPTION_SYSTEM = """
+        只为已经确认出场的玩家人物整理动态绘画提示词。输入包含该画面的图片意图、已确定场景、玩家原人物提示词和固定外貌参考。
+        参考固定外貌来理解玩家，保留原有动作、表情、服装和视角；只输出动态内容，不重复固定外貌，也不把负面参考写入正面内容。
+        不重新决定出场人物，不改变场景或其他人物。仅输出 JSON 对象 {"playerCaption":"玩家动态提示词"}，值必须是非空字符串。
+    """
+
+    fun momentPlayerCaptionInput(context: String, scene: String, caption: String,
+        positivePrompt: String, negativePrompt: String): String = buildJsonObject {
+        put("scope", "moment_player_caption"); put("sourceId", "player")
+        put("imageIntent", context); put("scene", scene); put("originalPlayerCaption", caption)
+        put("positivePrompt", positivePrompt); put("negativePrompt", negativePrompt)
+    }.toString()
+
+    fun momentPlayerCaptionRepairInput(input: String, raw: String): String =
+        "请按 playerCaption 协议修正以下回复，保留原人物动态内容。\n" + buildJsonObject {
+            put("scope", "moment_player_caption"); put("originalInput", input); put("originalResponse", raw)
+        }.toString()
 
     // 单次请求中的通用消息结构；具体任务与输出协议来自各功能原有 System Prompt。
     const val GENERAL_SYSTEM_PROMPT = """

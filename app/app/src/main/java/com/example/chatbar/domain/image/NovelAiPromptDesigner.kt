@@ -278,12 +278,14 @@ class NovelAiPromptDesigner(
         finalPromptRequirement: String = "",
         playerName: String? = null,
         targetImageModel: NovelAiImageModel = NovelAiImageModel.V4_5_FULL,
+        playerIdentity: PlayerImageIdentity? = null,
         onDelta: (String) -> Unit = {}
     ): NovelAiPromptPlan = withAiTaskRun() {
         require(momentImageBrief.isNotBlank()) { "没有可用于朋友圈生图的图片设计" }
         val structured = card.editMode == CharacterEditMode.STRUCTURED
         val characterPrompts = if (structured) {
-            card.characters.map { baseCharacterName(it.name) to it.imagePrompt.trim() }
+            card.characters.filter { it.id != playerIdentity?.boundCharacterId }
+                .map { baseCharacterName(it.name) to it.imagePrompt.trim() }
         } else {
             emptyList()
         }
@@ -300,8 +302,12 @@ class NovelAiPromptDesigner(
             playerName = playerName,
             botName = card.effectiveBotName
         )
-        val requestMessages = listOf(
+        val identitySystem = playerIdentity?.let {
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
+        }
+        val requestMessages = listOfNotNull(
             ChatApiMessage.text("system", systemPrompt),
+            identitySystem?.let { ChatApiMessage.text("system", it) },
             ChatApiMessage.text("user", userPrompt)
         )
         val progress = NovelAiPromptProgress(onDelta)
@@ -327,10 +333,11 @@ class NovelAiPromptDesigner(
             model = model,
             onDelta = { text -> progress.updateStage(PROMPT_DESIGN_STAGE, text) }
         )
-        val designed = parseOrRepair(raw, model) { text ->
+        val processed = if (playerIdentity == null) promptPostProcessor.process(parseOrRepair(raw, model) { text ->
             progress.updateStage(PROMPT_REPAIR_STAGE, text)
-        }
-        return@withAiTaskRun convert(card, promptPostProcessor.process(designed).prompt)
+        }) else momentPlayerDesign(progress, model).complete(raw, userPrompt, playerIdentity)
+        return@withAiTaskRun convert(card, if (playerIdentity == null) processed.prompt else
+            PlayerImageIdentityPolicy.apply(processed.prompt, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS))
     }
 
     suspend fun designForMomentDebug(
@@ -340,12 +347,14 @@ class NovelAiPromptDesigner(
         finalPromptRequirement: String = "",
         playerName: String? = null,
         targetImageModel: NovelAiImageModel = NovelAiImageModel.V4_5_FULL,
+        playerIdentity: PlayerImageIdentity? = null,
         onDelta: (String) -> Unit = {}
     ): NovelAiPromptDebugResult = withAiTaskRun() {
         require(momentImageBrief.isNotBlank()) { "没有可用于朋友圈生图的图片设计" }
         val structured = card.editMode == CharacterEditMode.STRUCTURED
         val characterPrompts = if (structured) {
-            card.characters.map { baseCharacterName(it.name) to it.imagePrompt.trim() }
+            card.characters.filter { it.id != playerIdentity?.boundCharacterId }
+                .map { baseCharacterName(it.name) to it.imagePrompt.trim() }
         } else {
             emptyList()
         }
@@ -362,8 +371,12 @@ class NovelAiPromptDesigner(
             playerName = playerName,
             botName = card.effectiveBotName
         )
-        val requestMessages = listOf(
+        val identitySystem = playerIdentity?.let {
+            PromptTemplates.playerImageIdentitySystem(it.playerName, it.playerCharacterName, it.characters)
+        }
+        val requestMessages = listOfNotNull(
             ChatApiMessage.text("system", systemPrompt),
+            identitySystem?.let { ChatApiMessage.text("system", it) },
             ChatApiMessage.text("user", userPrompt)
         )
         val progress = NovelAiPromptProgress(onDelta)
@@ -397,16 +410,15 @@ class NovelAiPromptDesigner(
             input = debugMessages(finalRequestMessages),
             output = raw
         )
-        val designed = parseOrRepairDebug(
-            raw = raw,
-            model = model,
+        val processed = if (playerIdentity == null) promptPostProcessor.process(parseOrRepairDebug(
+            raw = raw, model = model,
             onDelta = { text -> progress.updateStage(PROMPT_REPAIR_STAGE, text) },
-            exchanges = exchanges
-        )
-        val processed = promptPostProcessor.process(designed)
+            exchanges = exchanges,
+        )) else momentPlayerDesign(progress, model, exchanges).complete(raw, userPrompt, playerIdentity)
         exchanges += postProcessDebugExchange(processed)
         return@withAiTaskRun NovelAiPromptDebugResult(
-            plan = convert(card, processed.prompt),
+            plan = convert(card, if (playerIdentity == null) processed.prompt else
+                PlayerImageIdentityPolicy.apply(processed.prompt, playerIdentity, NOVEL_AI_MAX_CHARACTER_PROMPTS)),
             exchanges = exchanges
         )
     }
@@ -745,6 +757,18 @@ class NovelAiPromptDesigner(
         )
     }
 
+    private fun momentPlayerDesign(
+        progress: NovelAiPromptProgress,
+        model: ModelConfig,
+        exchanges: MutableList<NovelAiPromptDebugExchange>? = null,
+    ) = MomentPlayerImageDesign(json, ::parse, processDesign = promptPostProcessor::process) { stage, messages, title ->
+        val raw = streamCompletion(stage, messages, model) { text ->
+            progress.updateStage(if (stage == AiTaskStage.REPAIR) PROMPT_REPAIR_STAGE else PROMPT_DESIGN_STAGE, text)
+        }
+        exchanges?.add(NovelAiPromptDebugExchange(title, debugMessages(messages), raw))
+        raw
+    }
+
     private suspend fun parseOrRepair(
         raw: String,
         model: ModelConfig,
@@ -823,11 +847,12 @@ class NovelAiPromptDesigner(
         raw: String,
         model: ModelConfig,
         onDelta: (String) -> Unit,
-        exchanges: MutableList<NovelAiPromptDebugExchange>
+        exchanges: MutableList<NovelAiPromptDebugExchange>,
+        repairSystemPrompt: String = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
     ): DesignedImagePrompt {
         parse(raw)?.let { return it }
         onDelta(WAITING_FOR_AI_TEXT)
-        val systemPrompt = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
+        val systemPrompt = repairSystemPrompt
         val repaired = streamCompletion(
             stage = AiTaskStage.REPAIR,
             messages = listOf(

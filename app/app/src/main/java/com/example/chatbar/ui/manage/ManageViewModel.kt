@@ -22,6 +22,7 @@ import com.example.chatbar.domain.appearance.ThemeColorHsv
 import com.example.chatbar.domain.card.CharacterCardPngExportOptions
 import com.example.chatbar.domain.community.CommunityItem
 import com.example.chatbar.domain.community.CommunityItemType
+import com.example.chatbar.domain.moment.MomentPlayerImagePolicy
 import com.example.chatbar.domain.moment.MomentAlarmScheduler
 import com.example.chatbar.domain.moment.MomentBackgroundReliability
 import com.example.chatbar.domain.moment.MomentDebugGenerationResult
@@ -726,7 +727,8 @@ class ManageViewModel : ViewModel() {
                 require(model.hasConfiguredAuthentication(settings)) { "朋友圈对话模型/API Key 未配置" }
                 val imageModel = modelResolver.resolveImageModel(session.imageModelId, settings)
                 val latestPost = momentRepository.latestPostForCard(cardId)
-                val globalPlayerName = settingsRepository.getPlayerSetting().playerName
+                val playerSetting = settingsRepository.getPlayerSetting()
+                val globalPlayerName = playerSetting.playerName
                     .takeIf(String::isNotBlank)
                 val playerName = session.playerName?.takeIf(String::isNotBlank) ?: globalPlayerName
                 AiBackgroundWorkManager.run("moments_debug_$cardId") {
@@ -745,6 +747,7 @@ class ManageViewModel : ViewModel() {
                         scheduledAt = System.currentTimeMillis(),
                         finalPromptRequirement = settings.imagePromptToolPreference,
                         playerName = playerName,
+                        playerIdentity = MomentPlayerImagePolicy.resolve(card, session, playerSetting),
                         allowCleartextModelApi = settings.allowCleartextModelApi
                     )
                 }.also { debugResult ->

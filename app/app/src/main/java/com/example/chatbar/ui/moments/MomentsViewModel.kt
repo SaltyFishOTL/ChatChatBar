@@ -1,5 +1,6 @@
 package com.example.chatbar.ui.moments
 
+import com.example.chatbar.domain.moment.MomentPlayerImagePolicy
 import com.example.chatbar.domain.moment.MomentImageVersions
 import com.example.chatbar.domain.moment.MomentMediaRetention
 
@@ -281,12 +282,13 @@ class MomentsViewModel : ViewModel() {
                 require(MomentImageVersions.currentImagePath(post) == null) { "原朋友圈已包含图片，请使用重新生成" }
                 val card = characterRepository.getById(post.characterCardId) ?: error("角色卡不存在")
                 val settings = settingsRepository.getAppSettings()
-                val session = chatRepository.getSession(post.sessionId)
+                val session = MomentPlayerImagePolicy.sourceSession(card, chatRepository.getSession(post.sessionId))
                 val novelAiImageModel = session?.resolvedNovelAiImageModel(
                     characterDefault = card.defaultNovelAiImageModel,
                     globalDefault = settings.novelAiImageModel
                 ) ?: card.defaultNovelAiImageModel ?: settings.novelAiImageModel
-                val globalPlayerName = settingsRepository.getPlayerSetting().playerName
+                val playerSetting = settingsRepository.getPlayerSetting()
+                val globalPlayerName = playerSetting.playerName
                     .takeIf(String::isNotBlank)
                 val playerName = session?.playerName?.takeIf(String::isNotBlank) ?: globalPlayerName
                 val imageModel = modelResolver.resolveImageModel(session?.imageModelId, settings)
@@ -305,6 +307,7 @@ class MomentsViewModel : ViewModel() {
                         model = imageModel,
                         finalPromptRequirement = settings.imagePromptToolPreference,
                         playerName = playerName,
+                        playerIdentity = MomentPlayerImagePolicy.resolve(card, session, playerSetting),
                         targetImageModel = novelAiImageModel,
                         onDelta = { text ->
                             _onDemandImage.value = _onDemandImage.value.copy(
@@ -428,9 +431,11 @@ class MomentsViewModel : ViewModel() {
                 val placeholder = repository.getPost(id) ?: error("占位朋友圈不存在")
                 require(placeholder.isPlaceholder) { "当前朋友圈不是占位状态" }
                 val card = characterRepository.getById(placeholder.characterCardId) ?: error("角色卡不存在")
-                val session = chatRepository.getSession(placeholder.sessionId) ?: error("会话不存在")
+                val session = MomentPlayerImagePolicy.sourceSession(card, chatRepository.getSession(placeholder.sessionId))
+                    ?: error("来源会话不存在或已关联到其他角色卡")
                 val settings = settingsRepository.getAppSettings()
-                val globalPlayerName = settingsRepository.getPlayerSetting().playerName
+                val playerSetting = settingsRepository.getPlayerSetting()
+                val globalPlayerName = playerSetting.playerName
                     .takeIf(String::isNotBlank)
                 val playerName = session.playerName?.takeIf(String::isNotBlank) ?: globalPlayerName
                 val model = modelResolver.resolveChatModel(session.modelId, settings)
@@ -454,6 +459,7 @@ class MomentsViewModel : ViewModel() {
                         scheduledAt = placeholder.scheduledAt,
                         finalPromptRequirement = settings.imagePromptToolPreference,
                         playerName = playerName,
+                        playerIdentity = MomentPlayerImagePolicy.resolve(card, session, playerSetting),
                         allowCleartextModelApi = settings.allowCleartextModelApi,
                         autoGenerateImages = settings.momentsImagesEnabled,
                         imageAspectRatio = settings.novelAiImageAspectRatio,
