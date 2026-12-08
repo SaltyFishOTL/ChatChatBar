@@ -91,12 +91,18 @@ fun PlayerConfigurationFields(
                 listOf("inherit", "custom", "off"), { when (it) {
                     "inherit" -> if (allowInherit) "跟随全局" else "未设置"
                     "custom" -> "使用本项设置"
-                    else -> "停用（不继承）"
+                    else -> "不指定外貌（不继承）"
                 } }, { mode -> onImageProfile(when (mode) {
                     "inherit" -> null
                     "custom" -> (imageProfile ?: PlayerImageProfile()).copy(enabled = true)
                     else -> (imageProfile ?: PlayerImageProfile()).copy(enabled = false)
                 }) })
+            CbText("人物绑定只在对应角色卡的会话中生效；其他卡的会话可手填外貌，或选择不指定外貌。",
+                style = ChatBarTheme.typography.caption)
+            if (imageProfile?.enabled == false) {
+                CbText("按原生图方式设计玩家外貌，不使用绑定或手填的固定外貌；不会禁止玩家出场。",
+                    style = ChatBarTheme.typography.caption)
+            }
             if (imageProfile != null) {
                 PlayerCharacterPicker("从卡内人物复用外貌（可选）", imageProfile.character, cards) {
                     onImageProfile(imageProfile.copy(character = it))
@@ -107,10 +113,12 @@ fun PlayerConfigurationFields(
                     placeholder = "玩家专用负面 Prompt（可选；V5 Medium 不支持人物负面词）", singleLine = false, minLines = 2)
                 val card = cards.singleOrNull { it.id == imageProfile.character?.characterCardId }
                 val bound = PlayerConfigurationPolicy.person(imageProfile.character, card)
+                val sourceLabel = if (imageProfile.enabled) "当前来源" else "保留的来源（当前不使用）"
                 CbText(when {
-                    imageProfile.positivePrompt.isNotBlank() -> "当前来源：手填 Prompt 优先；清空后使用绑定人物的外貌。"
-                    bound != null && bound.imagePrompt.isNotBlank() -> "当前来源：${card?.name} / ${bound.name} 的生图 Prompt。"
-                    else -> "尚无可用外貌，请手填 Prompt 或选择有生图 Prompt 的人物。"
+                    imageProfile.positivePrompt.isNotBlank() -> "$sourceLabel：手填 Prompt 优先；清空后使用绑定人物的外貌。"
+                    bound != null && bound.imagePrompt.isNotBlank() -> "$sourceLabel：${card?.name} / ${bound.name} 的生图 Prompt。"
+                    imageProfile.enabled -> "尚无可用外貌，请手填 Prompt 或选择有生图 Prompt 的人物。"
+                    else -> "未保存固定外貌；当前按原生图方式设计，不要求填写。"
                 }, style = ChatBarTheme.typography.caption)
                 if (imageProfile.character != null && bound == null) CbText(
                     "原绑定不属于当前卡或已不可用，不会按同名自动换绑。手填 Prompt 仍可独立使用。",

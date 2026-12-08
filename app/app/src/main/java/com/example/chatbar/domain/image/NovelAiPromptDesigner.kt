@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -195,7 +196,14 @@ class NovelAiPromptDesigner(
                 PromptTemplates.NOVELAI_IMAGE_NATURAL_LANGUAGE_PROMPT_REPAIR_SYSTEM_V5
             } else {
                 PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM
-            }) + identitySystem?.let { "\n\n$it" }.orEmpty()
+            }) + identitySystem?.let { "\n\n$it" }.orEmpty(),
+            validateDesign = playerIdentity?.let { identity ->
+                { prompt -> PlayerImageIdentityPolicy.validateDesign(prompt, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS) }
+            },
+            repairContext = if (playerIdentity == null) emptyList() else finalRequestMessages,
+            validateRepair = playerIdentity?.let { identity ->
+                { original, repaired -> PlayerImageIdentityPolicy.validateRepair(original, repaired, identity) }
+            }
         )
         val processed = if (naturalLanguageMode) designed else promptPostProcessor.process(designed).prompt
         return@withAiTaskRun convert(card, if (playerIdentity == null) processed else
@@ -765,16 +773,30 @@ class NovelAiPromptDesigner(
         onContentDelta: (String) -> Unit,
         onReasoningDelta: (String) -> Unit,
         repairSystemPrompt: String = PromptTemplates.NOVELAI_IMAGE_PROMPT_REPAIR_SYSTEM,
-        onFinalResponse: (String) -> Unit = {}
+        onFinalResponse: (String) -> Unit = {},
+        validateDesign: ((DesignedImagePrompt) -> Unit)? = null,
+        repairContext: List<ChatApiMessage> = emptyList(),
+        validateRepair: ((JsonObject, DesignedImagePrompt) -> Unit)? = null
     ): DesignedImagePrompt {
-        parse(raw)?.let {
-            onFinalResponse(raw)
-            return it
+        val original = if (validateRepair == null) null else repairSnapshot(raw)
+        if (original != null) PlayerImageIdentityPolicy.validateInitialCapacity(original, NOVEL_AI_MAX_CHARACTER_PROMPTS)
+        val initial = parse(raw)
+        val identityFailure = initial?.let { prompt ->
+            try {
+                validateDesign?.invoke(prompt)
+                null
+            } catch (error: IllegalArgumentException) {
+                error
+            }
         }
-        onContentDelta(WAITING_FOR_AI_TEXT)
+        if (initial != null && identityFailure == null) {
+            onFinalResponse(raw)
+            return initial
+        }
+        onContentDelta(if (identityFailure == null) WAITING_FOR_AI_TEXT else "正在修正玩家出场与人物身份…")
         val repaired = streamCompletion(
             stage = AiTaskStage.REPAIR,
-            messages = listOf(
+            messages = repairContext + listOf(
                 ChatApiMessage.text(
                     "system",
                     repairSystemPrompt
@@ -787,6 +809,12 @@ class NovelAiPromptDesigner(
         )
         val parsed = parse(repaired)
             ?: error("对话 AI 返回的生图 Prompt JSON 无法解析，原始内容: ${raw.take(500)}")
+        try {
+            validateDesign?.invoke(parsed)
+            if (original != null) validateRepair?.invoke(original, parsed)
+        } catch (error: IllegalArgumentException) {
+            throw IllegalArgumentException("已尝试修正一次，${error.message}", error)
+        }
         onFinalResponse(repaired)
         return parsed
     }
@@ -852,7 +880,17 @@ class NovelAiPromptDesigner(
     }
 
     private fun parse(raw: String): DesignedImagePrompt? {
-        val candidate = raw.trim()
+        return decode(raw)?.takeIf { it.effectiveBaseCaption.isNotBlank() }
+    }
+
+    private fun decode(raw: String): DesignedImagePrompt? {
+        return runCatching { json.decodeFromString(DesignedImagePrompt.serializer(), jsonCandidate(raw)) }.getOrNull()
+    }
+
+    private fun repairSnapshot(raw: String): JsonObject? =
+        runCatching { json.parseToJsonElement(jsonCandidate(raw)) as? JsonObject }.getOrNull()
+
+    private fun jsonCandidate(raw: String): String = raw.trim()
             .removePrefix("```json").removePrefix("```")
             .removeSuffix("```").trim()
             .let { text ->
@@ -860,10 +898,6 @@ class NovelAiPromptDesigner(
                 val end = text.lastIndexOf('}')
                 if (start >= 0 && end > start) text.substring(start, end + 1) else text
             }
-        return runCatching { json.decodeFromString(DesignedImagePrompt.serializer(), candidate) }
-            .getOrNull()
-            ?.takeIf { it.effectiveBaseCaption.isNotBlank() }
-    }
 
     companion object {
         fun contextForAnchor(
