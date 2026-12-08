@@ -55,13 +55,15 @@ object PlayerImageIdentityPolicy {
         val slots = original["characters"] as? JsonArray
         val sources = slots.orEmpty().map { (it as? JsonObject)?.string("sourceId") }
         val known = identity.characters.map { it.first }.toSet() + setOf(PLAYER, NEW_PERSON)
+        val concreteSources = sources.filter { it != NEW_PERSON }
         val originalPlayerCount = sources.count { it == PLAYER }
         val presence = (original["playerInScene"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
         val clearPresence = presence?.takeUnless { visible ->
             // Missing/invalid identities are not evidence that an explicit player disappeared.
-            // Only already-known contradictory identities make the Boolean itself ambiguous.
-            if (visible) sources.isNotEmpty() && sources.all { it in known && it != PLAYER }
-            else originalPlayerCount > 0
+            // Only unambiguous legal identities can contradict the Boolean itself.
+            if (visible) sources.isNotEmpty() && sources.all { it in known && it != PLAYER } &&
+                concreteSources.distinct().size == concreteSources.size
+            else originalPlayerCount == 1
         }
         require(clearPresence == null || repaired.playerInScene == clearPresence) {
             "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"

@@ -61,6 +61,37 @@ class PlayerImageDesignRepairTest {
         }
     }
 
+    @Test fun duplicateKnownNonPlayerIdsCannotEraseExplicitPresenceDuringRepair() = runBlocking {
+        val original = visible.replace("\"sourceId\":\"player\"", "\"sourceId\":\"character:other\"")
+        val removed = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        withResponses(listOf(original, removed)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun duplicatePlayerIdsCannotOverrideExplicitAbsenceDuringRepair() = runBlocking {
+        val original = visible.replace("character:other", "player")
+            .replace("\"playerInScene\":true", "\"playerInScene\":false")
+        withResponses(listOf(original, visible)) { server ->
+            assertNotNull(runCatching { designWire(server, direct) }.exceptionOrNull())
+            assertEquals(2, server.requests.size); assertEquals(0, server.serializedImageRequests.get())
+        }
+    }
+
+    @Test fun duplicatePlayerIdsMayBeCorrectedWithoutOverridingExplicitAbsence() = runBlocking {
+        val original = visible.replace("character:other", "player")
+            .replace("\"playerInScene\":true", "\"playerInScene\":false")
+        val repaired = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+            .replace("character:other", "new").replace("\"sourceId\":\"player\"", "\"sourceId\":\"new\"")
+        withResponses(listOf(original, repaired)) { server ->
+            val wire = designWire(server, direct)
+            assertEquals(listOf("brown_hair, standing", "walking"), captions(wire))
+            assertFalse(wire.toString().contains("silver_hair")); assertEquals(2, server.requests.size)
+        }
+    }
+
     @Test fun genuineConflictWithAllKnownNonPlayerIdentitiesCanBeRepaired() = runBlocking {
         for (source in listOf("character:other", "new")) {
             val repaired = absent.replace("character:other", source)
