@@ -88,10 +88,12 @@ internal class MomentPlayerImageDesign(
         val caption = (objectOrNull(raw)?.get("playerCaption") as? JsonPrimitive)?.takeIf { it.isString }
             ?.content?.trim()?.takeIf(String::isNotBlank) ?: return null
         if (negativePrompt.isBlank()) return caption
-        // Compare what the shared postprocessor will emit, including canonical tag aliases.
+        // Compare the positive text the shared postprocessor will emit, including aliases.
+        // Fixed negative text is injected unchanged; positive rewrite rules must not alter
+        // its comparison terms (or create restrictions absent from the actual request).
         // This checks only the returned player field, never filters NPCs or mutates saved words.
         val positive = comparisonText(normalizeCaption(caption.replace('，', ',')))
-        val forbidden = normalizeCaption(negativePrompt.replace('，', ',')).split(',', '\n', '\r')
+        val forbidden = negativePrompt.replace('，', ',').split(',', '\n', '\r')
             .map(::comparisonText).filter(String::isNotBlank)
         if (forbidden.any { word ->
             Regex("(?<![\\p{L}\\p{N}])${Regex.escape(word)}(?![\\p{L}\\p{N}])").containsMatchIn(positive)

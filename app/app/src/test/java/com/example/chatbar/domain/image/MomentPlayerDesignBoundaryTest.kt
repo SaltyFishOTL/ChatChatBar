@@ -59,6 +59,25 @@ class MomentPlayerDesignBoundaryTest {
         }
     }
 
+    @Test fun canonicalizedPositiveMustStillBeComparedAgainstUnmodifiedNegative() = runBlocking {
+        val rules = listOf(NovelAiTagRewriteRule(listOf("spectacles"), listOf("glasses")),
+            NovelAiTagRewriteRule(listOf("glasses"), listOf("eyewear")))
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"spectacles, walking"}""" else visible }) { server ->
+            assertNotNull(runCatching { design(server, appearance = profile.copy(negativePrompt = "glasses"), rules = rules) }.exceptionOrNull())
+            assertEquals(3, server.requests.size)
+        }
+    }
+
+    @Test fun positiveRewriteDoesNotExpandTheSavedNegativeRestriction() = runBlocking {
+        mock({ _, request -> if (isCaption(request)) """{"playerCaption":"glasses, walking"}""" else visible }) { server ->
+            val body = wire(design(server, appearance = profile.copy(negativePrompt = "glasses"),
+                rules = listOf(NovelAiTagRewriteRule(listOf("glasses"), listOf("hat")))))
+            assertEquals("silver_hair, hat, walking", captions(body, "v4_prompt")[1])
+            assertEquals("glasses", captions(body, "v4_negative_prompt")[1])
+            assertEquals(2, server.requests.size)
+        }
+    }
+
     @Test fun identityRepairAndNegativeConflictShareOneRepairBudget() = runBlocking {
         mock({ n, request -> if (isCaption(request)) """{"playerCaption":"glasses, walking"}"""
             else if (n == 0) visible.replace("\"playerInScene\":true,", "") else visible }) { server ->
