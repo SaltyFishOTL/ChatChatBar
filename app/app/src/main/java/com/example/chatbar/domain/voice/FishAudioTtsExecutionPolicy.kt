@@ -22,7 +22,9 @@ internal object FishAudioTtsExecutionPolicy {
         .addNetworkInterceptor { chain ->
             val request = chain.request()
             val selection = request.tag(Selection::class.java)
-            if (selection != null || request.url.encodedPath.endsWith("/v1/tts")) {
+            if (selection != null ||
+                (request.method == "POST" && request.url.encodedPath.endsWith("/v1/tts"))
+            ) {
                 val model = selection?.modelId
                     ?: throw IOException("Fish Audio 缺少已确认的请求模型；未发送语音请求。")
                 if (request.headers.values("model") != listOf(model)) {

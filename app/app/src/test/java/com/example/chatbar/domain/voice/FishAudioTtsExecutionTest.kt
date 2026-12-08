@@ -109,6 +109,18 @@ class FishAudioTtsExecutionTest {
         }
     }
 
+    @Test fun officialSampleGetCanShareTheTtsPathWithoutBecomingSynthesis() {
+        Server().use { server ->
+            val client = FishAudioTtsExecutionPolicy.protect(OkHttpClient()) { AFTER }
+            try {
+                val request = FishAudioRequestFactory.preview(server.url + "/v1/tts", "synthetic")
+                assertEquals("GET", request.method)
+                assertEquals(401, execute(client, request))
+                assertEquals(listOf("<missing>"), server.models.toList())
+            } finally { close(client) }
+        }
+    }
+
     @Test fun factoryCapturesCanonicalFreeIntentAndUntaggedTtsCannotUseServerDefault() {
         Server().use { server ->
             val client = FishAudioTtsExecutionPolicy.protect(OkHttpClient()) { AFTER }
@@ -117,7 +129,8 @@ class FishAudioTtsExecutionTest {
                 assertEquals(401, execute(client, legacy))
                 assertEquals(listOf("s3-pro-free"), server.models.toList())
                 server.models.clear()
-                val untagged = Request.Builder().url(server.url + "/v1/tts").build()
+                val untagged = Request.Builder().url(server.url + "/v1/tts")
+                    .post("synthetic".toRequestBody()).build()
                 assertTrue(execute(client, untagged) is IOException)
                 assertTrue(server.models.isEmpty())
             } finally { close(client) }
