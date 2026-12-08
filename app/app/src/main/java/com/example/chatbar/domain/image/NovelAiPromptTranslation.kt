@@ -3,6 +3,7 @@ package com.example.chatbar.domain.image
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 enum class NovelAiPromptTranslationSegmentKind {
@@ -42,9 +43,11 @@ data class NovelAiPromptTranslationResult(
 )
 
 object NovelAiPromptTranslationParser {
-    fun parse(text: String, naturalLanguage: Boolean): List<NovelAiPromptTranslationSegment> {
+    fun parse(
+        text: String, naturalLanguage: Boolean, checkActive: () -> Unit = {}
+    ): List<NovelAiPromptTranslationSegment> {
         if (text.isBlank()) return emptyList()
-        return if (naturalLanguage) parseNaturalLanguage(text) else parseTags(text)
+        return if (naturalLanguage) parseNaturalLanguage(text, checkActive) else parseTags(text, checkActive)
     }
 
     fun activeSegment(
@@ -64,10 +67,11 @@ object NovelAiPromptTranslationParser {
         return candidate.takeUnless { crossesDelimiter }
     }
 
-    private fun parseNaturalLanguage(text: String): List<NovelAiPromptTranslationSegment> {
+    private fun parseNaturalLanguage(text: String, checkActive: () -> Unit): List<NovelAiPromptTranslationSegment> {
         val result = mutableListOf<NovelAiPromptTranslationSegment>()
         var start = 0
         for (index in 0..text.length) {
+            if (index and 255 == 0) checkActive()
             if (index == text.length || text[index] == '\n') {
                 parseSegment(text, start, index, NovelAiPromptTranslationSegmentKind.NATURAL_LANGUAGE)
                     ?.let(result::add)
@@ -77,24 +81,27 @@ object NovelAiPromptTranslationParser {
         return result
     }
 
-    private fun parseTags(text: String): List<NovelAiPromptTranslationSegment> {
+    private fun parseTags(text: String, checkActive: () -> Unit): List<NovelAiPromptTranslationSegment> {
         val result = mutableListOf<NovelAiPromptTranslationSegment>()
         var start = 0
         var quoteEnd: Char? = null
         var textBlock = startsWithTextPrefix(text, start)
         var index = 0
+        var checkedAt = -256
         while (index <= text.length) {
+            if (index - checkedAt >= 256) {
+                checkActive()
+                checkedAt = index
+            }
             if (index == text.length) {
                 parseSegment(text, start, index, segmentKind(textBlock))?.let(result::add)
                 break
             }
             val char = text[index]
-            val interactionMarker = if (quoteEnd == null && !textBlock) {
-                INTERACTION_MARKER.matchAt(text, index)
-            } else null
-            if (interactionMarker != null) {
+            val markerLength = if (quoteEnd == null && !textBlock) novelAiInteractionMarkerLength(text, index) else 0
+            if (markerLength > 0) {
                 parseSegment(text, start, index, segmentKind(textBlock))?.let(result::add)
-                start = interactionMarker.range.last + 1
+                start = index + markerLength
                 index = start
                 continue
             }
@@ -210,7 +217,6 @@ object NovelAiPromptTranslationParser {
     }
 
     private val WEIGHT_PREFIX = Regex("^[+-]?(?:\\d+(?:\\.\\d+)?)?::")
-    private val INTERACTION_MARKER = Regex("(?:source|target)#", RegexOption.IGNORE_CASE)
     private val OPENING_SYNTAX = setOf('{', '[', '(')
     private val CLOSING_SYNTAX = setOf('}', ']', ')')
 }
@@ -304,7 +310,9 @@ class NovelAiPromptTranslationService(
         }
         lookupResult.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         val catalogTranslations = lookupResult.getOrDefault(emptyMap())
-        val resolved = distinct.mapNotNull { segment ->
+        val resolved = mutableMapOf<String, String>()
+        val unresolved = distinct.filter { segment ->
+            ensureActive()
             val normalizedName = segment.lookupText.normalizedTagQuery().lowercase(Locale.ROOT)
             val catalogTranslation = if (segment.kind == NovelAiPromptTranslationSegmentKind.TAG) {
                 catalogTranslations[normalizedName]
@@ -312,9 +320,28 @@ class NovelAiPromptTranslationService(
             } else {
                 null
             }
-            (catalogTranslation ?: localWordTranslation(segment.lookupText))
-                ?.let { segment.cacheKey to it }
-        }.toMap()
+            if (catalogTranslation != null) resolved[segment.cacheKey] = catalogTranslation
+            catalogTranslation == null
+        }
+        val whole = wordDictionary.annotationTranslations(unresolved.map { it.lookupText })
+        val tokenized = unresolved.mapNotNull { segment ->
+            ensureActive()
+            val translation = whole[segment.lookupText]
+                ?.takeIf { it.isReliableChineseTranslationOf(segment.lookupText) }
+            if (translation != null) {
+                resolved[segment.cacheKey] = translation
+                null
+            } else segment to wordDictionary.tokens(segment.lookupText).map { it.normalized }
+        }
+        val tokens = wordDictionary.annotationTranslations(tokenized.flatMap { it.second }.toSet())
+        tokenized.forEach { (segment, words) ->
+            ensureActive()
+            if (words.any(tokens::containsKey)) {
+                wordDictionary.compose(segment.lookupText, tokens)
+                    .takeIf { it.isReliableChineseTranslationOf(segment.lookupText) }
+                    ?.let { resolved[segment.cacheKey] = it }
+            }
+        }
         val warning = lookupResult.exceptionOrNull()?.let { error ->
             "Danbooru 词条库查询失败，已使用内置离线词典：${error.message ?: error::class.java.simpleName}"
         }
@@ -327,21 +354,6 @@ class NovelAiPromptTranslationService(
             translations = resolved,
             warning = warning
         )
-    }
-
-    private fun localWordTranslation(source: String): String? {
-        wordDictionary.annotationTranslation(source.replace('_', ' ').trim())
-            ?.takeIf { it.isReliableChineseTranslationOf(source) }
-            ?.let { return it }
-        val translations = wordDictionary.tokens(source)
-            .mapNotNull { token ->
-                wordDictionary.annotationTranslation(token.normalized)
-                    ?.let { token.normalized to it }
-            }
-            .toMap()
-        if (translations.isEmpty()) return null
-        return wordDictionary.compose(source, translations)
-            .takeIf { it.isReliableChineseTranslationOf(source) }
     }
 
 }

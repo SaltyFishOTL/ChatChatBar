@@ -6,6 +6,7 @@ import java.util.Calendar
 import java.util.TimeZone
 import com.example.chatbar.domain.image.NovelAiHistoryFoldType
 import com.example.chatbar.domain.image.NovelAiHistoryFolding
+import com.example.chatbar.data.repository.NovelAiHistorySummary
 
 data class NovelAiHistoryAlbum(val images: List<NovelAiHistoryImageItem>, val label: String) {
     val cover get() = images.first()
@@ -23,34 +24,60 @@ data class NovelAiHistoryLevel(
 
 fun foldHistoryImages(
     images: List<NovelAiHistoryImageItem>,
-    type: NovelAiHistoryFoldType?
+    type: NovelAiHistoryFoldType?,
+    fingerprints: Map<String, NovelAiHistoryFolding.Fingerprint> = emptyMap(),
+    checkActive: () -> Unit = {}
 ): List<NovelAiHistoryAlbum> {
-    if (type == null) return images.map { NovelAiHistoryAlbum(listOf(it), "") }
-    val keys = images.map { it.entry }.distinctBy { it.id }
-        .associate { it.id to NovelAiHistoryFolding.key(it, type) }
-    val representatives = mutableListOf<List<String>>()
+    if (type == null) return images.map {
+        checkActive()
+        NovelAiHistoryAlbum(listOf(it), "")
+    }
+    if (type >= NovelAiHistoryFoldType.DAY) {
+        val timeZone = TimeZone.getDefault()
+        val byDate = linkedMapOf<List<String>, MutableList<NovelAiHistoryImageItem>>()
+        val entryDates = hashMapOf<String, List<String>>()
+        images.forEach { image ->
+            checkActive()
+            val date = entryDates.getOrPut(image.entry.id) {
+                NovelAiHistoryFolding.dateKey(image.entry.createdAt, type, timeZone)
+            }
+            byDate.getOrPut(date, ::mutableListOf).add(image)
+        }
+        return byDate.map { (date, members) -> NovelAiHistoryAlbum(members, date.joinToString("-")) }
+    }
+    val representatives = mutableListOf<NovelAiHistoryFolding.Fingerprint>()
     val groups = mutableListOf<MutableList<NovelAiHistoryImageItem>>()
-    val assignments = mutableMapOf<List<String>, Int>()
+    val exact = hashMapOf<String, Int>()
+    val candidates = hashMapOf<Pair<Int, Int>, MutableList<Int>>()
+    val entryGroups = hashMapOf<String, Int>()
+    fun bucket(length: Int): Int = (kotlin.math.ln(length.coerceAtLeast(1).toDouble()) / kotlin.math.ln(1.2)).toInt()
     images.forEach { image ->
-        val key = keys.getValue(image.entry.id)
-        val group = assignments.getOrPut(key) {
-            representatives.indexOfFirst { NovelAiHistoryFolding.matches(it, key, type) }
-                .takeIf { it >= 0 } ?: representatives.size.also {
-                    representatives.add(key)
-                    groups.add(mutableListOf())
+        checkActive()
+        val group = entryGroups.getOrPut(image.entry.id) {
+            val key = fingerprints.getValue(image.entry.id)
+            exact.getOrPut(key.hash) {
+                val lengthBucket = bucket(key.length)
+                var first = Int.MAX_VALUE
+                for (neighbor in lengthBucket - 1..lengthBucket + 1) {
+                    for (candidate in candidates[key.fieldCount to neighbor].orEmpty()) {
+                        checkActive()
+                        if (candidate >= first) break
+                        if (NovelAiHistoryFolding.matches(representatives[candidate], key, checkActive)) {
+                            first = candidate
+                            break
+                        }
+                    }
                 }
+                if (first != Int.MAX_VALUE) first else representatives.size.also {
+                    representatives += key
+                    groups.add(mutableListOf())
+                    candidates.getOrPut(key.fieldCount to lengthBucket, ::mutableListOf).add(it)
+                }
+            }
         }
         groups[group].add(image)
     }
-    return groups.mapIndexed { index, members ->
-        val key = representatives[index]
-        val label = when (type) {
-            NovelAiHistoryFoldType.DAY, NovelAiHistoryFoldType.MONTH, NovelAiHistoryFoldType.YEAR ->
-                key.joinToString("-")
-            else -> "${type.label}提示词"
-        }
-        NovelAiHistoryAlbum(members, label)
-    }
+    return groups.map { NovelAiHistoryAlbum(it, "${type.label}提示词") }
 }
 
 enum class NovelAiHistoryDateGranularity { DAY, MONTH, YEAR }
@@ -63,11 +90,14 @@ data class NovelAiHistoryDateFilter(
 )
 
 data class NovelAiHistoryImageItem(
-    val entry: NovelAiGenerationHistoryEntry,
+    val entry: NovelAiHistorySummary,
     val image: NovelAiGenerationHistoryImage,
     val batchImageIndex: Int
 ) {
-    val key: String get() = "${entry.id}\u0000${image.path}"
+    constructor(entry: NovelAiGenerationHistoryEntry, image: NovelAiGenerationHistoryImage, batchImageIndex: Int) :
+        this(NovelAiHistorySummary.from(entry), image, batchImageIndex)
+
+    val key: String = "${entry.id}\u0000${image.path}"
 }
 
 data class NovelAiHistorySelection(
@@ -85,7 +115,8 @@ object NovelAiHistorySelectionPolicy {
         val targetIndex = albums.indexOfFirst { it.key == key }
         if (targetIndex < 0) return selection
         val targetKeys = albums[targetIndex].images.map { it.key }
-        val fullySelected = targetKeys.all { it in selection.keys }
+        val selected = selection.keys.toHashSet()
+        val fullySelected = targetKeys.all(selected::contains)
         if (longPress) {
             return if (fullySelected) selection.copy(rangeAnchorKey = key)
             else NovelAiHistorySelection((selection.keys + targetKeys).distinct())
@@ -121,17 +152,30 @@ object NovelAiHistoryFilterPolicy {
         timeZone: TimeZone = TimeZone.getDefault()
     ): List<NovelAiHistoryImageItem> {
         val query = searchQuery.trim()
-        return entries
-            .sortedByDescending(NovelAiGenerationHistoryEntry::createdAt)
-            .asSequence()
-            .filter { entry -> query.isEmpty() || entry.matchesPositivePrompt(query) }
-            .filter { entry -> dateFilter == null || dateFilter.matches(entry.createdAt, timeZone) }
-            .flatMap { entry ->
-                entry.images.asSequence().mapIndexed { index, image ->
-                    NovelAiHistoryImageItem(entry, image, index)
+        return filterSummaries(
+            entries.sortedByDescending { it.createdAt }
+                .filter { query.isEmpty() || it.matchesPositivePrompt(query) }
+                .map(NovelAiHistorySummary::from),
+            dateFilter, timeZone = timeZone
+        )
+    }
+
+    internal fun filterSummaries(
+        entries: List<NovelAiHistorySummary>,
+        dateFilter: NovelAiHistoryDateFilter?,
+        scope: Set<String>? = null,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        checkActive: () -> Unit = {}
+    ): List<NovelAiHistoryImageItem> = buildList {
+        entries.forEach { entry ->
+            checkActive()
+            if (dateFilter == null || dateFilter.matches(entry.createdAt, timeZone)) {
+                entry.images.forEachIndexed { index, image ->
+                    val item = NovelAiHistoryImageItem(entry, image, index)
+                    if (scope == null || item.key in scope) add(item)
                 }
             }
-            .toList()
+        }
     }
 
     fun dateParts(

@@ -59,7 +59,16 @@ class DanbooruTagCatalog(
     private data class OpenCatalog(
         val database: SQLiteDatabase,
         val metadata: DanbooruCatalogMetadata
-    )
+    ) {
+        // Current catalogs use lowercase tag names and a binary primary key. Check
+        // imported catalogs once before replacing the legacy case-insensitive query.
+        val lowercaseNames by lazy {
+            database.rawQuery(
+                "SELECT 1 FROM ${quotedIdentifier(metadata.tableName)} WHERE name COLLATE BINARY != lower(name) LIMIT 1",
+                null
+            ).use { !it.moveToFirst() }
+        }
+    }
 
     private val mutex = Mutex()
     private val cache = LinkedHashMap<String, CacheEntry>(16, 0.75f, true)
@@ -166,11 +175,32 @@ class DanbooruTagCatalog(
         if (normalizedNames.isEmpty()) return@withContext emptyMap()
         val catalog = mutex.withLock { ensureReadyLocked().also { it.database.acquireReference() } }
         try {
+            val table = quotedIdentifier(catalog.metadata.tableName)
+            if (!catalog.lowercaseNames) {
+                // Legacy mixed-case catalogs need a scan, once per request rather
+                // than once per SQLite parameter batch.
+                val wanted = normalizedNames.toHashSet()
+                return@withContext withCompletionCancellation { signal ->
+                    buildMap {
+                        catalog.database.rawQuery(
+                            "SELECT lower(name), cn_name FROM $table WHERE cn_name IS NOT NULL", null, signal
+                        ).use { cursor ->
+                            while (cursor.moveToNext()) {
+                                currentCoroutineContext().ensureActive()
+                                val name = cursor.getString(0).orEmpty().lowercase(Locale.ROOT)
+                                if (name in wanted) {
+                                    val translated = cursor.getString(1).orEmpty().normalizeChineseName()
+                                    if (translated.isNotBlank()) put(name, translated)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             withCompletionCancellation { signal -> buildMap {
                 normalizedNames.chunked(SQLITE_BIND_LIMIT).forEach { chunk ->
                     val placeholders = List(chunk.size) { "?" }.joinToString(",")
-                    val sql = "SELECT name, cn_name FROM ${quotedIdentifier(catalog.metadata.tableName)} " +
-                        "WHERE lower(name) IN ($placeholders)"
+                    val sql = "SELECT name, cn_name FROM $table WHERE name IN ($placeholders)"
                     currentCoroutineContext().ensureActive()
                     catalog.database.rawQuery(sql, chunk.toTypedArray(), signal).use { cursor ->
                         while (cursor.moveToNext()) {

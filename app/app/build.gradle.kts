@@ -159,6 +159,7 @@ dependencies {
   // Local tests: jUnit, coroutines, Android runner
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation("org.robolectric:robolectric:4.14.1")
 
   // Instrumented tests: jUnit rules and runners
   androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

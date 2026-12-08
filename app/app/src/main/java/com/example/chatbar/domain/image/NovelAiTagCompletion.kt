@@ -12,31 +12,32 @@ data class NovelAiTagInsertion(
 )
 
 object NovelAiTagCompletion {
-    private val weightPrefix = Regex("^[+-]?(?:\\d+(?:\\.\\d+)?)?::")
+    private val weightPrefix = java.util.regex.Pattern.compile("[+-]?(?:\\d+(?:\\.\\d+)?)?::")
     private val delimiters = setOf(',', '，', '\n')
     private val opening = setOf('{', '[', '(')
     private val closing = setOf('}', ']', ')')
-    private val interactionMarker = Regex("(?:source|target)#", RegexOption.IGNORE_CASE)
 
     fun activeFragment(text: String, cursor: Int): NovelAiActiveTagFragment? {
         val safeCursor = cursor.coerceIn(0, text.length)
         val segmentStart = (text.indexOfLastBefore(safeCursor) { it in delimiters } + 1)
         var replaceStart = segmentStart
-        interactionMarker.findAll(text, segmentStart)
-            .lastOrNull { it.range.last < safeCursor }
-            ?.let { replaceStart = it.range.last + 1 }
+        for (index in safeCursor - 7 downTo segmentStart) {
+            val length = novelAiInteractionMarkerLength(text, index)
+            if (length > 0) {
+                replaceStart = index + length
+                break
+            }
+        }
         while (replaceStart < safeCursor && (text[replaceStart].isWhitespace() || text[replaceStart] in opening)) {
             replaceStart++
         }
-        while (true) {
-            val match = weightPrefix.find(text.substring(replaceStart, safeCursor)) ?: break
-            replaceStart += match.value.length
-        }
+        val weights = weightPrefix.matcher(text)
+        while (weights.region(replaceStart, safeCursor).lookingAt()) replaceStart = weights.end()
         var replaceEnd = safeCursor
         while (replaceEnd > replaceStart && (text[replaceEnd - 1].isWhitespace() || text[replaceEnd - 1] in closing)) {
             replaceEnd--
         }
-        while (replaceEnd - 2 >= replaceStart && text.substring(replaceEnd - 2, replaceEnd) == "::") {
+        while (replaceEnd - 2 >= replaceStart && text[replaceEnd - 2] == ':' && text[replaceEnd - 1] == ':') {
             replaceEnd -= 2
         }
         val query = text.substring(replaceStart, replaceEnd).trim()
@@ -68,4 +69,13 @@ object NovelAiTagCompletion {
         return -1
     }
 
+}
+
+internal fun novelAiInteractionMarkerLength(text: String, start: Int): Int {
+    val marker = when (text.getOrNull(start)) {
+        's', 'S' -> "source#"
+        't', 'T' -> "target#"
+        else -> return 0
+    }
+    return if (text.regionMatches(start, marker, 0, marker.length, ignoreCase = true)) marker.length else 0
 }

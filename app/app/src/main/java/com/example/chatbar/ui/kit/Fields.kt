@@ -254,11 +254,12 @@ fun rememberCbTextFieldState(
 @Composable
 fun rememberCbTextFieldState(
     value: String,
+    initialSelection: TextRange = TextRange(value.length),
     onValueChange: (TextFieldValue) -> Unit
 ): TextFieldState {
     val state = rememberTextFieldState(
         initialText = value,
-        initialSelection = TextRange(value.length)
+        initialSelection = initialSelection
     )
     val latestValue by rememberUpdatedState(value)
     val latestOnValueChange by rememberUpdatedState(onValueChange)
@@ -616,7 +617,7 @@ fun FullscreenTextEditor(
     canConfirm: (TextFieldValue) -> Boolean = { true },
     outputTransformation: OutputTransformation? = null,
     textStyle: TextStyle? = null,
-    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, String) -> Unit)? = null,
+    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, CharSequence) -> Unit)? = null,
     onDraftValueChange: ((TextFieldValue) -> Unit)? = null,
     topContent: (@Composable ColumnScope.() -> Unit)? = null
 ) {
@@ -664,7 +665,7 @@ private fun CursorAwareFullscreenTextField(
     modifier: Modifier = Modifier,
     outputTransformation: OutputTransformation? = null,
     textStyle: TextStyle? = null,
-    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, String) -> Unit)? = null
+    textOverlay: (@Composable BoxScope.(TextLayoutResult?, Int, CharSequence) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -741,7 +742,7 @@ private fun CursorAwareFullscreenTextField(
             this,
             textLayoutResult,
             scrollState.value,
-            state.text.toString()
+            state.text
         )
         CharacterCount(
             length = state.text.length,

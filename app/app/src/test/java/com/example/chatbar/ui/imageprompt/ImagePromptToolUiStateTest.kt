@@ -231,7 +231,9 @@ class ImagePromptToolUiStateTest {
     @Test
     fun `selected recent image retains owning recipe for apply actions`() {
         val image = NovelAiGenerationHistoryImage(path = "history/image.png", seed = 42L)
-        val entry = NovelAiGenerationHistoryEntry(id = "batch", images = listOf(image))
+        val entry = com.example.chatbar.data.repository.NovelAiHistorySummary.from(
+            NovelAiGenerationHistoryEntry(id = "batch", images = listOf(image))
+        )
         val state = ImagePromptToolUiState(
             recentHistoryItems = listOf(NovelAiRecentHistoryItem(entry, image)),
             selectedOutputPath = image.path

@@ -13,6 +13,20 @@ import org.junit.rules.TemporaryFolder
 class NovelAiInlinePayloadStoreTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun regularJsonSkipsTemporaryFilesEvenAboveScanThreshold() {
+        val root = temp.newFolder()
+        val store = NovelAiInlinePayloadStore(root)
+        val file = File(root, "draft.json")
+        val source = """{"prompt":"${"tag, ".repeat(10_000)}","encodedVibe":"chatbar-vibe-file:${"a".repeat(64)}"}"""
+        file.writeText(source)
+        store.openCompactJson(file).use {
+            assertFalse(File(root, "novelai-vibe-payloads").exists())
+            assertEquals(source, it.bufferedReader().readText())
+        }
+        file.writeText("""{"encodedVibe":"short"}""")
+        store.openCompactJson(file).use { assertFalse(File(root, "novelai-vibe-payloads").exists()) }
+    }
+
     @Test fun largeLegacyPayloadIsExternalizedWithoutChangingFoldsPromptsOrSource() {
         val root = temp.newFolder()
         val store = NovelAiInlinePayloadStore(root)
@@ -43,7 +57,7 @@ class NovelAiInlinePayloadStoreTest {
         val text = """{"encodedVibe":"ab\/cd\u002b","other":{"encodedVibe":null},"prompt":"encodedVibe"}"""
         file.writeText(text)
         assertEquals(Json.parseToJsonElement(text), Json.parseToJsonElement(store.openCompactJson(file).bufferedReader().use { it.readText() }))
-        file.writeText("""{"encodedVibe":"unterminated""")
+        file.writeText("""{"encodedVibe":"${"A".repeat(20_000)}""")
         val before = file.readText()
         assertTrue(runCatching { store.openCompactJson(file).close() }.isFailure)
         assertEquals(before, file.readText())

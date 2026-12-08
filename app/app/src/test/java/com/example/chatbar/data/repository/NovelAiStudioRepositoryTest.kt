@@ -15,7 +15,6 @@ import com.example.chatbar.domain.image.toRecipe
 import com.example.chatbar.domain.image.applyImportedMetadata
 import java.io.File
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -24,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertArrayEquals
 import org.junit.Rule
 import org.junit.Test
@@ -46,13 +46,13 @@ class NovelAiStudioRepositoryTest {
         val imported = repo.updateDraft { it.applyImportedMetadata(metadata,
             com.example.chatbar.domain.image.NovelAiStudioMetadataSelection(
                 transparentSuffix = com.example.chatbar.domain.image.NovelAiTransparentSuffixImport.MANAGE_WITH_SWITCH)) }
-        repo.saveHistory(NovelAiGenerationHistoryEntry(recipe = imported.toRecipe()))
+        val entry = NovelAiGenerationHistoryEntry(recipe = imported.toRecipe())
+        repo.saveHistory(entry)
         val reopened = repository(files)
-        reopened.initialize()
         val restored = reopened.loadDraft()
         assertEquals("scene", restored.basePrompt)
         assertTrue(restored.activeSettings.transparentBackground)
-        assertEquals("scene", reopened.history.first().single().recipe.basePrompt)
+        assertEquals("scene", reopened.loadHistory(entry.id)?.recipe?.basePrompt)
         val off = reopened.updateDraft { it.withActiveSettings(it.activeSettings.copy(transparentBackground = false)) }
         assertEquals("scene", off.basePrompt)
         assertFalse(repository(files).loadDraft().activeSettings.transparentBackground)
@@ -79,13 +79,13 @@ class NovelAiStudioRepositoryTest {
             comment.toString(), "/synthetic.png"))
         val imported = repository.updateDraft { it.applyImportedMetadata(metadata,
             com.example.chatbar.domain.image.NovelAiStudioMetadataSelection()) }
-        repository.saveHistory(NovelAiGenerationHistoryEntry(recipe = imported.toRecipe()))
+        val entry = NovelAiGenerationHistoryEntry(recipe = imported.toRecipe())
+        repository.saveHistory(entry)
         val reopened = repository(files)
-        reopened.initialize()
         val restored = reopened.loadDraft()
         assertTrue(restored.activeSettings.isMediumEffort)
         assertTrue(restored.activeSettings.transparentBackground)
-        val history = reopened.history.first().single().recipe
+        val history = requireNotNull(reopened.loadHistory(entry.id)).recipe
         assertTrue(history.settings.isMediumEffort)
         assertTrue(history.settings.transparentBackground)
         assertEquals("synthetic scene, transparent background", restored.basePrompt)
@@ -131,8 +131,7 @@ class NovelAiStudioRepositoryTest {
         assertEquals(41, reopened.loadDraft().activeSettings.steps)
         val entry = NovelAiGenerationHistoryEntry(recipe = medium.toRecipe())
         repository.saveHistory(entry)
-        reopened.initialize()
-        assertTrue(reopened.history.first().single().recipe.settings.isMediumEffort)
+        assertTrue(requireNotNull(reopened.loadHistory(entry.id)).recipe.settings.isMediumEffort)
         val undo = requireNotNull(reopened.loadUndoDraft())
         reopened.updateDraft { undo }
         assertFalse(repository(files).loadDraft().activeSettings.isMediumEffort)
@@ -153,9 +152,8 @@ class NovelAiStudioRepositoryTest {
             recipe = draft.toRecipe())
         repository.saveHistory(entry)
         val reopened = repository(files)
-        reopened.initialize()
         assertTrue(reopened.loadDraft().activeSettings.transparentBackground)
-        assertTrue(reopened.history.first().single().recipe.settings.transparentBackground)
+        assertTrue(requireNotNull(reopened.loadHistory(entry.id)).recipe.settings.transparentBackground)
         assertArrayEquals(png, File(path).readBytes())
         val image = javax.imageio.ImageIO.read(File(path))
         assertEquals(0, image.getRGB(0, 0) ushr 24)
@@ -178,7 +176,7 @@ class NovelAiStudioRepositoryTest {
         assertEquals(2, result.deletedCount)
         assertEquals(0, result.cleanupFailureCount)
         assertFalse(File(original.path).exists())
-        assertEquals(listOf(entry.copy(images = listOf(survivor))), repository.history.first())
+        assertEquals(entry.copy(images = listOf(survivor)), repository.loadHistory(entry.id))
     }
 
     @Test
@@ -256,9 +254,9 @@ class NovelAiStudioRepositoryTest {
             images = listOf(NovelAiGenerationHistoryImage(images.save("c", byteArrayOf(5)), 5L)))
         listOf(a, b, c).forEach { repository.saveHistory(it) }
         val survivorBytes = File(a.images[1].path).readBytes()
-        val snapshots = mutableListOf<List<NovelAiGenerationHistoryEntry>>()
+        val revisions = mutableListOf<Long>()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            repository.history.collect { snapshots += it }
+            repository.historyWrites.collect { revisions += it.revision }
         }
 
         val result = repository.deleteHistoryImages(listOf(
@@ -271,14 +269,16 @@ class NovelAiStudioRepositoryTest {
         val retainedA = a.copy(images = listOf(a.images[1]))
         assertEquals(3, result.deletedCount)
         assertEquals(0, result.cleanupFailureCount)
-        assertEquals(listOf(listOf(a, b, c), listOf(retainedA, c)), snapshots)
+        assertEquals(2, revisions.size)
+        assertEquals(revisions.first() + 1, revisions.last())
         assertArrayEquals(survivorBytes, File(a.images[1].path).readBytes())
         assertTrue(File(c.images.single().path).isFile)
         assertFalse(File(a.images[0].path).exists())
         assertFalse(File(files, "images/generated/b").exists())
         val reloaded = repository(files)
-        reloaded.initialize()
-        assertEquals(listOf(retainedA, c), reloaded.history.first())
+        assertEquals(retainedA, reloaded.loadHistory(a.id))
+        assertNull(reloaded.loadHistory(b.id))
+        assertEquals(c, reloaded.loadHistory(c.id))
     }
 
     @Test
@@ -297,7 +297,7 @@ class NovelAiStudioRepositoryTest {
         assertTrue(error is IllegalStateException)
         assertArrayEquals(byteArrayOf(1, 2, 3), File(owned).readBytes())
         assertArrayEquals(byteArrayOf(4, 5, 6), external.readBytes())
-        assertEquals(listOf(entry), repository.history.first())
+        assertEquals(entry, repository.loadHistory(entry.id))
         assertEquals(1, File(owned).parentFile!!.list()!!.size)
     }
 
@@ -305,7 +305,8 @@ class NovelAiStudioRepositoryTest {
         val context = TestContext(files)
         return NovelAiStudioRepository(
             storage = JsonFileStorage(context),
-            imageStorage = NovelAiImageStorage(context)
+            imageStorage = NovelAiImageStorage(context),
+            historyIndexFile = File(files, "test-index.sqlite")
         )
     }
 

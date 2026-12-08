@@ -2,10 +2,14 @@ package com.example.chatbar.domain.image
 
 import android.content.Context
 import java.io.DataInputStream
+import java.io.BufferedInputStream
+import java.io.InputStream
 import java.text.Normalizer
 import java.util.LinkedHashMap
 import java.util.regex.Pattern
 import java.util.zip.GZIPInputStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 data class NovelAiPromptTokenUsage(
     val positive: Int,
@@ -13,30 +17,59 @@ data class NovelAiPromptTokenUsage(
     val limit: Int
 )
 
-class NovelAiPromptTokenCounter(context: Context) {
-    private val assets = context.applicationContext.assets
-    private val t5Tokenizer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        assets.open(T5_ASSET).use { source ->
-            DataInputStream(GZIPInputStream(source)).use(T5Tokenizer::read)
-        }
-    }
-    private val qwenTokenizer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        assets.open(QWEN_ASSET).use { source ->
-            DataInputStream(GZIPInputStream(source)).use(QwenTokenizer::read)
-        }
-    }
+class NovelAiPromptTokenCounter private constructor(
+    private val t5Tokenizer: Lazy<Tokenizer>,
+    private val qwenTokenizer: Lazy<Tokenizer>
+) {
+    constructor(context: Context) : this({ asset -> context.applicationContext.assets.open(asset) })
 
-    fun count(prompt: NovelAiPromptPlan, model: NovelAiImageModel): NovelAiPromptTokenUsage {
-        val normalizedPrompt = NovelAiPromptDelimiterPolicy.normalizeForRequest(prompt)
-        val effectivePrompt = NovelAiV5TextPromptPolicy.apply(normalizedPrompt, model)
-        val tokenizer = when (model.tokenizerKind) {
-            NovelAiTokenizerKind.T5 -> t5Tokenizer
-            NovelAiTokenizerKind.QWEN -> qwenTokenizer
+    internal constructor(openTokenizer: (String) -> InputStream) : this(
+        lazy {
+            studioPerf("tokenizer_load_ms") {
+                openTokenizer(T5_ASSET).use { source ->
+                    DataInputStream(BufferedInputStream(GZIPInputStream(source), 64 * 1024)).use(T5Tokenizer::read)
+                }
+            }
+        },
+        lazy {
+            studioPerf("tokenizer_load_ms") {
+                openTokenizer(QWEN_ASSET).use { source ->
+                    DataInputStream(BufferedInputStream(GZIPInputStream(source), 64 * 1024)).use(QwenTokenizer::read)
+                }
+            }
         }
-        val positive = tokenizer.count(effectivePrompt.baseCaption) +
-            effectivePrompt.characterCaptions.sumOf { tokenizer.count(it.prompt) }
-        val negative = tokenizer.count(effectivePrompt.effectiveNegativePrompt.trim()) +
-            effectivePrompt.characterCaptions.sumOf { tokenizer.count(it.negativePrompt) }
+    )
+
+    private data class FieldKey(val model: NovelAiImageModel, val text: String)
+    private val fields = LinkedHashMap<FieldKey, Int>(64, 0.75f, true)
+    private var cachedChars = 0L
+
+    suspend fun countPrepared(effectivePrompt: NovelAiPromptPlan, model: NovelAiImageModel): NovelAiPromptTokenUsage {
+        val context = currentCoroutineContext()
+        val tokenizer = when (model.tokenizerKind) {
+            NovelAiTokenizerKind.T5 -> t5Tokenizer.value
+            NovelAiTokenizerKind.QWEN -> qwenTokenizer.value
+        }
+        fun count(text: String): Int {
+            context.ensureActive()
+            val key = FieldKey(model, text)
+            synchronized(fields) { fields[key] }?.let { return it }
+            val result = tokenizer.count(text) { context.ensureActive() }
+            context.ensureActive()
+            synchronized(fields) {
+                if (fields.put(key, result) == null) cachedChars += text.length
+                while (fields.size > 128 || cachedChars > 2L * 1024 * 1024) {
+                    val oldest = fields.entries.iterator()
+                    cachedChars -= oldest.next().key.text.length
+                    oldest.remove()
+                }
+            }
+            return result
+        }
+        val positive = count(effectivePrompt.baseCaption) +
+            effectivePrompt.characterCaptions.sumOf { count(it.prompt) }
+        val negative = count(effectivePrompt.effectiveNegativePrompt.trim()) +
+            effectivePrompt.characterCaptions.sumOf { count(it.negativePrompt) }
         return NovelAiPromptTokenUsage(
             positive = positive,
             negative = negative,
@@ -44,8 +77,12 @@ class NovelAiPromptTokenCounter(context: Context) {
         )
     }
 
+    internal constructor(count: (String, () -> Unit) -> Int) : this(
+        lazyOf(Tokenizer(count)), lazyOf(Tokenizer(count))
+    )
+
     private fun interface Tokenizer {
-        fun count(text: String): Int
+        fun count(text: String, checkActive: () -> Unit): Int
     }
 
     private class T5Tokenizer(
@@ -57,25 +94,47 @@ class NovelAiPromptTokenCounter(context: Context) {
         private val edgeUnits: IntArray,
         private val edgeNodes: IntArray
     ) : Tokenizer {
-        override fun count(text: String): Int {
+        override fun count(text: String, checkActive: () -> Unit): Int {
             if (text.isEmpty()) return 1
-            val cleaned = text
-                .replace(BRACE_PATTERN, "")
-                .replace(WEIGHT_PREFIX_PATTERN, "")
+            val cleaned = withoutWeights(text.replace(BRACE_PATTERN, ""), checkActive)
             var result = 1 // T5 appends one EOS token per encode call.
             WHITESPACE_PATTERN.split(cleaned, -1).forEach { fragment ->
+                checkActive()
                 val metaspace = if (fragment.startsWith(METASPACE)) fragment else METASPACE + fragment
-                result += countPiece(metaspace)
+                result += countPiece(metaspace, checkActive)
             }
             return result
         }
 
-        private fun countPiece(text: String): Int {
+        private fun withoutWeights(text: String, checkActive: () -> Unit): String {
+            var colon = text.indexOf("::")
+            if (colon < 0) return text
+            return buildString(text.length) {
+                var start = 0
+                while (colon >= 0) {
+                    checkActive()
+                    var weight = colon
+                    while (weight > start && text[weight - 1] in '0'..'9') weight--
+                    if (weight > start && text[weight - 1] == '.') {
+                        weight--
+                        while (weight > start && text[weight - 1] in '0'..'9') weight--
+                    }
+                    if (weight > start && text[weight - 1] == '-') weight--
+                    append(text, start, weight)
+                    start = colon + 2
+                    colon = text.indexOf("::", start)
+                }
+                append(text, start, text.length)
+            }
+        }
+
+        private fun countPiece(text: String, checkActive: () -> Unit): Int {
             if (text.isEmpty()) return 0
             val bestScores = FloatArray(text.length + 1) { Float.NEGATIVE_INFINITY }
             val bestCounts = IntArray(text.length + 1)
             bestScores[0] = 0f
             for (start in text.indices) {
+                if (start and 255 == 0) checkActive()
                 if (bestScores[start] == Float.NEGATIVE_INFINITY) continue
                 var node = 0
                 var end = start
@@ -127,7 +186,6 @@ class NovelAiPromptTokenCounter(context: Context) {
         companion object {
             private const val METASPACE = "▁"
             private val BRACE_PATTERN = Regex("[\\[\\]{}]")
-            private val WEIGHT_PREFIX_PATTERN = Regex("-?\\d*\\.?\\d*::")
             private val WHITESPACE_PATTERN = Pattern.compile(
                 "[\\t-\\r \\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]+"
             )
@@ -183,16 +241,17 @@ class NovelAiPromptTokenCounter(context: Context) {
                 size > CACHE_SIZE
         }
 
-        override fun count(text: String): Int {
+        override fun count(text: String, checkActive: () -> Unit): Int {
             if (text.isEmpty()) return 0
             val normalized = Normalizer.normalize(text, Normalizer.Form.NFC)
             var result = 0
             var cursor = 0
             while (cursor < normalized.length) {
+                checkActive()
                 val match = nextSpecial(normalized, cursor)
                 val specialStart = match?.first ?: normalized.length
                 if (specialStart > cursor) {
-                    result += countOrdinary(normalized.substring(cursor, specialStart))
+                    result += countOrdinary(normalized.substring(cursor, specialStart), checkActive)
                 }
                 if (match == null) break
                 result += 1
@@ -201,27 +260,30 @@ class NovelAiPromptTokenCounter(context: Context) {
             return result
         }
 
-        private fun countOrdinary(text: String): Int {
+        private fun countOrdinary(text: String, checkActive: () -> Unit): Int {
             var result = 0
             val matcher = splitPattern.matcher(text)
             while (matcher.find()) {
+                checkActive()
                 val word = matcher.group()
-                result += synchronized(cache) { cache[word] } ?: countWord(word).also { count ->
-                    synchronized(cache) { cache[word] = count }
+                result += synchronized(cache) { cache[word] } ?: countWord(word, checkActive).also { count ->
+                    if (word.length <= 256) synchronized(cache) { cache[word] = count }
                 }
             }
             return result
         }
 
-        private fun countWord(word: String): Int {
+        private fun countWord(word: String, checkActive: () -> Unit): Int {
             val bytes = word.toByteArray(Charsets.UTF_8)
             var symbols = IntArray(bytes.size) { index -> byteTokenIds[bytes[index].toInt() and 0xff] }
             var size = symbols.size
             while (size > 1) {
+                checkActive()
                 var bestRank = Int.MAX_VALUE
                 var bestLeft = -1
                 var bestRight = -1
                 for (index in 0 until size - 1) {
+                    if (index and 1023 == 0) checkActive()
                     val rank = merges.rank(symbols[index], symbols[index + 1])
                     if (rank < bestRank) {
                         bestRank = rank
@@ -235,6 +297,7 @@ class NovelAiPromptTokenCounter(context: Context) {
                 var source = 0
                 var target = 0
                 while (source < size) {
+                    if (source and 1023 == 0) checkActive()
                     if (
                         source + 1 < size &&
                         symbols[source] == bestLeft &&
@@ -266,7 +329,7 @@ class NovelAiPromptTokenCounter(context: Context) {
         }
 
         companion object {
-            private const val CACHE_SIZE = 2048
+            private const val CACHE_SIZE = 4096
 
             fun read(input: DataInputStream): QwenTokenizer {
                 require(input.readAscii(4) == "NQ51") { "NovelAI Qwen tokenizer asset header invalid" }

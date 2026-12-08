@@ -43,6 +43,7 @@ class SettingsRepository(
 
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: Flow<Boolean> = _isInitialized.asStateFlow()
+    internal val hasLoadedSettings: Boolean get() = _isInitialized.value
 
     private var initialized = false
 

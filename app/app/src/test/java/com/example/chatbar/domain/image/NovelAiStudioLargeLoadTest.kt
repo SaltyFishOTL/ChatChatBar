@@ -46,7 +46,7 @@ class NovelAiStudioLargeLoadTest {
         assertEquals("same group", entries.single().recipe.stylePrompt)
         assertEquals(reference, entries.single().recipe.imageGuidance.vibes.single().encodedVibe)
         assertEquals(1, File(root, "novelai-vibe-payloads").listFiles()!!.size)
-        assertTrue(draftFile.length() > megabytes * 1024L * 1024L)
-        assertTrue(historyFile.length() > megabytes * 1024L * 1024L)
+        assertTrue(draftFile.length() < 1024)
+        assertTrue(historyFile.length() < 1024)
     }
 }
