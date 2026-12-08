@@ -5,10 +5,8 @@ import com.example.chatbar.domain.prompt.AiTaskStage
 import com.example.chatbar.domain.prompt.PromptTemplates
 import com.example.chatbar.domain.prompt.rethrowIfAiTaskTerminalFailure
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 
 /** One design owns one repair budget. Appearance is never exposed to the scene writer. */
 internal class MomentPlayerImageDesign(
@@ -21,9 +19,8 @@ internal class MomentPlayerImageDesign(
 
     suspend fun complete(raw: String, context: String, identity: PlayerImageIdentity): NovelAiPromptPostProcessResult {
         val original = objectOrNull(raw)
-        val slots = original?.get("characters") as? JsonArray
-        require(slots == null || slots.size <= NOVEL_AI_MAX_CHARACTER_PROMPTS) {
-            "场景人物超过生图上限，请缩小场景后重试。"
+        if (original != null) {
+            PlayerImageIdentityPolicy.validateInitialCapacity(original, NOVEL_AI_MAX_CHARACTER_PROMPTS)
         }
         val initial = parse(raw)
         val failure = if (initial == null) "生图设计 JSON 无法解析" else runCatching {
@@ -37,15 +34,7 @@ internal class MomentPlayerImageDesign(
             ))
             val result = parse(response) ?: error("朋友圈生图设计修复后仍无法解析；请重试设计。")
             PlayerImageIdentityPolicy.validateDesign(result, identity, NOVEL_AI_MAX_CHARACTER_PROMPTS)
-            original?.let { original ->
-                // Missing source IDs do not make an explicit presence decision unknown.
-                val presence = (original["playerInScene"] as? JsonPrimitive)
-                    ?.takeUnless { it.isString }?.booleanOrNull
-                require(presence == null || result.playerInScene == presence) {
-                    "身份修正改动了已明确的玩家出场决定，未发送图片请求；请重新设计。"
-                }
-                PlayerImageIdentityPolicy.validateRepair(original, result, identity)
-            }
+            if (original != null) PlayerImageIdentityPolicy.validateRepair(original, result, identity)
             result
         }
         if (designed.playerInScene != true) return processDesign(designed)

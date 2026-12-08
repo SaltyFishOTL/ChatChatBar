@@ -242,6 +242,18 @@ class MomentPlayerDesignBoundaryTest {
         }
     }
 
+    @Test fun repairCanCorrectPresenceFlagWhenAnUnambiguousPlayerSlotContradictsIt() = runBlocking {
+        val contradictory = visible.replace("\"playerInScene\":true", "\"playerInScene\":false")
+        for (debug in listOf(false, true)) {
+            mock({ n, request -> if (isCaption(request)) caption else if (n == 0) contradictory else visible }) { server ->
+                val body = wire(design(server, debug))
+                assertEquals(listOf("standing", "silver_hair, walking"), captions(body, "v4_prompt"))
+                assertEquals(listOf("", "red_eyes"), captions(body, "v4_negative_prompt"))
+                assertEquals(3, server.requests.size)
+            }
+        }
+    }
+
     @Test fun captionRepairUsesRemainingBudgetButCannotSpendItTwice() = runBlocking {
         for (rootNeedsRepair in listOf(false, true)) mock({ n, request ->
             if (isCaption(request)) if (n == 1 || rootNeedsRepair) "bad caption json" else caption
