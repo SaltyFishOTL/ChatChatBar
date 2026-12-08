@@ -3,6 +3,7 @@ package com.example.chatbar.domain.image
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import java.io.File
 import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
@@ -266,7 +267,17 @@ internal suspend fun <T> withCompletionCancellation(block: suspend (Cancellation
     val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
         try { awaitCancellation() } finally { signal.cancel() }
     }
-    try { block(signal) } finally { watcher.cancel() }
+    try {
+        block(signal)
+    } catch (error: OperationCanceledException) {
+        // A cancelled cursor can report Android's exception before the next suspension.
+        // Preserve coroutine cancellation instead of failing its parent/flow collector.
+        // Native failures in an active job must still propagate unchanged.
+        currentCoroutineContext().ensureActive()
+        throw error
+    } finally {
+        watcher.cancel()
+    }
 }
 
 internal suspend fun searchRankedIndex(
