@@ -109,6 +109,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -376,6 +377,8 @@ val ImageGenerationState.isCancellable: Boolean
  */
 class ChatViewModel(private val sessionId: String) : ViewModel() {
 
+    private val _initialMessageLoadCompleted = MutableStateFlow(false)
+    val initialMessageLoadCompleted: StateFlow<Boolean> = _initialMessageLoadCompleted.asStateFlow()
     private val chatRepository = ChatBarApp.instance.chatRepository
     private val characterRepository = ChatBarApp.instance.characterRepository
     private val modelRepository = ChatBarApp.instance.modelRepository
@@ -875,30 +878,53 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     fun loadSessionData() {
         viewModelScope.launch {
-            val s = chatRepository.getSession(sessionId)
-            _session.value = s
-            s?.let(::acceptPersistedNarrativeMode)
-            if (s != null && !draftTouched) {
-                _draftInput.value = chatRepository.getSessionDraft(sessionId)
+            try {
+                val s = chatRepository.getSession(sessionId)
+                _session.value = s
+                s?.let(::acceptPersistedNarrativeMode)
+                if (s != null && !draftTouched) {
+                    _draftInput.value = chatRepository.getSessionDraft(sessionId)
+                }
+                _draftLoaded.value = true
+                val settings = settingsRepository.getAppSettings()
+                _contextWindowSize.value = settings.defaultContextWindowSize.coerceAtLeast(0)
+                _chatBubbleFontScale.value = settings.chatBubbleFontScale
+                _assistantSegmentedBubblesEnabled.value = settings.assistantSegmentedBubblesEnabled
+                val modelStatus = modelResolver.status(s?.modelId, settings)
+                _modelConfigurationErrors.value = modelStatus.errors
+                _isModelUsable.value = modelStatus.isUsable
+                updateEffectiveAudiobookMode(settings)
+                refreshVoiceGenerationAvailability()
+                if (s != null) {
+                    ChatBarApp.instance.longTermMemoryAutoMaintenanceCoordinator.selectSession(sessionId)
+                    val card = characterRepository.getById(s.characterCardId)
+                    _characterCard.value = card
+                    _isArchived.value = card == null
+                    val savedAnchor = chatRepository.getScrollPosition(sessionId)?.anchorMessageId
+                    messageWindowAnchorId.set(savedAnchor)
+                    replaceMessagesFromRepository(savedAnchor)
+                }
+            } finally {
+                _initialMessageLoadCompleted.value = true
             }
-            _draftLoaded.value = true
-            val settings = settingsRepository.getAppSettings()
-            _contextWindowSize.value = settings.defaultContextWindowSize.coerceAtLeast(0)
-            _chatBubbleFontScale.value = settings.chatBubbleFontScale
-            _assistantSegmentedBubblesEnabled.value = settings.assistantSegmentedBubblesEnabled
-            val modelStatus = modelResolver.status(s?.modelId, settings)
-            _modelConfigurationErrors.value = modelStatus.errors
-            _isModelUsable.value = modelStatus.isUsable
-            updateEffectiveAudiobookMode(settings)
-            refreshVoiceGenerationAvailability()
-            if (s != null) {
-                ChatBarApp.instance.longTermMemoryAutoMaintenanceCoordinator.selectSession(sessionId)
-                val card = characterRepository.getById(s.characterCardId)
-                _characterCard.value = card
-                _isArchived.value = card == null
-                val savedAnchor = chatRepository.getScrollPosition(sessionId)?.anchorMessageId
-                messageWindowAnchorId.set(savedAnchor)
-                replaceMessagesFromRepository(savedAnchor)
+        }
+    }
+
+    suspend fun awaitInitialMessageLoad() = initialMessageLoadCompleted.first { it }
+
+    /** Loads the same paged timeline as normal chat, without touching the input draft. */
+    suspend fun loadMessageWindowForSearch(messageId: String): Boolean {
+        initialMessageLoadCompleted.first { it }
+        return messagePageMutex.withLock {
+            val target = chatRepository.getMessage(messageId, sessionId)
+            if (target == null || target.sessionId != sessionId || target.id != messageId) return@withLock false
+            _messagePageLoading.value = true
+            try {
+                messageWindowAnchorId.set(messageId)
+                replaceMessagesFromRepository(messageId)
+                _messages.value.any { it.id == messageId }
+            } finally {
+                _messagePageLoading.value = false
             }
         }
     }

@@ -180,13 +180,18 @@ fun ChatScreen(
     sessionId: String,
     onBack: () -> Unit,
     onEditCharacter: (String) -> Unit = {},
+    initialMessageId: String? = null,
     modifier: Modifier = Modifier,
     viewModel: ChatViewModel = viewModel(key = sessionId, factory = ChatViewModelFactory(sessionId))
 ) {
     val session by viewModel.session.collectAsState()
+    val searchReady by viewModel.initialMessageLoadCompleted.collectAsState()
     val characterCard by viewModel.characterCard.collectAsState()
     val isArchived by viewModel.isArchived.collectAsState()
     val relinkCards by viewModel.relinkCharacterCards.collectAsState(initial = emptyList())
+    var searchOpen by remember(sessionId) { mutableStateOf(false) }
+    var searchTarget by remember(sessionId) { mutableStateOf(initialMessageId) }
+    var searchJumpSerial by remember(sessionId) { mutableIntStateOf(0) }
     var relinkOpen by remember(sessionId) { mutableStateOf(false) }
     var relinkSelectedId by remember(sessionId) { mutableStateOf<String?>(null) }
     var relinkBusy by remember(sessionId) { mutableStateOf(false) }
@@ -336,7 +341,7 @@ fun ChatScreen(
     var editingSegmentText by remember { mutableStateOf(TextFieldValue("")) }
     var viewportAnchor by remember { mutableStateOf(0 to 0) }
     var restoringViewport by remember { mutableStateOf(false) }
-    var initialScrollDone by remember(sessionId) { mutableStateOf(false) }
+    var initialScrollDone by remember(sessionId) { mutableStateOf(initialMessageId != null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
     var screenshotSelectionMode by remember(sessionId) { mutableStateOf(false) }
@@ -955,6 +960,30 @@ fun ChatScreen(
             }
         }
     }
+    LaunchedEffect(sessionId, searchTarget, searchJumpSerial) {
+        val target = searchTarget ?: return@LaunchedEffect
+        viewModel.awaitInitialMessageLoad()
+        restoringViewport = true
+        try {
+            val found = viewModel.loadMessageWindowForSearch(target)
+            if (found) {
+                val rendered = snapshotFlow { messages }.first { rows -> rows.any { it.id == target } }
+                val index = rendered.indexOfFirst { it.id == target }
+                withFrameNanos { }
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > index }
+                listState.scrollToItem(index)
+                viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            } else {
+                Toast.makeText(context, "该消息已删除或无法定位，请重新查找", Toast.LENGTH_LONG).show()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Toast.makeText(context, "无法定位消息：${failure.message.orEmpty()}", Toast.LENGTH_LONG).show()
+        } finally {
+            restoringViewport = false
+        }
+    }
     LaunchedEffect(
         listState,
         messages,
@@ -1151,6 +1180,13 @@ fun ChatScreen(
         return
     }
 
+    if (searchOpen) com.example.chatbar.ui.components.ChatSearchDialog(
+        sessionId = sessionId, onDismiss = { searchOpen = false }, onSelect = { hit ->
+            searchOpen = false
+            // A nonce permits locating the same result again after the user has scrolled away.
+            hit.messageId?.let { searchTarget = it; searchJumpSerial++ }
+        }
+    )
     Column(
         modifier
             .fillMaxSize()
@@ -1161,6 +1197,7 @@ fun ChatScreen(
             title = renderedTitle,
             navigation = { CbIconButton(AppIcons.ArrowBack, "返回", onBack) },
             actions = {
+                CbIconButton(AppIcons.Search, "搜索此会话", { searchOpen = true }, enabled = searchReady && (initialScrollDone || messages.isEmpty()))
                 val peopleCard = characterCard
                 val peopleSession = session
                 if (peopleCard?.editMode == com.example.chatbar.data.local.entity.CharacterEditMode.STRUCTURED && peopleSession != null) {
