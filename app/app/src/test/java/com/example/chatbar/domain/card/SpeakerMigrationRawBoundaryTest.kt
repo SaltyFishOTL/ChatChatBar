@@ -57,7 +57,7 @@ class SpeakerMigrationRawBoundaryTest {
         val raw = raw().replace("\"id\":\"b\",\"name\":\"Alice\"", "\"id\":\"b\",\"name\":\"Alice\",\"name\":\"Alice\"")
         val (storage, repository, file) = setup(raw)
         val before = file.readBytes()
-        assertThrows(IllegalArgumentException::class.java) { runBlocking { CharacterSpeakerMigration(storage, repository).run() } }
+        CharacterSpeakerMigration(storage, repository).run()
         assertArrayEquals(before, file.readBytes())
         assertFalse(file.parentFile!!.listFiles()!!.any { it.extension == "tmp" })
     }

@@ -12,7 +12,12 @@ internal object CharacterSpeakerRawRepresentation {
         require(current.characters.size == planned.characters.size)
         require(current.characters.zip(planned.characters).all { (a, b) -> a.copy(name = b.name) == b })
         require(CharacterSpeakerNamePolicy.normalizeUnique(current.characters) == planned.characters)
-        Copier(input, output, current, planned).copy()
+        try {
+            Copier(input, output, current, planned).copy()
+        } catch (error: IllegalArgumentException) {
+            // This refusal happens while staging, before any original row is published.
+            throw SpeakerNameRewriteRefusedException(error)
+        }
     }
 
     private class Copier(
@@ -112,3 +117,7 @@ internal object CharacterSpeakerRawRepresentation {
         }
     }
 }
+
+/** A readable legacy representation that cannot be safely rewritten without losing raw data. */
+internal class SpeakerNameRewriteRefusedException(cause: IllegalArgumentException) :
+    IllegalArgumentException("Speaker name rewrite refused; original card retained", cause)

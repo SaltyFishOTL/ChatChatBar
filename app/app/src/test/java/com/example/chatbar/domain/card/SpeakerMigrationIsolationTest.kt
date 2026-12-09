@@ -1,0 +1,127 @@
+package com.example.chatbar.domain.card
+
+import android.content.ContextWrapper
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.data.repository.CharacterRepository
+import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import org.junit.*
+import org.junit.Assert.*
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class SpeakerMigrationIsolationTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val json = Json { ignoreUnknownKeys = true }
+    private fun raw(id: String, time: Int) = """{ "id":"$id", "name":"Synthetic", "createdAt":1, "updatedAt":$time,
+        "futureRoot":{"number":1e+05,"escaped":"\u0041"},
+        "characters":[{"id":"a","name":"Alice","future":{"raw":true}},
+        {"id":"b","name":"Alice","future":{"name":"unowned"}}] }"""
+    private fun repeatedName(s: String) = s.replace("\"id\":\"b\",\"name\":\"Alice\"", "\"id\":\"b\",\"name\":\"ignored\",\"name\":\"Alice\"")
+    private class Fixture(val root: File) {
+        val context = object : ContextWrapper(null) {
+            override fun getFilesDir() = root
+            override fun getNoBackupFilesDir() = File(root, "no_backup").apply { mkdirs() }
+        }
+        val storage = JsonFileStorage(context)
+        val repository = CharacterRepository(storage)
+        fun card(id: String) = File(root, "entities/character_cards/$id.json")
+        fun put(id: String, raw: String) = card(id).apply { parentFile!!.mkdirs(); writeText(raw) }
+        fun state() = File(root, "entities/character_speaker_migration_state.json")
+    }
+    private fun fixture() = Fixture(temp.newFolder())
+    private suspend fun verifyIsolation(f: Fixture, refused: String) {
+        val first = raw("before", 30)
+        val last = raw("after", 10)
+        f.put("before", first); val bad = f.put("bad", refused); f.put("after", last)
+        // Exercise the production DTO reader, not a separately parsed JSON tree.
+        assertEquals(listOf("Alice", "Alice"), f.repository.getById("bad", requireReadable = true)!!.characters.map { it.name })
+        val before = bad.readBytes()
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertArrayEquals(before, bad.readBytes())
+        for ((id, original) in listOf("before" to first, "after" to last)) {
+            assertEquals(original.replace("\"id\":\"b\",\"name\":\"Alice\"", "\"id\":\"b\",\"name\":\"Alice (2)\""), f.card(id).readText())
+            assertEquals(listOf("Alice", "Alice (2)"), f.repository.getById(id)!!.characters.map { it.name })
+        }
+        val state = json.parseToJsonElement(f.state().readText()).jsonObject
+        assertEquals(2, state.getValue("migratedCards").jsonPrimitive.int)
+        assertEquals(1, state.getValue("skippedCards").jsonPrimitive.int)
+        assertFalse(f.card("bad").parentFile!!.listFiles()!!.any { it.extension == "tmp" })
+    }
+    @Test fun repeatedNameKeysPreserveOriginalAndContinueBothNeighborCards(): Unit = runBlocking {
+        verifyIsolation(fixture(), repeatedName(raw("bad", 20)))
+    }
+    @Test fun repeatedRootCharactersKeysPreserveBothRawArraysAndContinue(): Unit = runBlocking {
+        val s = raw("bad", 20).replace("\"characters\":[", "\"characters\":[],\"characters\":[")
+        verifyIsolation(fixture(), s)
+    }
+    @Test fun escapedRepeatedNameKeyIsAlsoIsolated(): Unit = runBlocking {
+        val s = repeatedName(raw("bad", 20)).replace("\"name\":\"ignored\"", "\"na\\u006de\":\"ignored\"")
+        verifyIsolation(fixture(), s)
+    }
+    @Test fun restoreJournalCanCommitOtherRowsWithoutChangingRefusedCard(): Unit = runBlocking {
+        val f = fixture(); var recovered = false
+        SaveSlotRestoreJournal.run(f.context, { recovered = true }) {
+            verifyIsolation(f, repeatedName(raw("bad", 20)))
+        }
+        assertFalse(recovered)
+        assertEquals(listOf("Alice", "Alice (2)"), CharacterRepository(JsonFileStorage(f.context)).getById("after")!!.characters.map { it.name })
+        assertFalse(File(f.context.noBackupFilesDir, "save-slot-restore/active").exists())
+    }
+    @Test fun skippedCardIsRetriedAfterColdOpenAndCanLaterMigrate(): Unit = runBlocking {
+        val f = fixture(); val s = repeatedName(raw("bad", 20)); val file = f.put("bad", s)
+        repeat(2) {
+            val cold = JsonFileStorage(f.context)
+            CharacterSpeakerMigration(cold, CharacterRepository(cold)).run()
+            assertEquals(s, file.readText())
+            val state = json.parseToJsonElement(f.state().readText()).jsonObject
+            assertEquals(1, state.getValue("skippedCards").jsonPrimitive.int)
+            assertEquals(0, state.getValue("migratedCards").jsonPrimitive.int)
+        }
+        // A later explicit repair is only a synthetic input change, not this migration's action.
+        file.writeText(raw("bad", 20))
+        val cold = JsonFileStorage(f.context)
+        CharacterSpeakerMigration(cold, CharacterRepository(cold)).run()
+        assertEquals(listOf("Alice", "Alice (2)"), CharacterRepository(JsonFileStorage(f.context)).getById("bad")!!.characters.map { it.name })
+        assertEquals(0, json.parseToJsonElement(f.state().readText()).jsonObject.getValue("skippedCards").jsonPrimitive.int)
+    }
+    @Test fun alreadyUniqueCardWithRepeatedKeysRemainsByteIdentical(): Unit = runBlocking {
+        val f = fixture(); val s = repeatedName(raw("bad", 20)).replace("\"name\":\"ignored\",\"name\":\"Alice\"", "\"name\":\"ignored\",\"name\":\"Bob\"")
+        val file = f.put("bad", s)
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertEquals(s, file.readText())
+        assertEquals(listOf("Alice", "Bob"), f.repository.getById("bad")!!.characters.map { it.name })
+    }
+    @Test fun cancelledAdmissionPropagatesWithoutPublishingSuccessState(): Unit = runBlocking {
+        val f = fixture(); val original = raw("normal", 20); val file = f.put("normal", original)
+        f.repository.initialize()
+        var cancellationObserved = false
+        val child = launch(start = CoroutineStart.UNDISPATCHED) {
+            currentCoroutineContext().cancel()
+            try {
+                CharacterSpeakerMigration(f.storage, f.repository).run()
+                fail("cancelled migration must not return normally")
+            } catch (error: CancellationException) {
+                cancellationObserved = true
+                throw error
+            }
+        }
+        child.join(); assertTrue(child.isCancelled); assertTrue(cancellationObserved)
+        assertEquals(original, file.readText()); assertFalse(f.state().exists())
+    }
+    @Test fun genuineStorageStateFailureStillPropagates(): Unit = runBlocking {
+        val f = fixture(); f.put("unique", raw("unique", 20).replace("\"id\":\"b\",\"name\":\"Alice\"", "\"id\":\"b\",\"name\":\"Bob\""))
+        assertTrue(f.state().mkdirs())
+        File(f.state(), "keep.txt").writeText("synthetic obstruction")
+        assertThrows(IOException::class.java) { runBlocking { CharacterSpeakerMigration(f.storage, f.repository).run() } }
+        assertEquals("synthetic obstruction", File(f.state(), "keep.txt").readText())
+    }
+}
