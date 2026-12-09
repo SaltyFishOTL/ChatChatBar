@@ -9,6 +9,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.util.TreeSet
+import kotlinx.serialization.Serializable
+
+@Serializable
+private data class SearchMessageOwner(val sessionId: String)
 
 data class ChatSearchHit(
     val sessionId: String, val messageId: String?, val title: String,
@@ -52,9 +56,7 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                     }
             }
             if (sessions.isEmpty()) return@withContext ChatSearchPage(hits.toList(), total, limit)
-            // scanEntityRecords releases the read lock after each record, so writers can continue.
-            storage.scanEntityRecords("chat_messages", ChatMessage.serializer(),
-                idPrefix = sessionId?.let { "${it}_" }) { message ->
+            suspend fun acceptMessage(message: ChatMessage) {
                 currentCoroutineContext().ensureActive()
                 val owner = sessions[message.sessionId]
                 if (owner != null) {
@@ -62,6 +64,21 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                     val index = text.indexOf(needle, ignoreCase = true)
                     if (index >= 0) add(ChatSearchHit(owner.id, message.id, owner.title,
                         snippet(text, index, needle.length), message.role, message.createdAt))
+                }
+            }
+            if (sessionId == null) {
+                storage.scanEntityRecords("chat_messages", ChatMessage.serializer(), action = ::acceptMessage)
+            } else {
+                // The filename prefix is only a coarse filter: opaque IDs may overlap.
+                for (id in storage.listEntityIdsUncached("chat_messages")) {
+                    currentCoroutineContext().ensureActive()
+                    if (!id.startsWith("${sessionId}_")) continue
+                    val message = storage.loadEntityIfSelected("chat_messages", id,
+                        ChatMessage.serializer(), SearchMessageOwner.serializer()) { owner ->
+                        if (owner.sessionId.isBlank()) throw java.io.IOException("消息记录缺少明确会话归属")
+                        owner.sessionId == sessionId
+                    }
+                    if (message != null) acceptMessage(message)
                 }
             }
             ChatSearchPage(hits.toList(), total, limit)

@@ -297,13 +297,10 @@ class JsonFileStorage(private val context: Context) {
         entityType: String,
         serializer: KSerializer<T>,
         skipMalformedRecords: Boolean = false,
-        idPrefix: String? = null,
         action: suspend (T) -> Unit
     ) {
         for (id in listEntityIdsUncached(entityType)) {
             currentCoroutineContext().ensureActive()
-            // Select storage candidates before opening or decoding a record body.
-            if (idPrefix != null && !id.startsWith(idPrefix)) continue
             val record = try {
                 loadEntity(entityType, id, serializer, requireReadable = true)
             } catch (error: IOException) {
@@ -412,6 +409,34 @@ class JsonFileStorage(private val context: Context) {
                 if (error is CancellationException) throw error
                 if (requireReadable) throw IOException("无法读取本地记录", error)
                 null
+            }
+        }
+    }
+
+    /** Select by a declared JSON projection before decoding the full DTO.
+     * Both reads share the record lock; app writers cannot change ownership between them.
+     * Unknown/corrupt ownership is an error, never evidence that a record is unrelated.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any, H : Any> loadEntityIfSelected(
+        entityType: String,
+        id: String,
+        serializer: KSerializer<T>,
+        selectionSerializer: KSerializer<H>,
+        select: (H) -> Boolean
+    ): T? = mutexFor(entityType).withStorageAccess {
+        withContext(Dispatchers.IO) {
+            val file = entityFile(entityType, id)
+            try {
+                // Use the same complete JSON decoder, including duplicate-key semantics.
+                val selection = openSerializedInput(file).use { json.decodeFromStream(selectionSerializer, it) }
+                currentCoroutineContext().ensureActive()
+                if (select(selection)) decodeStoredJson(file, serializer) else null
+            } catch (_: NoSuchFileException) {
+                null
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw IOException("无法读取本地记录或确认归属", error)
             }
         }
     }
