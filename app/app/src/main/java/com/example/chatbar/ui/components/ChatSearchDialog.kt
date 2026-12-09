@@ -13,8 +13,8 @@ import com.example.chatbar.data.local.entity.MessageRole
 import com.example.chatbar.domain.chat.ChatBodySearch
 import com.example.chatbar.domain.chat.ChatSearchHit
 import com.example.chatbar.domain.chat.ChatSearchPage
+import com.example.chatbar.domain.chat.performChatSearch
 import com.example.chatbar.ui.kit.*
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -33,10 +33,14 @@ fun ChatSearchDialog(
         page = ChatSearchPage(emptyList(), 0, 200); error = null
         if (query.isBlank()) { busy = false; return@LaunchedEffect }
         busy = true
-        try { delay(250); page = search.search(query, sessionId) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: Exception) { error = "未能完整读取会话，请重试：${failure.message.orEmpty()}" }
-        finally { if (currentCoroutineContext().isActive) busy = false }
+        try {
+            delay(250)
+            performChatSearch(
+                load = { search.search(query, sessionId) },
+                onResult = { page = it },
+                onFailure = { error = "未能完整读取会话，请重试：${it.message.orEmpty()}" }
+            )
+        } finally { if (currentCoroutineContext().isActive) busy = false }
     }
     CbDialog(onDismissRequest = onDismiss, title = if (sessionId == null) "搜索会话与消息" else "搜索此会话",
         dismiss = { CbButton(text = "关闭", onClick = onDismiss) }) {

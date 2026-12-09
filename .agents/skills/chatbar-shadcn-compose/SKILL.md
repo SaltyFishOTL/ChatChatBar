@@ -51,7 +51,7 @@ Read [references/shadcn-compose.md](references/shadcn-compose.md) before creatin
 - `FullscreenTextEditor` draws into its caller's Compose tree. A fullscreen settings `Dialog` should overlay it in the same root `Box`, keeping underlying tool drafts alive and disabling the covered browser's back handler. When an editor is instead hosted outside an ordinary `CbDialog`, stop composing that dialog while the editor is visible so its separate window does not cover the editor.
 - Chat keeps its composer above IME and uses explicit bottom anchoring so an already-bottomed timeline rises with the keyboard; historical reading positions must not be forced to the bottom. Do not attach `imeNestedScroll` to the timeline because reaching its end must never open the keyboard.
 
-- `ChatSearchDialog` is shared by Home/global and Chat/current-session magnifiers. Result navigation must load the persisted message window before scrolling; searching within a chat must retain the existing ChatViewModel and its draft. Search results can disappear through deletion; report this instead of silently treating a recent-window fallback as a match.
+- `ChatSearchDialog` is shared by Home/global and Chat/current-session magnifiers. Result navigation must load the persisted message window before scrolling; searching within a chat must retain the existing ChatViewModel and its draft. Search results can disappear through deletion; `locateChatSearchResult` bounds the layout wait and confirms the visible lazy-item key instead of trusting a stale row index. Pause viewport-driven paging during the jump. Cancelled reads must not publish either success or ordinary read errors.
 
 ## API Rules
 

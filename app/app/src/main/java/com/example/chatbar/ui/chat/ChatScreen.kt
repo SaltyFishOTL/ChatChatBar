@@ -151,6 +151,7 @@ import com.example.chatbar.ui.kit.ChatBarTheme
 import com.example.chatbar.ui.kit.FullscreenTextEditor
 import com.example.chatbar.utils.diagnostics.CrashReportManager
 import java.io.File
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -966,19 +967,32 @@ fun ChatScreen(
         restoringViewport = true
         try {
             val found = viewModel.loadMessageWindowForSearch(target)
-            if (found) {
-                val rendered = snapshotFlow { messages }.first { rows -> rows.any { it.id == target } }
-                val index = rendered.indexOfFirst { it.id == target }
-                withFrameNanos { }
-                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > index }
-                listState.scrollToItem(index)
-                viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-            } else {
-                Toast.makeText(context, "该消息已删除或无法定位，请重新查找", Toast.LENGTH_LONG).show()
+            val location = if (!found) com.example.chatbar.domain.chat.ChatSearchLocation.MISSING
+            else com.example.chatbar.domain.chat.locateChatSearchResult(
+                target = target,
+                currentIds = { viewModel.messages.value.map { it.id } },
+                awaitRenderedIds = {
+                    withFrameNanos { }
+                    snapshotFlow { latestTimelineMessages.map { it.id } to listState.layoutInfo.totalItemsCount }
+                        .first { (ids, count) ->
+                            viewModel.messages.value.none { it.id == target } || count >= ids.size
+                        }.first
+                },
+                scroll = { index -> listState.scrollToItem(index); withFrameNanos { } },
+                isTargetVisible = { listState.layoutInfo.visibleItemsInfo.any { it.key == target } }
+            )
+            when (location) {
+                com.example.chatbar.domain.chat.ChatSearchLocation.FOUND ->
+                    viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                com.example.chatbar.domain.chat.ChatSearchLocation.MISSING ->
+                    Toast.makeText(context, "该消息已删除或无法定位，请重新查找", Toast.LENGTH_LONG).show()
+                com.example.chatbar.domain.chat.ChatSearchLocation.NOT_READY ->
+                    Toast.makeText(context, "消息布局尚未就绪，请重新定位", Toast.LENGTH_LONG).show()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             Toast.makeText(context, "无法定位消息：${failure.message.orEmpty()}", Toast.LENGTH_LONG).show()
         } finally {
             restoringViewport = false
@@ -990,7 +1004,8 @@ fun ChatScreen(
         hasOlderMessages,
         hasNewerMessages,
         messagePageLoading,
-        initialScrollDone
+        initialScrollDone,
+        restoringViewport
     ) {
         snapshotFlow {
             val layout = listState.layoutInfo
@@ -1003,7 +1018,7 @@ fun ChatScreen(
                 listState.isScrollInProgress
             )
         }.collectLatest { (observedFirst, observedLast, scrolling) ->
-            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone) return@collectLatest
+            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || restoringViewport) return@collectLatest
             messages.getOrNull(observedFirst)?.let { message ->
                 viewModel.updateMessageWindowAnchor(message.id)
             }
@@ -1011,7 +1026,7 @@ fun ChatScreen(
             previousViewportFirst = observedFirst
             if (scrolling) return@collectLatest
             delay(200)
-            if (listState.isScrollInProgress) return@collectLatest
+            if (listState.isScrollInProgress || restoringViewport) return@collectLatest
 
             val visibleIndexes = listState.layoutInfo.visibleItemsInfo
                 .map { it.index }
