@@ -342,6 +342,9 @@ fun ChatScreen(
     var editingSegmentText by remember { mutableStateOf(TextFieldValue("")) }
     var viewportAnchor by remember { mutableStateOf(0 to 0) }
     var restoringViewport by remember { mutableStateOf(false) }
+    val searchViewportGuard = remember(sessionId) { com.example.chatbar.domain.chat.ChatSearchViewportGuard() }
+    val searchNavigationActive by searchViewportGuard.active.collectAsState()
+    val viewportRestorationActive = restoringViewport || searchNavigationActive
     var initialScrollDone by remember(sessionId) { mutableStateOf(initialMessageId != null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
@@ -883,11 +886,11 @@ fun ChatScreen(
         listState.firstVisibleItemScrollOffset,
         listState.isScrollInProgress,
         initialScrollDone,
-        restoringViewport,
+        viewportRestorationActive,
         messages,
         streamingMessage?.id
     ) {
-        if (!restoringViewport) {
+        if (!viewportRestorationActive) {
             viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
             if (initialScrollDone && !listState.isScrollInProgress) {
                 captureScrollPosition()?.let(viewModel::persistChatScrollPosition)
@@ -964,7 +967,7 @@ fun ChatScreen(
     LaunchedEffect(sessionId, searchTarget, searchJumpSerial) {
         val target = searchTarget ?: return@LaunchedEffect
         viewModel.awaitInitialMessageLoad()
-        restoringViewport = true
+        val viewportOwner = searchViewportGuard.acquire()
         try {
             val found = viewModel.loadMessageWindowForSearch(target)
             val location = if (!found) com.example.chatbar.domain.chat.ChatSearchLocation.MISSING
@@ -995,7 +998,7 @@ fun ChatScreen(
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             Toast.makeText(context, "无法定位消息：${failure.message.orEmpty()}", Toast.LENGTH_LONG).show()
         } finally {
-            restoringViewport = false
+            searchViewportGuard.release(viewportOwner)
         }
     }
     LaunchedEffect(
@@ -1005,7 +1008,7 @@ fun ChatScreen(
         hasNewerMessages,
         messagePageLoading,
         initialScrollDone,
-        restoringViewport
+        viewportRestorationActive
     ) {
         snapshotFlow {
             val layout = listState.layoutInfo
@@ -1018,7 +1021,7 @@ fun ChatScreen(
                 listState.isScrollInProgress
             )
         }.collectLatest { (observedFirst, observedLast, scrolling) ->
-            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || restoringViewport) return@collectLatest
+            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || viewportRestorationActive) return@collectLatest
             messages.getOrNull(observedFirst)?.let { message ->
                 viewModel.updateMessageWindowAnchor(message.id)
             }
@@ -1026,7 +1029,7 @@ fun ChatScreen(
             previousViewportFirst = observedFirst
             if (scrolling) return@collectLatest
             delay(200)
-            if (listState.isScrollInProgress || restoringViewport) return@collectLatest
+            if (listState.isScrollInProgress || viewportRestorationActive) return@collectLatest
 
             val visibleIndexes = listState.layoutInfo.visibleItemsInfo
                 .map { it.index }
@@ -1098,8 +1101,8 @@ fun ChatScreen(
     LaunchedEffect(isAtBottom, imeBottomPx) {
         if (imeBottomPx == 0) imeBottomAnchor = isAtBottom
     }
-    LaunchedEffect(imeBottomPx, initialScrollDone) {
-        if (!initialScrollDone) {
+    LaunchedEffect(imeBottomPx, initialScrollDone, searchNavigationActive) {
+        if (!initialScrollDone || searchNavigationActive) {
             previousImeBottomPx = imeBottomPx
             return@LaunchedEffect
         }
@@ -1110,8 +1113,8 @@ fun ChatScreen(
             scrollToBottom(animated = false)
         }
     }
-    LaunchedEffect(streamingMessage?.content?.length, streamingMessage?.reasoningContent?.length) {
-        if (streamingMessage != null && !listState.isScrollInProgress) {
+    LaunchedEffect(streamingMessage?.content?.length, streamingMessage?.reasoningContent?.length, searchNavigationActive) {
+        if (streamingMessage != null && !listState.isScrollInProgress && !searchNavigationActive) {
             val totalItems = listState.layoutInfo.totalItemsCount
             if (totalItems == 0) return@LaunchedEffect
             val maxIndex = totalItems - 1

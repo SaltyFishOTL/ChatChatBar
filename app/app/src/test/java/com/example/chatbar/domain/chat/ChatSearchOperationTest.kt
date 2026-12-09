@@ -93,4 +93,29 @@ class ChatSearchOperationTest {
         }
         entered.await(); job.cancelAndJoin(); assertTrue(job.isCancelled)
     }
+    @Test fun olderCancelledJumpCannotReleaseNewerViewportGuard() = runTest {
+        val guard = ChatSearchViewportGuard()
+        val olderReady = CompletableDeferred<Unit>(); val releaseOlder = CompletableDeferred<Unit>()
+        val older = launch {
+            val token = guard.acquire()
+            try { withContext(NonCancellable) { olderReady.complete(Unit); releaseOlder.await() } }
+            finally { guard.release(token) }
+        }
+        olderReady.await()
+        older.cancel()
+        val newer = guard.acquire()
+        releaseOlder.complete(Unit); older.join()
+        assertTrue(guard.active.value)
+        guard.release(newer); assertFalse(guard.active.value)
+    }
+
+    @Test fun ordinaryAndRepeatedReleaseOnlyAffectOwnViewportGuard() {
+        val guard = ChatSearchViewportGuard()
+        val token = guard.acquire(); assertTrue(guard.active.value)
+        guard.release(token); assertFalse(guard.active.value)
+        val newer = guard.acquire()
+        guard.release(token); assertTrue(guard.active.value)
+        guard.release(newer); assertFalse(guard.active.value)
+    }
+
 }

@@ -5,6 +5,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** A cancelled reader may throw IOException instead of CancellationException. Never publish it. */
 internal suspend fun performChatSearch(
@@ -50,3 +52,15 @@ internal suspend fun locateChatSearchResult(
     @Suppress("UNREACHABLE_CODE")
     ChatSearchLocation.NOT_READY
 } ?: ChatSearchLocation.NOT_READY
+
+/** Owned on the UI thread. A cancelled older jump cannot release a newer jump's guard. */
+internal class ChatSearchViewportGuard {
+    private var owner: Any? = null
+    private val _active = MutableStateFlow(false)
+    val active = _active.asStateFlow()
+
+    fun acquire(): Any = Any().also { owner = it; _active.value = true }
+    fun release(token: Any) {
+        if (owner === token) { owner = null; _active.value = false }
+    }
+}
