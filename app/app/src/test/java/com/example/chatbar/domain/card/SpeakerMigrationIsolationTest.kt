@@ -7,6 +7,9 @@ import com.example.chatbar.data.repository.CharacterRepository
 import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
 import java.io.File
 import java.io.IOException
+import java.io.FileDescriptor
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import org.junit.*
@@ -15,6 +18,8 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.Implementation
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
@@ -67,13 +72,29 @@ class SpeakerMigrationIsolationTest {
         val s = repeatedName(raw("bad", 20)).replace("\"name\":\"ignored\"", "\"na\\u006de\":\"ignored\"")
         verifyIsolation(fixture(), s)
     }
-    @Test fun restoreJournalCanCommitOtherRowsWithoutChangingRefusedCard(): Unit = runBlocking {
+    @Test @Config(shadows = [HostDirectoryOs::class])
+    fun restoreJournalCanCommitOtherRowsWithoutChangingRefusedCard(): Unit = runBlocking {
         val f = fixture(); var recovered = false
         SaveSlotRestoreJournal.run(f.context, { recovered = true }) {
             verifyIsolation(f, repeatedName(raw("bad", 20)))
         }
         assertFalse(recovered)
         assertEquals(listOf("Alice", "Alice (2)"), CharacterRepository(JsonFileStorage(f.context)).getById("after")!!.characters.map { it.name })
+        assertFalse(File(f.context.noBackupFilesDir, "save-slot-restore/active").exists())
+    }
+    @Test @Config(shadows = [HostDirectoryOs::class])
+    fun realFailureAfterRefusedCardStillRollsBackOtherRows(): Unit = runBlocking {
+        val f = fixture(); val bad = repeatedName(raw("bad", 20)); var recovered = false
+        assertThrows(IOException::class.java) { runBlocking {
+            SaveSlotRestoreJournal.run(f.context, { recovered = true }) {
+                verifyIsolation(f, bad)
+                throw IOException("synthetic failure after migration")
+            }
+        } }
+        assertTrue(recovered)
+        assertEquals(bad, f.card("bad").readText())
+        assertEquals(raw("before", 30), f.card("before").readText())
+        assertEquals(raw("after", 10), f.card("after").readText())
         assertFalse(File(f.context.noBackupFilesDir, "save-slot-restore/active").exists())
     }
     @Test fun skippedCardIsRetriedAfterColdOpenAndCanLaterMigrate(): Unit = runBlocking {
@@ -123,5 +144,27 @@ class SpeakerMigrationIsolationTest {
         File(f.state(), "keep.txt").writeText("synthetic obstruction")
         assertThrows(IOException::class.java) { runBlocking { CharacterSpeakerMigration(f.storage, f.repository).run() } }
         assertEquals("synthetic obstruction", File(f.state(), "keep.txt").readText())
+    }
+
+    /** Robolectric's default Os.open uses FileInputStream and cannot open directories.
+     * Bridge only the directory sync calls to the host filesystem, keeping the actual
+     * restore wrapper, journal capture/moves/recovery and migration code unchanged.
+     * This is not proof of Android kernel fsync behavior. */
+    @Implements(android.system.Os::class)
+    class HostDirectoryOs {
+        companion object {
+            private val channels = java.util.IdentityHashMap<FileDescriptor, FileChannel>()
+            @JvmStatic @Implementation
+            fun open(path: String, flags: Int, mode: Int): FileDescriptor {
+                require(File(path).isDirectory && flags == android.system.OsConstants.O_RDONLY && mode == 0)
+                val fd = FileDescriptor()
+                channels[fd] = FileChannel.open(File(path).toPath(), StandardOpenOption.READ)
+                return fd
+            }
+            @JvmStatic @Implementation
+            fun fsync(fd: FileDescriptor) { requireNotNull(channels[fd]).force(true) }
+            @JvmStatic @Implementation
+            fun close(fd: FileDescriptor) { requireNotNull(channels.remove(fd)).close() }
+        }
     }
 }
