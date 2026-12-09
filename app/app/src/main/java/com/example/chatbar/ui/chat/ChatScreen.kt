@@ -91,6 +91,7 @@ import coil.memory.MemoryCache
 import com.example.chatbar.ChatBarApp
 import com.example.chatbar.DebugConfig
 import com.example.chatbar.data.local.entity.ChatMessage
+import com.example.chatbar.data.local.entity.ChatScrollPosition
 import com.example.chatbar.data.local.entity.GeneratedVoiceMessage
 import com.example.chatbar.data.local.entity.MessageRole
 import com.example.chatbar.data.local.entity.MessageFormatRepairNoticeKind
@@ -345,7 +346,8 @@ fun ChatScreen(
     val searchViewportGuard = remember(sessionId) { com.example.chatbar.domain.chat.ChatSearchViewportGuard() }
     val searchNavigationActive by searchViewportGuard.active.collectAsState()
     val viewportRestorationActive = restoringViewport || searchNavigationActive
-    var initialScrollDone by remember(sessionId) { mutableStateOf(initialMessageId != null) }
+    var initialScrollDone by remember(sessionId) { mutableStateOf(false) }
+    var searchFallbackPosition by remember(sessionId) { mutableStateOf<ChatScrollPosition?>(null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
     var screenshotSelectionMode by remember(sessionId) { mutableStateOf(false) }
@@ -408,7 +410,6 @@ fun ChatScreen(
         session?.memoryUpdateStatus
     ) { mutableStateOf(false) }
     val latestTimelineMessages by rememberUpdatedState(timelineMessages)
-    val latestInitialScrollDone by rememberUpdatedState(initialScrollDone)
 
     fun captureScrollPosition() = ChatScrollPositionPolicy.capture(
         sessionId = sessionId,
@@ -419,7 +420,7 @@ fun ChatScreen(
 
     DisposableEffect(viewModel, sessionId) {
         onDispose {
-            if (latestInitialScrollDone) {
+            if (initialScrollDone && !restoringViewport && !searchViewportGuard.active.value) {
                 ChatScrollPositionPolicy.capture(
                     sessionId = sessionId,
                     messageIds = latestTimelineMessages.map { it.id },
@@ -938,27 +939,57 @@ fun ChatScreen(
             screenshotHeightMeasuring = false
         }
     }
-    LaunchedEffect(messages.size) {
-        if (!initialScrollDone && messages.isNotEmpty()) {
+    fun currentTimelineIds() = mergeStreamingMessageIntoTimeline(
+        viewModel.messages.value, viewModel.streamingMessage.value
+    ).map { it.id }
+
+    suspend fun awaitRenderedTimeline(target: String): List<String> {
+        withFrameNanos { }
+        return snapshotFlow { latestTimelineMessages.map { it.id } to listState.layoutInfo.totalItemsCount }
+            .first { (ids, count) ->
+                target !in currentTimelineIds() || (ids == currentTimelineIds() && count >= ids.size)
+            }.first
+    }
+
+    suspend fun restoreViewport(position: ChatScrollPosition?): Boolean {
+        val ids = currentTimelineIds()
+        if (ids.isEmpty()) return true
+        val index = position?.let { ChatScrollPositionPolicy.restoreMessageIndex(it, ids) } ?: ids.lastIndex
+        val target = ids[index]
+        return com.example.chatbar.domain.chat.locateChatSearchResult(
+            target = target,
+            currentIds = ::currentTimelineIds,
+            awaitRenderedIds = { awaitRenderedTimeline(target) },
+            scroll = { renderedIndex ->
+                listState.scrollToItem(renderedIndex, position?.scrollOffset ?: 0)
+                withFrameNanos { }
+            },
+            isTargetVisible = { listState.layoutInfo.visibleItemsInfo.any { it.key == target } }
+        ) == com.example.chatbar.domain.chat.ChatSearchLocation.FOUND
+    }
+
+    fun commitViewport() {
+        viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        initialScrollDone = true
+        searchFallbackPosition = null
+    }
+
+    LaunchedEffect(messages.size, searchTarget, searchJumpSerial) {
+        // A route jump owns initial restoration; never commit the default window first.
+        if (!initialScrollDone && searchTarget == null && messages.isNotEmpty()) {
             restoringViewport = true
             try {
-                snapshotFlow { listState.layoutInfo.totalItemsCount }
-                    .first { it >= messages.size }
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it >= messages.size }
                 val position = viewModel.loadChatScrollPosition()
                 val restoredIndex = position?.let {
-                    ChatScrollPositionPolicy.restoreMessageIndex(
-                        position = it,
-                        messageIds = messages.map { message -> message.id }
-                    )
+                    ChatScrollPositionPolicy.restoreMessageIndex(it, messages.map { message -> message.id })
                 }
                 if (position != null && restoredIndex != null) {
                     listState.scrollToItem(restoredIndex, position.scrollOffset)
                 } else {
                     scrollToBottom(animated = false)
                 }
-                viewportAnchor =
-                    listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-                initialScrollDone = true
+                commitViewport()
             } finally {
                 restoringViewport = false
             }
@@ -966,37 +997,51 @@ fun ChatScreen(
     }
     LaunchedEffect(sessionId, searchTarget, searchJumpSerial) {
         val target = searchTarget ?: return@LaunchedEffect
-        viewModel.awaitInitialMessageLoad()
         val viewportOwner = searchViewportGuard.acquire()
+        if (initialScrollDone) searchFallbackPosition = captureScrollPosition()
+        // Also blocks disposal if cancellation releases the guard before onDispose runs.
+        initialScrollDone = false
         try {
-            val found = viewModel.loadMessageWindowForSearch(target)
-            val location = if (!found) com.example.chatbar.domain.chat.ChatSearchLocation.MISSING
-            else com.example.chatbar.domain.chat.locateChatSearchResult(
-                target = target,
-                currentIds = { viewModel.messages.value.map { it.id } },
-                awaitRenderedIds = {
-                    withFrameNanos { }
-                    snapshotFlow { latestTimelineMessages.map { it.id } to listState.layoutInfo.totalItemsCount }
-                        .first { (ids, count) ->
-                            viewModel.messages.value.none { it.id == target } || count >= ids.size
-                        }.first
-                },
-                scroll = { index -> listState.scrollToItem(index); withFrameNanos { } },
-                isTargetVisible = { listState.layoutInfo.visibleItemsInfo.any { it.key == target } }
-            )
-            when (location) {
-                com.example.chatbar.domain.chat.ChatSearchLocation.FOUND ->
-                    viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-                com.example.chatbar.domain.chat.ChatSearchLocation.MISSING ->
-                    Toast.makeText(context, "该消息已删除或无法定位，请重新查找", Toast.LENGTH_LONG).show()
-                com.example.chatbar.domain.chat.ChatSearchLocation.NOT_READY ->
-                    Toast.makeText(context, "消息布局尚未就绪，请重新定位", Toast.LENGTH_LONG).show()
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
+            viewModel.awaitInitialMessageLoad()
+            if (searchFallbackPosition == null) searchFallbackPosition = viewModel.loadChatScrollPosition()
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            Toast.makeText(context, "无法定位消息：${failure.message.orEmpty()}", Toast.LENGTH_LONG).show()
+            var failureMessage: String? = null
+            val location = try {
+                val found = viewModel.loadMessageWindowForSearch(target)
+                if (!found) com.example.chatbar.domain.chat.ChatSearchLocation.MISSING
+                else com.example.chatbar.domain.chat.locateChatSearchResult(
+                    target = target,
+                    currentIds = { viewModel.messages.value.map { it.id } },
+                    awaitRenderedIds = { awaitRenderedTimeline(target) },
+                    scroll = { index -> listState.scrollToItem(index); withFrameNanos { } },
+                    isTargetVisible = { listState.layoutInfo.visibleItemsInfo.any { it.key == target } }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                failureMessage = "无法定位消息：${failure.message.orEmpty()}"
+                null
+            }
+            if (location == com.example.chatbar.domain.chat.ChatSearchLocation.FOUND) {
+                commitViewport()
+            } else {
+                val restored = try {
+                    viewModel.restoreMessageWindowAfterSearch(searchFallbackPosition?.anchorMessageId)
+                    restoreViewport(searchFallbackPosition)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    false
+                }
+                if (restored) commitViewport()
+                val message = failureMessage ?: when (location) {
+                    com.example.chatbar.domain.chat.ChatSearchLocation.MISSING -> "该消息已删除或无法定位，请重新查找"
+                    else -> "消息布局尚未就绪，请重新定位"
+                }
+                Toast.makeText(context, message + if (restored) "" else "；原阅读位置已保留，请重试", Toast.LENGTH_LONG).show()
+            }
         } finally {
             searchViewportGuard.release(viewportOwner)
         }
@@ -1114,7 +1159,7 @@ fun ChatScreen(
         }
     }
     LaunchedEffect(streamingMessage?.content?.length, streamingMessage?.reasoningContent?.length, searchNavigationActive) {
-        if (streamingMessage != null && !listState.isScrollInProgress && !searchNavigationActive) {
+        if (initialScrollDone && streamingMessage != null && !listState.isScrollInProgress && !searchNavigationActive) {
             val totalItems = listState.layoutInfo.totalItemsCount
             if (totalItems == 0) return@LaunchedEffect
             val maxIndex = totalItems - 1
@@ -1220,7 +1265,7 @@ fun ChatScreen(
             title = renderedTitle,
             navigation = { CbIconButton(AppIcons.ArrowBack, "返回", onBack) },
             actions = {
-                CbIconButton(AppIcons.Search, "搜索此会话", { searchOpen = true }, enabled = searchReady && (initialScrollDone || messages.isEmpty()))
+                CbIconButton(AppIcons.Search, "搜索此会话", { searchOpen = true }, enabled = searchReady && (initialScrollDone || messages.isEmpty() || searchTarget != null))
                 val peopleCard = characterCard
                 val peopleSession = session
                 if (peopleCard?.editMode == com.example.chatbar.data.local.entity.CharacterEditMode.STRUCTURED && peopleSession != null) {

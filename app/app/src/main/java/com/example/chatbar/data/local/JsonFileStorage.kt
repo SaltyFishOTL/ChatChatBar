@@ -297,9 +297,13 @@ class JsonFileStorage(private val context: Context) {
         entityType: String,
         serializer: KSerializer<T>,
         skipMalformedRecords: Boolean = false,
+        idPrefix: String? = null,
         action: suspend (T) -> Unit
     ) {
         for (id in listEntityIdsUncached(entityType)) {
+            currentCoroutineContext().ensureActive()
+            // Select storage candidates before opening or decoding a record body.
+            if (idPrefix != null && !id.startsWith(idPrefix)) continue
             val record = try {
                 loadEntity(entityType, id, serializer, requireReadable = true)
             } catch (error: IOException) {

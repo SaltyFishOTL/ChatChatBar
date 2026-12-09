@@ -30,7 +30,7 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
             val hits = TreeSet(order)
             var total = 0
             fun add(hit: ChatSearchHit) { total++; hits.add(hit); if (hits.size > limit) hits.pollLast() }
-            storage.scanEntityRecords("chat_sessions", ChatSession.serializer()) { session ->
+            suspend fun acceptSession(session: ChatSession) {
                 currentCoroutineContext().ensureActive()
                 if (sessionId == null || session.id == sessionId) {
                     val title = session.displayTitleOverride?.takeIf { it.isNotBlank() } ?: session.title
@@ -42,9 +42,19 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                     }
                 }
             }
+            if (sessionId == null) {
+                storage.scanEntityRecords("chat_sessions", ChatSession.serializer(), action = ::acceptSession)
+            } else {
+                storage.loadEntity("chat_sessions", sessionId, ChatSession.serializer(), requireReadable = true)
+                    ?.let { session ->
+                        if (session.id != sessionId) throw java.io.IOException("会话记录归属不匹配")
+                        acceptSession(session)
+                    }
+            }
             if (sessions.isEmpty()) return@withContext ChatSearchPage(hits.toList(), total, limit)
             // scanEntityRecords releases the read lock after each record, so writers can continue.
-            storage.scanEntityRecords("chat_messages", ChatMessage.serializer()) { message ->
+            storage.scanEntityRecords("chat_messages", ChatMessage.serializer(),
+                idPrefix = sessionId?.let { "${it}_" }) { message ->
                 currentCoroutineContext().ensureActive()
                 val owner = sessions[message.sessionId]
                 if (owner != null) {

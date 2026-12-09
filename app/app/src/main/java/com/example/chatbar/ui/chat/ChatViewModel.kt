@@ -929,6 +929,19 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         }
     }
 
+    /** Restore the pre-search window, including the ordinary latest-window fallback. */
+    internal suspend fun restoreMessageWindowAfterSearch(anchorMessageId: String?) {
+        messagePageMutex.withLock {
+            _messagePageLoading.value = true
+            try {
+                messageWindowAnchorId.set(anchorMessageId)
+                replaceMessagesFromRepository(anchorMessageId, retainCurrentWindow = false)
+            } finally {
+                _messagePageLoading.value = false
+            }
+        }
+    }
+
     fun refreshConfigurations() {
         viewModelScope.launch {
             val settings = settingsRepository.getAppSettings()
@@ -947,11 +960,14 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         }
     }
 
-    private suspend fun replaceMessagesFromRepository(anchorMessageId: String? = null) {
+    private suspend fun replaceMessagesFromRepository(
+        anchorMessageId: String? = null,
+        retainCurrentWindow: Boolean = true
+    ) {
         val sequence = messageRefreshSequence.incrementAndGet()
-        val anchor = anchorMessageId
-            ?: messageWindowAnchorId.get()
-            ?: _messages.value.lastOrNull()?.id
+        val anchor = anchorMessageId ?: if (retainCurrentWindow) {
+            messageWindowAnchorId.get() ?: _messages.value.lastOrNull()?.id
+        } else null
         val page = chatRepository.getInitialMessagePage(sessionId, anchor)
         if (sequence == messageRefreshSequence.get()) {
             _messages.value = filterRegenerationTargetMessage(
