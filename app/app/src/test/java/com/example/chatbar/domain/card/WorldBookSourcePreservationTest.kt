@@ -8,6 +8,9 @@ import com.example.chatbar.data.local.entity.WorldBookEntry
 import com.example.chatbar.data.repository.CharacterRepository
 import com.example.chatbar.data.repository.WorldBookRepository
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -124,5 +127,83 @@ class WorldBookSourcePreservationTest {
         assertEquals(2, f.books.getAll().size)
         assertArrayEquals(copied, f.bookFile(first.id).readBytes())
         assertArrayEquals(existing, f.bookFile().readBytes())
+    }
+
+    @Test fun explicitSourceAndNullVersionSurviveColdNativeExport(): Unit = runBlocking {
+        val f = Fixture(childVersion = null); f.seed(); f.migrate()
+        val id = f.resultId()
+        val disk = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        val cold = WorldBookRepository(disk)
+        val transfer = WorldBookTransferService(cold, disk.json)
+        val exported = transfer.decode(transfer.exportJson(id)).book
+        assertEquals("child-world-source", exported.sourcePresetKey)
+        assertNull(exported.sourcePresetVersion)
+        assertEquals(f.result().entries, exported.entries)
+    }
+
+    @Test fun occupiedFirstCopyKeepsItsSourceAndColdRetryReusesSecondCopy(): Unit = runBlocking {
+        val f = Fixture(); f.seed()
+        val original = f.standalone("standalone-source", 7)
+        f.migrate()
+        val first = f.result()
+        assertNotEquals("legacy", first.id)
+        f.books.save(first.copy(sourcePresetKey = "occupied-copy-source", sourcePresetVersion = 99))
+        val occupied = f.bookFile(first.id).readBytes()
+        f.cards.save(f.originalCard)
+        val disk = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        val cards = CharacterRepository(disk); val books = WorldBookRepository(disk)
+        WorldBookMigration(disk, cards, books).run()
+        val secondId = cards.getById("card")!!.worldBookIds.single()
+        val second = books.getById(secondId)!!
+        assertNotEquals("legacy", secondId); assertNotEquals(first.id, secondId)
+        assertEquals("child-world-source", second.sourcePresetKey)
+        assertEquals(7, second.sourcePresetVersion)
+        val secondBytes = f.bookFile(secondId).readBytes()
+        cards.save(f.originalCard)
+        val disk2 = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        val cards2 = CharacterRepository(disk2); val books2 = WorldBookRepository(disk2)
+        WorldBookMigration(disk2, cards2, books2).run()
+        assertEquals(secondId, cards2.getById("card")!!.worldBookIds.single())
+        assertEquals(second.entries.map { it.id }, books2.getById(secondId)!!.entries.map { it.id })
+        assertEquals(3, books2.getAll().size)
+        assertArrayEquals(secondBytes, f.bookFile(secondId).readBytes())
+        assertArrayEquals(occupied, f.bookFile(first.id).readBytes())
+        assertArrayEquals(original, f.bookFile().readBytes())
+    }
+
+    @Test fun failedCardPublishKeepsInlineAndColdRetryReusesAlreadySavedBook(): Unit = runBlocking {
+        val f = Fixture(); f.seed()
+        val originalBook = f.standalone("standalone-source", 7)
+        val cardFile = File(f.root, "entities/character_cards/card.json")
+        val originalCard = cardFile.readBytes()
+        val directory = cardFile.parentFile.toPath()
+        org.junit.Assume.assumeTrue(directory.fileSystem.supportedFileAttributeViews().contains("posix"))
+        val permissions = Files.getPosixFilePermissions(directory)
+        try {
+            Files.setPosixFilePermissions(directory, setOf(PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_EXECUTE, PosixFilePermission.GROUP_READ,
+                PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_READ,
+                PosixFilePermission.OTHERS_EXECUTE))
+            val denied = runCatching { Files.createTempFile(directory, ".synthetic-write-denial-", ".tmp") }
+            denied.getOrNull()?.let { Files.delete(it) }
+            assertTrue("The real filesystem must deny card staging before this test is meaningful", denied.exceptionOrNull() is IOException)
+            assertTrue(runCatching { f.migrate() }.exceptionOrNull() is IOException)
+            assertArrayEquals(originalCard, cardFile.readBytes())
+            assertEquals(f.embedded, f.cards.getById("card", requireReadable = true)!!.characterBook)
+            assertEquals(2, f.books.getAll().size)
+            assertFalse(File(f.root, "entities/world_book_migration_state.json").exists())
+        } finally { Files.setPosixFilePermissions(directory, permissions) }
+        val saved = f.books.getAll().single { it.id != "legacy" }
+        assertEquals("child-world-source", saved.sourcePresetKey)
+        val bytes = f.bookFile(saved.id).readBytes()
+        val disk = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        val cards = CharacterRepository(disk); val books = WorldBookRepository(disk)
+        WorldBookMigration(disk, cards, books).run()
+        assertEquals(saved.id, cards.getById("card")!!.worldBookIds.single())
+        assertNull(cards.getById("card")!!.characterBook)
+        assertEquals(saved.entries.map { it.id }, books.getById(saved.id)!!.entries.map { it.id })
+        assertEquals(2, books.getAll().size)
+        assertArrayEquals(bytes, f.bookFile(saved.id).readBytes())
+        assertArrayEquals(originalBook, f.bookFile().readBytes())
     }
 }

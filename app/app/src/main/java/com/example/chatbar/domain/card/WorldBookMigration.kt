@@ -21,13 +21,13 @@ class WorldBookMigration(
             ids += card.worldBookIds
             card.boundWorldBookId?.takeIf { it.isNotBlank() }?.let { ids += it }
             card.characterBook?.let { embedded ->
+                val inheritsParentSource = embedded.sourcePresetKey.isNullOrBlank() && card.sourcePresetKey != null
                 val source = embedded.copy(
                     name = embedded.name.ifBlank { "${card.name} 世界书" },
-                    sourcePresetKey = embedded.sourcePresetKey ?: card.sourcePresetKey,
-                    sourcePresetVersion = if (embedded.sourcePresetKey != null || card.sourcePresetKey == null)
-                        embedded.sourcePresetVersion else card.sourcePresetVersion
+                    sourcePresetKey = if (inheritsParentSource) card.sourcePresetKey else embedded.sourcePresetKey,
+                    sourcePresetVersion = if (inheritsParentSource) card.sourcePresetVersion else embedded.sourcePresetVersion
                 )
-                val migratedId = persistEmbedded(source, card.id, preserveSource = embedded.sourcePresetKey != null)
+                val migratedId = persistEmbedded(source, card.id, preserveSource = !embedded.sourcePresetKey.isNullOrBlank())
                 // Legacy bound IDs pointing at the embedded book follow its new identity.
                 if (migratedId != embedded.id) {
                     ids.replaceAll { if (it == embedded.id) migratedId else it }
