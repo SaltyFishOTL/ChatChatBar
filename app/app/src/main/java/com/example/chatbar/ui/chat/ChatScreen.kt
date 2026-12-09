@@ -191,7 +191,7 @@ fun ChatScreen(
     val relinkCards by viewModel.relinkCharacterCards.collectAsState(initial = emptyList())
     var searchOpen by remember(sessionId) { mutableStateOf(false) }
     var searchTarget by remember(sessionId) { mutableStateOf(initialMessageId) }
-    var searchJumpSerial by remember(sessionId) { mutableIntStateOf(0) }
+    var searchJumpSerial by remember(sessionId) { mutableStateOf(0) }
     var relinkOpen by remember(sessionId) { mutableStateOf(false) }
     var relinkSelectedId by remember(sessionId) { mutableStateOf<String?>(null) }
     var relinkBusy by remember(sessionId) { mutableStateOf(false) }

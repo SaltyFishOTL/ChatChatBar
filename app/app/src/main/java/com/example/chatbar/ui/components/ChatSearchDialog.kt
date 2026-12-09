@@ -16,6 +16,8 @@ import com.example.chatbar.domain.chat.ChatSearchPage
 import com.example.chatbar.ui.kit.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 @Composable
 fun ChatSearchDialog(
@@ -34,7 +36,7 @@ fun ChatSearchDialog(
         try { delay(250); page = search.search(query, sessionId) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) { error = "未能完整读取会话，请重试：${failure.message.orEmpty()}" }
-        finally { busy = false }
+        finally { if (currentCoroutineContext().isActive) busy = false }
     }
     CbDialog(onDismissRequest = onDismiss, title = if (sessionId == null) "搜索会话与消息" else "搜索此会话",
         dismiss = { CbButton(text = "关闭", onClick = onDismiss) }) {
