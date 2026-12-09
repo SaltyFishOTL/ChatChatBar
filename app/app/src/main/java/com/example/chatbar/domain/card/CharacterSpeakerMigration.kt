@@ -16,11 +16,7 @@ class CharacterSpeakerMigration(
         characters.initialize()
         var migratedCards = 0
         characters.getAll().forEach { card ->
-            val normalized = CharacterSpeakerNamePolicy.normalizeUnique(card.characters)
-            if (normalized != card.characters) {
-                characters.save(card.copy(characters = normalized))
-                migratedCards++
-            }
+            if (characters.normalizeSpeakerNamesForMigration(card)) migratedCards++
         }
         storage.saveSingleton(
             STATE_TYPE,
