@@ -890,7 +890,7 @@ fun ChatScreen(
         messages,
         streamingMessage?.id
     ) {
-        if (!viewportRestorationActive) {
+        if (!restoringViewport && !searchViewportGuard.active.value) {
             viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
             if (initialScrollDone && !listState.isScrollInProgress) {
                 captureScrollPosition()?.let(viewModel::persistChatScrollPosition)
@@ -1021,7 +1021,7 @@ fun ChatScreen(
                 listState.isScrollInProgress
             )
         }.collectLatest { (observedFirst, observedLast, scrolling) ->
-            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || viewportRestorationActive) return@collectLatest
+            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || restoringViewport || searchViewportGuard.active.value) return@collectLatest
             messages.getOrNull(observedFirst)?.let { message ->
                 viewModel.updateMessageWindowAnchor(message.id)
             }
@@ -1029,7 +1029,7 @@ fun ChatScreen(
             previousViewportFirst = observedFirst
             if (scrolling) return@collectLatest
             delay(200)
-            if (listState.isScrollInProgress || viewportRestorationActive) return@collectLatest
+            if (listState.isScrollInProgress || restoringViewport || searchViewportGuard.active.value) return@collectLatest
 
             val visibleIndexes = listState.layoutInfo.visibleItemsInfo
                 .map { it.index }
@@ -1110,7 +1110,7 @@ fun ChatScreen(
         previousImeBottomPx = imeBottomPx
         if (imeChanged && imeBottomAnchor && listState.layoutInfo.totalItemsCount > 0) {
             withFrameNanos { }
-            scrollToBottom(animated = false)
+            if (!searchViewportGuard.active.value) scrollToBottom(animated = false)
         }
     }
     LaunchedEffect(streamingMessage?.content?.length, streamingMessage?.reasoningContent?.length, searchNavigationActive) {
@@ -1119,8 +1119,13 @@ fun ChatScreen(
             if (totalItems == 0) return@LaunchedEffect
             val maxIndex = totalItems - 1
             restoringViewport = true
-            listState.scrollToItem(viewportAnchor.first.coerceAtMost(maxIndex), viewportAnchor.second)
-            restoringViewport = false
+            try {
+                if (!searchViewportGuard.active.value) {
+                    listState.scrollToItem(viewportAnchor.first.coerceAtMost(maxIndex), viewportAnchor.second)
+                }
+            } finally {
+                restoringViewport = false
+            }
         }
     }
 
