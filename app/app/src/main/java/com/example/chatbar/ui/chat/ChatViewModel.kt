@@ -934,6 +934,15 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         messagePageMutex.withLock {
             _messagePageLoading.value = true
             try {
+                if (anchorMessageId != null) {
+                    // This shared strict lookup only reads. The normal page loader
+                    // skips unreadable rows, which must not turn a corrupt anchor
+                    // into an accepted fallback and overwrite its durable position.
+                    val anchor = chatRepository.getMessageForDeletion(anchorMessageId, sessionId)
+                    if (anchor != null && (anchor.id != anchorMessageId || anchor.sessionId != sessionId)) {
+                        throw java.io.IOException("原阅读位置的消息归属不匹配")
+                    }
+                }
                 messageWindowAnchorId.set(anchorMessageId)
                 replaceMessagesFromRepository(anchorMessageId, retainCurrentWindow = false)
             } finally {
