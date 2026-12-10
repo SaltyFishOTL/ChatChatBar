@@ -231,23 +231,27 @@ class CharacterCardTransferService(
             }
             val card = packageData.card
             val availableWorldBooks = worldBookRepository.getAll().toMutableList()
-            val importedWorldBooks = WorldBookReusePolicy.distinctDependencies(
-                packageData.worldBooks + listOfNotNull(card.characterBook)
-            )
-                .map { source ->
-                    WorldBookReusePolicy.findReusable(source, availableWorldBooks)
-                        ?: createImportedWorldBook(
-                            source = source,
-                            cardName = name,
-                            presetKey = presetKey,
-                            presetVersion = presetVersion,
-                            now = now,
-                            existingNames = availableWorldBooks.map { it.name }
-                        ).also {
-                            worldBookRepository.save(it)
-                            availableWorldBooks += it
-                        }
+            val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(packageData.worldBooks, card.characterBook)
+            val selectedWorldBookIds = mutableSetOf<String>()
+            val importedWorldBooks = requestedWorldBooks.map { source ->
+                val resolved = WorldBookReusePolicy.findReusable(
+                    source,
+                    availableWorldBooks.filterNot { it.id in selectedWorldBookIds },
+                    requestedWorldBooks
+                ) ?: createImportedWorldBook(
+                    source = source,
+                    cardName = name,
+                    presetKey = presetKey,
+                    presetVersion = presetVersion,
+                    now = now,
+                    existingNames = availableWorldBooks.map { it.name }
+                ).also {
+                    worldBookRepository.save(it)
+                    availableWorldBooks += it
                 }
+                selectedWorldBookIds += resolved.id
+                resolved
+            }
             return CharacterCard(
                 id = id,
                 name = NamePolicy.normalize(name),

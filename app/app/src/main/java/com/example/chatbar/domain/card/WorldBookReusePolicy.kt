@@ -3,20 +3,48 @@ package com.example.chatbar.domain.card
 import com.example.chatbar.data.local.entity.WorldBook
 
 object WorldBookReusePolicy {
-    // A package-local ID and a declared preset key are separate namespaces.
-    // This selects dependencies for import, not historical stored versions.
+    // A catalog requests one resolved dependency per declared source key.
     internal fun distinctDependencies(sources: Iterable<WorldBook>): List<WorldBook> =
         sources.distinctBy { source ->
             val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
             (key != null) to (key ?: source.id)
         }
 
-    fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? {
+    // Explicit package books are stored bindings, so versions/IDs must survive.
+    // The old inline field only supplements dependencies absent from that list.
+    internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> {
+        val explicit = books.distinctBy { source ->
+            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
+            Triple(key, source.sourcePresetVersion.takeIf { key != null }, source.id)
+        }
+        val fallback = embedded?.takeUnless { source ->
+            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
+            explicit.any { existing ->
+                if (key != null) existing.sourcePresetKey == key
+                else existing.sourcePresetKey.isNullOrBlank() && existing.id == source.id
+            }
+        }
+        return explicit + listOfNotNull(fallback)
+    }
+
+    fun findReusable(
+        source: WorldBook,
+        existing: Iterable<WorldBook>,
+        requestedDependencies: List<WorldBook> = listOf(source)
+    ): WorldBook? {
         val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
         if (sourcePresetKey != null) {
-            // A declared source identifies the dependency even when it is absent locally.
-            // Name fallback is only for incoming books without a source identity.
-            return existing.firstOrNull { it.sourcePresetKey == sourcePresetKey }
+            val matches = existing.filter { it.sourcePresetKey == sourcePresetKey }
+            val requested = requestedDependencies.filter { it.sourcePresetKey == sourcePresetKey }
+            // Keep the existing single-source local-edit behavior. A package
+            // explicitly requesting several bindings must not collapse them.
+            if (matches.size == 1 && requested.size == 1) return matches.single()
+            matches.firstOrNull { it.id == source.id &&
+                (source.sourcePresetVersion == null || it.sourcePresetVersion == source.sourcePresetVersion)
+            }?.let { return it }
+            val version = source.sourcePresetVersion ?: return null
+            if (requested.count { it.sourcePresetVersion == version } > 1) return null
+            return matches.singleOrNull { it.sourcePresetVersion == version }
         }
 
         val sourceName = source.name.takeIf { it.isNotBlank() } ?: return null
