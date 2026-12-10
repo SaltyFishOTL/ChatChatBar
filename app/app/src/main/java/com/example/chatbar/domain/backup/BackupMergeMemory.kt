@@ -31,7 +31,7 @@ internal class BackupMergeMemory(
         scratch.mkdirs()
         records.filter { it.type.startsWith("memory_") || it.type == "save_slots" }.forEach { record ->
             scan(record) { record.file.strictUtf8Reader() }
-            if (record.type == "save_slots") record.text("packageRef.fileName")?.let { name ->
+            if (record.type == "save_slots") record.textAt("packageRef", "fileName")?.let { name ->
                 val root = record.file.parentFile!!.parentFile!!.parentFile!!
                 val file = File(root, "save_slot_packages/$name")
                 ZipFile(file).use { zip ->
@@ -158,16 +158,17 @@ internal class BackupMergeMemory(
     }
 
     private data class Frame(val path: List<String>, val info: NodeInfo, var unitIndex: Int = 0)
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private inner class Walker(
         private val record: BackupMergeRecord, private val onStart: () -> NodeInfo, private val onEnd: (NodeInfo) -> Unit
     ) {
         private val frames = mutableListOf<Frame>()
         private val unitFrames = mutableListOf<Pair<List<String>, UnitInfo>>()
         fun nodeAt(path: List<String>) = frames.lastOrNull()?.takeIf { path.take(it.path.size) == it.path }
-        fun unitAt(path: List<String>) = unitFrames.lastOrNull()?.takeIf { path.take(it.first.size) == it.first }?.second
+        fun unitAt(path: List<String>) = unitFrames.lastOrNull()?.takeIf { path.dropLast(1) == it.first }?.second
         fun objectEvent(path: List<String>, start: Boolean) {
-            val node = path.isEmpty() && record.type == "memory_nodes" || path.lastOrNull() == "nodes" &&
-                (record.type.startsWith("memory_") || record.type == "save_slots")
+            val node = BackupIdentityShape.declaredObject(record.type, path,
+                com.example.chatbar.data.local.entity.MemoryNode.serializer().descriptor.serialName)
             if (start && node) frames.add(Frame(path, onStart()))
             val owner = frames.lastOrNull()
             if (start && owner != null && path == owner.path + "coverageUnits") {

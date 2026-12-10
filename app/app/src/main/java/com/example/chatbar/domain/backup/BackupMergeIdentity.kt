@@ -21,7 +21,8 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
         "embedding_model_config" -> "embedding_configs"
         else -> type
     }
-    fun fieldSpace(record: BackupMergeRecord, fields: List<String>): String? {
+    fun fieldSpace(record: BackupMergeRecord, wireFields: List<String>): String? {
+        val fields = wireFields
         val field = fields.lastOrNull() ?: return null
         if (record.type == "edit_drafts" && fields.first() == "openModalState") {
             return when (fields) {
@@ -30,6 +31,16 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
                 else -> null
             }
         }
+        val csv = (record.type == "vector_chunks" && fields.size == 2 && fields.first() == "metadata" ||
+            record.type == "save_slots" && fields.size == 3 && fields.take(2) == listOf("vectorChunks", "metadata")) &&
+            field in setOf("messageIds", ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS)
+        val declared = BackupIdentityShape.referencePath(record.type, wireFields)
+        if (declared == null && !csv) return null
+        return declaredFieldSpace(record, declared ?: wireFields)
+    }
+
+    private fun declaredFieldSpace(record: BackupMergeRecord, fields: List<String>): String? {
+        val field = fields.lastOrNull() ?: return null
         if (fields.any { it in setOf("extensions", "customParams", "voice", "initialResearch", "research") }) return null
         if (field == "id") {
             if (fields.size == 1) return record.type.takeUnless { record.singleton && record.type !in setOf("retrieval_model_config", "embedding_model_config") }
@@ -95,8 +106,8 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
         }
     }
     fun preservedInlineMemoryOwnerPaths(record: BackupMergeRecord): Set<List<String>> {
-        if (copy || record.type != "save_slots" || record.text("packageRef.fileName") != null) return emptySet()
-        val owners = inlineMemoryOwnerPaths.flatMap { record.values[it.joinToString(".")].orEmpty() }.toSet()
+        if (copy || record.type != "save_slots" || record.textAt("packageRef", "fileName") != null) return emptySet()
+        val owners = inlineMemoryOwnerPaths.flatMap { record.valuesAt(it) }.toSet()
         if (owners.size <= 1 || owners.map { value("chat_sessions", it) }.toSet().size != 1) return emptySet()
         // A merge can coalesce distinct owners. Keep their disagreement visible to legacy restore.
         return inlineMemoryOwnerPaths
@@ -112,18 +123,21 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
             fields.last() in setOf("characterCardId", "characterId")
         ) {
             val importedCards = importedPlayerReferenceCards
-            val cardId = record.text((reference + "characterCardId").joinToString("."))
+            val cardId = record.valuesAt(reference + "characterCardId").firstOrNull()
             if (importedCards != null && cardId !in importedCards) return text
         }
-        if (fields == listOf("metadata", "messageIds") || fields.lastOrNull() == ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS) {
+        if (fields.takeLast(2) == listOf("metadata", "messageIds") || fields.lastOrNull() == ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS) {
             return text.split(',').joinToString(",") { value(type, it) }
         }
         return value(type, text)
     }
-    fun key(text: String, fields: List<String>): String = when (fields.lastOrNull()) {
-        "timedWorldInfo" -> value("world_entries", text)
-        "staleSourcesByNodeId" -> value("memory_nodes", text)
-        else -> text
+    fun key(record: BackupMergeRecord, text: String, fields: List<String>): String {
+        val path = BackupIdentityShape.mapPath(record.type, fields) ?: return text
+        return when (path.lastOrNull()) {
+            "timedWorldInfo" -> value("world_entries", text)
+            "staleSourcesByNodeId" -> value("memory_nodes", text)
+            else -> text
+        }
     }
     companion object {
         private val inlineMemoryOwnerPaths = setOf(
