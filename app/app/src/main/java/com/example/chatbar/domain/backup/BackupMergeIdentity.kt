@@ -31,9 +31,7 @@ internal class BackupMergeIdentity(private val copy: Boolean) {
                 else -> null
             }
         }
-        val csv = (record.type == "vector_chunks" && fields.size == 2 && fields.first() == "metadata" ||
-            record.type == "save_slots" && fields.size == 3 && fields.take(2) == listOf("vectorChunks", "metadata")) &&
-            field in setOf("messageIds", ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS)
+        val csv = BackupIdentityShape.csvReference(record.type, fields)
         val declared = BackupIdentityShape.referencePath(record.type, wireFields)
         if (declared == null && !csv) return null
         return declaredFieldSpace(record, declared ?: wireFields)

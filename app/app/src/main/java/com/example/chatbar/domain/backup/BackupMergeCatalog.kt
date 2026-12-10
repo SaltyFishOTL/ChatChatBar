@@ -50,6 +50,7 @@ internal object BackupMergeCatalog {
         val structural = linkedMapOf<List<String>, MutableList<String>>()
         file.strictUtf8Reader().use { reader ->
             BackupJsonStream(reader, discardWriter, capturedFields = fields + BackupMergeIdentity.fields, checkActive = checkActive,
+                captureFieldAt = { path -> BackupIdentityShape.captureField(type, path) },
                 observeField = { path, value ->
                     values.getOrPut(path.joinToString(".")) { mutableListOf() }.add(value)
                     structural.getOrPut(path.toList()) { mutableListOf() }.add(value)

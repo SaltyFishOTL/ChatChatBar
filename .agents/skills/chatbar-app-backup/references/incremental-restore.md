@@ -42,3 +42,5 @@ For scoped replacement, BackupRetainedMedia streams the old root images/generate
 - Vibe immutable payload paths may deduplicate only after complete SHA-256 equality. Preserve local history fold preferences.
 
 Message version identities: BackupMessageVersionIdentity spools one live message, inline SaveSlot message or v8 messages.jsonl root at a time after ordinary ID/media/proof rewriting. It observes original metadata and counts alternatives without retaining text, resolves identities through MessageAlternativeVersionPolicy.identity, then replaces/injects only alternativeVersionIds/currentAlternativeVersionId. Existing notice.versionId and source/voice identities remain unchanged; temporary message files are removed on completion, cancellation or failure.
+
+Identity-role checks also precede bounded string capture: validator root IDs, export/merge catalogs, rewrite/fingerprint and memory proof readers stream undeclared same-name text unchanged. Catalog enum discriminators and the two declared vector metadata CSV paths remain captured; declared IDs retain their existing limits. Transport-only streams do not capture a root ID without an observer.

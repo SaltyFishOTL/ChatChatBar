@@ -139,7 +139,7 @@ class BackupDeclaredIdentityEntryHostTest {
     @Test fun packagedBindingsFollowTheExistingCardWhenUpdatedByName() = packagedPlayerReferences(AppBackupRestoreMode.UPDATE_EXISTING)
     @Test fun packagedCsvReferencesStillFollowTheirActualMessages() = packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES, true)
 
-    private fun packagedPlayerReferences(mode: AppBackupRestoreMode, csv: Boolean = false) = runBlocking {
+    private fun packagedPlayerReferences(mode: AppBackupRestoreMode, csv: Boolean = false, extension: JsonObject? = null) = runBlocking {
         val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
         if (mode == AppBackupRestoreMode.UPDATE_EXISTING) {
             write(local, "entities/character_cards/local-card.json", backupJson.encodeToString(CharacterCard("local-card", "Synthetic",
@@ -156,7 +156,7 @@ class BackupDeclaredIdentityEntryHostTest {
         ZipOutputStream(packageFile.outputStream()).use { zip ->
             fun put(name: String, text: String) { zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()); zip.closeEntry() }
             put("manifest.json", backupJson.encodeToString(slot))
-            put("messages.jsonl", backupJson.encodeToString(message) + "\n" +
+            put("messages.jsonl", (if (extension == null) backupJson.encodeToString(message) else JsonObject(backupJson.encodeToJsonElement(message).jsonObject + ("future" to extension)).toString()) + "\n" +
                 if (csv) backupJson.encodeToString(message.copy(id = "second", content = "second body")) + "\n" else "")
             val chunk = VectorChunk("vector", ChunkSourceType.CHAT_MEMORY, "session", messageId = "message", content = "synthetic memory",
                 embedding = listOf(0.25f), metadata = mapOf("messageIds" to "message,second",
@@ -191,6 +191,10 @@ class BackupDeclaredIdentityEntryHostTest {
             assertEquals("turn1,turn2", chunk.metadata["sourceTurnIds"])
             assertEquals("message", chunk.metadata["free"])
         }
+        if (extension != null) ZipFile(File(local, "save_slot_packages/" + header.packageRef!!.fileName)).use { zip ->
+            val raw = zip.getInputStream(zip.getEntry("messages.jsonl")).bufferedReader().use { it.readText().trim() }
+            assertEquals(extension, backupJson.parseToJsonElement(raw).jsonObject["future"])
+        }
         val coldRoot = temporary.newFolder()
         val cold = File(local, "save_slot_packages/" + header.packageRef!!.fileName).inputStream().use {
             SaveSlotPackageStorage(context(coldRoot)).importPackage(it, header.sessionId) { "Cold imported" }.slot
@@ -199,7 +203,7 @@ class BackupDeclaredIdentityEntryHostTest {
         assertEquals(expected, cold.playerImageProfile?.character)
     }
 
-    private fun memoryUnknown(kind: String) = runBlocking {
+    private fun memoryUnknown(kind: String, unknownValue: String? = null) = runBlocking {
         val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
         val leaf = MemoryNode("leaf", "session", MemoryTier.EPISODE, sourceTurnIds = listOf("turn"), content = "body",
             sourceHash = "leaf-proof", sourceHashes = mapOf("turn" to "evidence"),
@@ -211,7 +215,7 @@ class BackupDeclaredIdentityEntryHostTest {
         val raw = backupJson.encodeToJsonElement(parent).jsonObject
         val future = if (kind == "nodes") buildJsonObject {
             put("nodes", JsonArray(listOf(buildJsonObject { put("id", "unrelated"); put("childIds", JsonArray(listOf(JsonPrimitive("missing")))) })))
-        } else buildJsonObject { put(kind, if (kind == "text") "authored nested text" else "not-a-child") }
+        } else buildJsonObject { put(kind, unknownValue ?: if (kind == "text") "authored nested text" else "not-a-child") }
         val extra = if (kind == "nodes") raw + ("future" to future) else raw + ("coverageUnits" to JsonArray(listOf(
             JsonObject(backupJson.encodeToJsonElement(units.single()).jsonObject + ("future" to future)))))
         write(source, "entities/memory_nodes/leaf.json", backupJson.encodeToString(leaf))
@@ -296,6 +300,84 @@ class BackupDeclaredIdentityEntryHostTest {
         transaction.schedule()
         assertTrue(transaction.bootstrap({}, { BackupPreparedSeal.validate(it) }))
         transaction.commit()
+    }
+
+    @Test fun captureLongUnknownRootIdPassesActualIncomingValidation() = runBlocking {
+        val root = temporary.newFolder()
+        val value = backupJson.encodeToJsonElement(ChatDraft("session", "  draft body\n  ", updatedAt = 1)).jsonObject
+        val source = write(root, "entities/chat_drafts/session.json", JsonObject(value + ("id" to JsonPrimitive("x".repeat(32769)))).toString())
+        val before = source.readBytes()
+        BackupEntityValidator.validateTree(context(root), root, checkActive = {})
+        assertArrayEquals(before, source.readBytes())
+    }
+
+    @Test fun captureLongUnknownNestedReferencePassesRealMergeCatalog() {
+        val root = temporary.newFolder()
+        val future = buildJsonObject { put("characterId", "x".repeat(32769)) }
+        val source = format(root, "source", "Source", "body", mapOf("future" to future))
+        val before = source.readBytes()
+        val record = BackupMergeCatalog.read(root) {}.single()
+        assertEquals("source", record.id)
+        assertEquals("Source", record.name)
+        assertArrayEquals(before, source.readBytes())
+    }
+
+    @Test fun captureLongUnknownDraftIdSurvivesRestoreAndColdRead() = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
+        val content = "  kept draft\nbody  "
+        val extension = JsonPrimitive("x".repeat(32769))
+        val value = backupJson.encodeToJsonElement(ChatDraft("session", content, updatedAt = 1)).jsonObject
+        write(source, "entities/chat_drafts/session.json", JsonObject(value + ("id" to extension)).toString())
+        restore(local, source, selectedSession(), AppBackupRestoreMode.ADD_COPIES)
+        val session = known.decodeFromString<ChatSession>(File(local, "entities/chat_sessions").listFiles()!!.single().readText())
+        assertEquals(content, ChatRepository(JsonFileStorage(context(local))).getSessionDraft(session.id))
+        val file = File(local, "entities/chat_drafts").listFiles()!!.single()
+        assertEquals(session.id + ".json", file.name)
+        assertEquals(extension, backupJson.parseToJsonElement(file.readText()).jsonObject["id"])
+    }
+
+    @Test fun captureLongUnknownFormatReferenceSurvivesRealMerge() = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder()
+        val retained = format(local, "retained", "Keep", "local body"); val before = retained.readBytes()
+        val future = buildJsonObject { put("characterId", "x".repeat(32769)) }
+        format(source, "incoming", "Incoming", "incoming body", mapOf("future" to future))
+        restore(local, source, AppBackupSelection(globalOptions = setOf("resources")), AppBackupRestoreMode.ADD_COPIES)
+        assertArrayEquals(before, retained.readBytes())
+        val copied = File(local, "entities/format_cards").listFiles()!!.single { it.name != retained.name }
+        assertEquals(future, backupJson.parseToJsonElement(copied.readText()).jsonObject["future"])
+    }
+
+    @Test fun captureLongUnknownPackageReferenceSurvivesRewriteAndColdImport() =
+        packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES, extension = buildJsonObject { put("characterId", "x".repeat(32769)) })
+
+    @Test fun captureLongUnknownMemorySourcePreservesCoverageProof() = memoryUnknown("sourceId", "x".repeat(32769))
+
+    @Test fun captureDeclaredIdsKeepTheirOriginalBounds() = runBlocking {
+        val root = temporary.newFolder()
+        val source = format(root, "source", "Source", "body", mapOf("id" to JsonPrimitive("x".repeat(32769))))
+        val before = source.readBytes()
+        assertThrows(IllegalStateException::class.java) { runBlocking { BackupEntityValidator.validateTree(context(root), root, checkActive = {}) } }
+        assertThrows(IllegalArgumentException::class.java) { BackupMergeCatalog.read(root) {} }
+        assertArrayEquals(before, source.readBytes())
+        val referenceRoot = temporary.newFolder()
+        val reference = write(referenceRoot, "entities/chat_drafts/session.json", backupJson.encodeToString(ChatDraft("x".repeat(32769), "body", updatedAt = 1)))
+        val referenceBefore = reference.readBytes()
+        assertThrows(IllegalArgumentException::class.java) { BackupMergeCatalog.read(referenceRoot) {} }
+        assertArrayEquals(referenceBefore, reference.readBytes())
+    }
+
+    @Test fun captureCancellationInsideUnknownValueKeepsOriginalAndPropagates() {
+        val root = temporary.newFolder()
+        val future = buildJsonObject { put("characterId", "x".repeat(32769)) }
+        val file = format(root, "source", "Source", "body", mapOf("future" to future)); val before = file.readBytes()
+        val cancellation = java.util.concurrent.CancellationException("synthetic cancellation")
+        var checks = 0
+        val thrown = assertThrows(java.util.concurrent.CancellationException::class.java) {
+            BackupMergeCatalog.read(root) { if (++checks == 2) throw cancellation }
+        }
+        assertSame(cancellation, thrown)
+        assertEquals(2, checks)
+        assertArrayEquals(before, file.readBytes())
     }
 
     private fun selectedSession() = AppBackupSelection(characterIds = setOf("card"), sessions = mapOf("session" to BackupSessionChoice()))

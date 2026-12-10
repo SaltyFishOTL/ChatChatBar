@@ -14,7 +14,7 @@ internal class BackupJsonStream(
     private val validationSkeleton: Boolean = false,
     private val editorDraft: Boolean = false,
     private val validateRecord: (String, String) -> Unit = { _, _ -> },
-    private val observeId: (String) -> Unit = {},
+    private val observeId: ((String) -> Unit)? = null,
     private val checkActive: () -> Unit = {},
     private val observeField: (List<String>, String) -> Unit = { _, _ -> },
     private val capturedFields: Set<String> = emptySet(),
@@ -28,6 +28,7 @@ internal class BackupJsonStream(
     private val observeObject: (List<String>, Boolean) -> Unit = { _, _ -> },
     private val observeString: (List<String>) -> Writer? = { null },
     private val observeValue: (List<String>) -> Writer? = { null },
+    private val captureFieldAt: (List<String>) -> Boolean = { true },
     private val mapPath: (String, List<String>) -> String
 ) {
     private var look = input.read()
@@ -155,9 +156,9 @@ internal class BackupJsonStream(
             '"'.code -> {
                 val resource = !suppressEffects && field != null && BackupDataRegistry.isResourceField(field, ancestors)
                 val modal = !suppressEffects && editorDraft && depth == 1 && field == "openModalState"
-                val identity = !suppressEffects && field == "id" && depth == 1
-                val captureField = !suppressEffects && field in capturedFields
-                val mapped = !suppressEffects && field in mappedFields
+                val identity = !suppressEffects && observeId != null && field == "id" && depth == 1
+                val captureField = !suppressEffects && field != null && field in capturedFields && captureFieldAt(ancestors + field)
+                val mapped = !suppressEffects && field != null && field in mappedFields && captureFieldAt(ancestors + field)
                 val strip = validationSkeleton && (field == "encodedVibe" ||
                     (field == "data" && ancestors.any { it == "imageResources" || it == "audioResources" }))
                 val destination = output
@@ -168,7 +169,7 @@ internal class BackupJsonStream(
                     base64 = validationSkeleton && field == "data" &&
                         ancestors.any { it == "imageResources" || it == "audioResources" })
                 output = destination
-                if (identity) observeId(text)
+                if (identity) observeId?.invoke(text)
                 if (captureField) observeField(ancestors + field!!, text)
                 if (text.startsWith("chatbar-vibe-file:")) mapPath(text, ancestors + field!!)
                 if (strip) writeString("validation-payload")

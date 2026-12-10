@@ -333,6 +333,7 @@ class BackupExportCatalog internal constructor(
                 try {
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = captured,
+                            captureFieldAt = { path -> BackupIdentityShape.captureField(type, path) },
                             editorDraft = relative.startsWith("entities/edit_drafts/"),
                             observeValue = { path -> explicitKey.takeIf { path == listOf("requiresExplicitApiKey") } },
                             observeField = { path, text ->

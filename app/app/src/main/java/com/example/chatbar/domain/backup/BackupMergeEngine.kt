@@ -510,6 +510,7 @@ internal class BackupMergeEngine(
         val preservedInlineOwners = identity.preservedInlineMemoryOwnerPaths(record)
         BackupMessageVersionIdentity(record.type, writer, File(work, "message-versions"), checkActive).use { versions ->
             val stream = BackupJsonStream(reader, versions.writer, checkActive = checkActive, mappedFields = BackupMergeIdentity.fields,
+                captureFieldAt = { path -> BackupIdentityShape.captureField(record.type, path) },
                 editorDraft = record.type == "edit_drafts",
                 observeObject = { path, start -> versions.objectEvent(path, start); proof.objectEvent(path, start) },
                 capturedFields = proof.observedFields + versions.observedFields,
@@ -634,6 +635,7 @@ internal class BackupMergeEngine(
         val writer = CompactJsonWriter(OutputStreamWriter(DigestOutputStream(NullOutputStream, digest), Charsets.UTF_8))
         record.file.strictUtf8Reader().use { reader ->
             BackupJsonStream(reader, writer, checkActive = checkActive, mappedFields = BackupMergeIdentity.fields,
+                captureFieldAt = { path -> BackupIdentityShape.captureField(record.type, path) },
                 mapString = { text, fields -> if (root == source && mode == AppBackupRestoreMode.UPDATE_EXISTING) identity.string(record, text, fields) else text },
                 replaceValue = { fields -> "null".takeIf { fields.size == 1 && fields.single() in setOf("id", "updatedAt") } }
             ) { path, _ ->

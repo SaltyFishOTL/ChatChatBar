@@ -75,6 +75,7 @@ internal class BackupMergeMemory(
         try {
             reader().use { input ->
                 BackupJsonStream(input, router, checkActive = checkActive, capturedFields = observedFields,
+                    captureFieldAt = { path -> BackupIdentityShape.captureField(record.type, path) },
                     observeObject = walker::objectEvent, observeField = walker::fieldEvent,
                     observeString = { path -> walker.unitAt(path)?.takeIf { path.lastOrNull() == "text" }?.let { unit ->
                         ShortTextWriter { unit.shortText = it }

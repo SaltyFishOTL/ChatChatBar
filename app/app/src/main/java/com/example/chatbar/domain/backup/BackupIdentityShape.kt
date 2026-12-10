@@ -46,6 +46,21 @@ internal object BackupIdentityShape {
         return result.path.takeIf { leaf.kind is kotlinx.serialization.descriptors.PrimitiveKind }
     }
 
+    /** Decide whether a requested field needs a bounded value before reading it.
+     * Enum discriminators are catalog inputs too; open JSON/map text is not. */
+    fun captureField(type: String, path: List<String>): Boolean {
+        if (csvReference(type, path)) return true
+        var leaf = resolve(type, path)?.descriptor ?: return false
+        while (leaf.kind == StructureKind.LIST) leaf = leaf.getElementDescriptor(0)
+        return leaf.kind is kotlinx.serialization.descriptors.PrimitiveKind ||
+            leaf.kind == kotlinx.serialization.descriptors.SerialKind.ENUM
+    }
+
+    fun csvReference(type: String, path: List<String>): Boolean =
+        (type == "vector_chunks" && path.size == 2 && path.first() == "metadata" ||
+            type == "save_slots" && path.size == 3 && path.take(2) == listOf("vectorChunks", "metadata")) &&
+            path.lastOrNull() in setOf("messageIds", com.example.chatbar.domain.rag.ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS)
+
     fun declaredObject(type: String, path: List<String>, serialName: String): Boolean {
         var descriptor = resolve(type, path)?.descriptor ?: return false
         while (descriptor.kind == StructureKind.LIST) descriptor = descriptor.getElementDescriptor(0)
