@@ -127,6 +127,51 @@ class BackupStudioProjectionTest {
         assertEquals(JsonPrimitive(false), copied["draft"]!!.jsonObject["followDefaultNovelAiImageModel"])
     }
 
+    @Test fun longUnknownImportedCardNameDoesNotBecomeABoundedSetting() = longUnknown("importedCharacterCardId")
+    @Test fun longUnknownDesignModelNameDoesNotBecomeABoundedSetting() = longUnknown("aiDesignModelId")
+    @Test fun sameLengthUnrelatedUnknownTextHasTheNormalStreamingBehavior() = longUnknown("note")
+
+    private fun longUnknown(field: String) {
+        val extension = buildJsonObject { put(field, "x".repeat(32769)) }
+        for (location in 0..3) {
+            val root = fixture()
+            val name = when (location) {
+                0 -> "novelai_studio_draft"
+                1, 2 -> "novelai_studio_history_undo"
+                else -> "novelai_studio_guidance_checkpoint"
+            }
+            val raw = when (location) {
+                0 -> JsonObject(draftJson() + ("future" to extension))
+                1 -> buildJsonObject { put("draft", JsonObject(draftJson() + ("future" to extension))) }
+                2 -> JsonObject(backupJson.encodeToJsonElement(NovelAiStudioUndoDraft(draft())).jsonObject + extension)
+                else -> JsonObject(backupJson.encodeToJsonElement(NovelAiGuidanceEditorCheckpoint()).jsonObject + ("future" to extension))
+            }
+            write(root, "entities/$name.json", raw.toString())
+            val out = roundTrip(root, AppBackupSelection(studioSettings = true))
+            val stored = json(out, name)
+            val restored = when (location) {
+                1 -> stored["draft"]!!.jsonObject["future"]!!.jsonObject
+                2 -> buildJsonObject { put(field, stored.getValue(field)) }
+                else -> stored["future"]!!.jsonObject
+            }
+            assertEquals(extension, restored)
+        }
+    }
+
+    @Test fun declaredSettingStringsKeepTheirExistingCaptureBound() {
+        for (undo in listOf(false, true)) for (field in listOf("importedCharacterCardId", "aiDesignModelId")) {
+            val root = fixture()
+            val draft = JsonObject(draftJson() + (field to JsonPrimitive("x".repeat(32769))))
+            val name = if (undo) "novelai_studio_history_undo" else "novelai_studio_draft"
+            val raw = if (undo) buildJsonObject { put("draft", draft) } else draft
+            val file = write(root, "entities/$name.json", raw.toString())
+            val before = file.readBytes()
+            val rejected = assertThrows(IllegalStateException::class.java) { BackupExportCatalog.read(root) {} }
+            assertTrue(rejected.cause is IllegalArgumentException)
+            assertArrayEquals(before, file.readBytes())
+        }
+    }
+
     private fun draft() = NovelAiStudioDraft(stylePrompt = "synthetic style", basePrompt = "synthetic base",
         negativePrompt = "synthetic negative", importedCharacterCardId = "card", aiDesignModelId = "explicit-design",
         followDefaultNovelAiImageModel = true, updatedAt = 1)
