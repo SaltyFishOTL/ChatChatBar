@@ -17,8 +17,10 @@ object WorldBookReusePolicy {
             val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
             // These fields are normalized/recreated by import. Every other
             // payload difference remains an independent explicit dependency.
+            // Entry IDs are also rebuilt when an imported book is created.
             source.copy(
                 name = NamePolicy.normalize(source.name),
+                entries = source.entries.map { it.copy(id = "") },
                 sourcePresetKey = key,
                 sourcePresetVersion = source.sourcePresetVersion.takeIf { key != null },
                 createdAt = 0, updatedAt = 0
