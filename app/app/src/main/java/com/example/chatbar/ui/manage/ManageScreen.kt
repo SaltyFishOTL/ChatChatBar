@@ -186,7 +186,6 @@ fun ManageScreen(
     val characters by viewModel.characterCards.collectAsState()
     val formats by viewModel.formatCards.collectAsState()
     val worldBooks by viewModel.worldBooks.collectAsState()
-    val repositoryRefreshWarnings by viewModel.repositoryRefreshWarnings.collectAsState()
     val editorDrafts by viewModel.editorDrafts.collectAsState()
     val models by viewModel.modelConfigs.collectAsState()
     val embeddings by viewModel.embeddingConfigs.collectAsState()
@@ -427,13 +426,6 @@ fun ManageScreen(
         }
     ) {
         Column(Modifier.fillMaxSize().background(ChatBarTheme.colors.background)) {
-            if (repositoryRefreshWarnings.isNotEmpty()) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    repositoryRefreshWarnings.forEach { warning ->
-                        CbText(warning, color = ChatBarTheme.colors.warning, style = ChatBarTheme.typography.caption)
-                    }
-                }
-            }
             CbTabs(
                 visibleTabs.map { it.second },
                 selectedTabIndex,

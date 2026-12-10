@@ -43,38 +43,10 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 class PostCommitRefreshWarningHostTest {
     private lateinit var app:ChatBarApp
-    private lateinit var fixtureAssets:AssetManager
-    private lateinit var fixtureArchive:File
+    private lateinit var fixture:RepositoryRefreshHostFixture
     private val models=mutableListOf<ViewModel>()
-    private var previousHandler:Thread.UncaughtExceptionHandler?=null
-    private val uncaught=Collections.synchronizedList(mutableListOf<Throwable>())
     @Before fun setup(){
-        app=ChatBarApp()
-        val runtime:Application=RuntimeEnvironment.getApplication()
-        fixtureArchive=File.createTempFile("refresh-model-manifest-", ".zip", runtime.cacheDir)
-        ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
-            zip.putNextEntry(ZipEntry("assets/presets/manifest.json"))
-            zip.write(Json.encodeToString(PresetManifest.serializer(),PresetManifest(entries=emptyList())).toByteArray())
-            zip.closeEntry()
-        }
-        fixtureAssets=AssetManager::class.java.getDeclaredConstructor().newInstance()
-        val cookie=AssetManager::class.java.getDeclaredMethod("addAssetPath",String::class.java)
-            .apply{isAccessible=true}.invoke(fixtureAssets,fixtureArchive.absolutePath) as Int
-        check(cookie>0)
-        val context=object:ContextWrapper(runtime){override fun getAssets()=fixtureAssets}
-        ContextWrapper::class.java.getDeclaredMethod("attachBaseContext",Context::class.java)
-            .apply{isAccessible=true}.invoke(app,context)
-        ChatBarApp::class.java.getDeclaredField("instance").apply{isAccessible=true}.set(null,app)
-        app.applicationScope.cancel()
-        ChatBarApp::class.java.getDeclaredMethod("initializeDependencies").apply{isAccessible=true}.invoke(app)
-        app.presetCatalogService.javaClass.getDeclaredField("initialized").apply{isAccessible=true}.setBoolean(app.presetCatalogService,true)
-        previousHandler=Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { _,failure ->
-            uncaught.add(failure)
-            File("build/origin-safety-evidence/WARNING_TEST_UNCAUGHT.txt").apply {
-                parentFile!!.mkdirs();appendText(failure.stackTraceToString()+"\n")
-            }
-        }
+        fixture=RepositoryRefreshHostFixture();app=fixture.app
     }
     private fun drive(condition:()->Boolean){
         val deadline=System.nanoTime()+20_000_000_000L
@@ -85,13 +57,7 @@ class PostCommitRefreshWarningHostTest {
         try {
             models.forEach{it.viewModelScope.cancel()}
             drive{models.all{it.viewModelScope.coroutineContext[Job]?.isCompleted!=false}}
-            if(::app.isInitialized){app.applicationScope.cancel();runCatching{app.voicePlaybackController.stop()}}
-            assertTrue("Unexpected uncaught failure: "+synchronized(uncaught){uncaught.joinToString("\n"){it.stackTraceToString()}},uncaught.isEmpty())
-        } finally {
-            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
-            if(::fixtureAssets.isInitialized)fixtureAssets.close()
-            if(::fixtureArchive.isInitialized)fixtureArchive.delete()
-        }
+        } finally {if(::fixture.isInitialized)fixture.close()}
     }
     private fun file(type:String,id:String)=File(app.filesDir,"entities/$type/$id.json")
 

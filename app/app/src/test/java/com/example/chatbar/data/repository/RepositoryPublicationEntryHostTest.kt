@@ -31,15 +31,10 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 class RepositoryPublicationEntryHostTest {
     private lateinit var app:ChatBarApp
+    private lateinit var fixture:RepositoryRefreshHostFixture
     private val models=mutableListOf<ViewModel>()
     @Before fun setup(){
-        app=ChatBarApp()
-        ContextWrapper::class.java.getDeclaredMethod("attachBaseContext",Context::class.java)
-            .apply{isAccessible=true}.invoke(app,RuntimeEnvironment.getApplication())
-        ChatBarApp::class.java.getDeclaredField("instance").apply{isAccessible=true}.set(null,app)
-        app.applicationScope.cancel()
-        ChatBarApp::class.java.getDeclaredMethod("initializeDependencies").apply{isAccessible=true}.invoke(app)
-        app.presetCatalogService.javaClass.getDeclaredField("initialized").apply{isAccessible=true}.setBoolean(app.presetCatalogService,true)
+        fixture=RepositoryRefreshHostFixture();app=fixture.app
     }
     private fun drive(condition:()->Boolean){
         val deadline=System.nanoTime()+20_000_000_000L
@@ -47,9 +42,10 @@ class RepositoryPublicationEntryHostTest {
         assertTrue("Actual production entry did not reach its controlled boundary",condition())
     }
     @After fun stop(){
-        models.forEach{it.viewModelScope.cancel()}
-        drive{models.all{it.viewModelScope.coroutineContext[Job]?.isCompleted!=false}}
-        if(::app.isInitialized){app.applicationScope.cancel();runCatching{app.voicePlaybackController.stop()}}
+        try {
+            models.forEach{it.viewModelScope.cancel()}
+            drive{models.all{it.viewModelScope.coroutineContext[Job]?.isCompleted!=false}}
+        } finally {if(::fixture.isInitialized)fixture.close()}
     }
     private fun file(type:String,id:String)=File(app.filesDir,"entities/$type/$id.json")
 
