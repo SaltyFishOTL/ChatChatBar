@@ -1,0 +1,153 @@
+package com.example.chatbar.data.repository
+
+import android.content.ContextWrapper
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.*
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collect
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class RepositoryCachePublicationBoundaryTest {
+    @get:Rule val temp = TemporaryFolder()
+    private inner class Fixture {
+        val root = temp.newFolder()
+        val context = object : ContextWrapper(null) { override fun getFilesDir() = root }
+        val storage = JsonFileStorage(context)
+        val books = WorldBookRepository(storage)
+        val cards = CharacterRepository(storage)
+        val book = WorldBook(id="w",name="Before",description="Retain book description",
+            entries=listOf(WorldBookEntry(id="entry",content="Retain entry")),createdAt=1,updatedAt=1)
+        val card = CharacterCard(id="c",name="Before",greeting="Retain greeting",
+            characters=listOf(CharacterInfo(id="person",name="Synthetic",appearance="Retain appearance")),createdAt=1,updatedAt=1)
+        fun file(type:String,id:String)=File(root,"entities/$type/$id.json")
+        suspend fun seed() {
+            storage.saveEntity("world_books","w",book,WorldBook.serializer())
+            storage.saveEntity("world_books","other",book.copy(id="other",name="Other"),WorldBook.serializer())
+            storage.saveEntity("character_cards","c",card,CharacterCard.serializer())
+            storage.saveEntity("character_cards","other",card.copy(id="other",name="Other"),CharacterCard.serializer())
+            books.getAll();cards.getAll()
+        }
+    }
+
+    private suspend fun <T:Any> cancelAtRemoval(f:Fixture,type:String,serializer:KSerializer<T>,
+        target:String,ids:(T)->String,remove:suspend()->Unit) = coroutineScope {
+        val fired=AtomicBoolean(false)
+        val job=launch(start=CoroutineStart.LAZY){remove()}
+        val observer=launch(Dispatchers.Unconfined){
+            f.storage.observeAll(type,serializer).collect{rows->
+                if(rows.none{ids(it)==target}&&!f.file(type,target).exists()&&fired.compareAndSet(false,true))
+                    job.cancel(CancellationException("synthetic cancellation at real removal signal"))
+            }
+        }
+        try { job.start();withTimeout(15_000){job.join()} } finally {observer.cancelAndJoin()}
+        assertTrue("Actual storage removal signal must be reached",fired.get())
+        assertTrue(job.isCancelled);assertFalse(f.file(type,target).exists())
+    }
+
+    @Test fun committedBookDeletionRemainsRemovedAfterPublicationCancellation():Unit=runBlocking {
+        val f=Fixture();f.seed();val other=f.file("world_books","other").readBytes()
+        cancelAtRemoval(f,"world_books",WorldBook.serializer(),"w",{it.id}){f.books.delete("w")}
+        assertEquals(setOf("other"),f.books.getAll().map{it.id}.toSet())
+        assertEquals(setOf("other"),WorldBookRepository(JsonFileStorage(f.context)).getAll().map{it.id}.toSet())
+        assertArrayEquals(other,f.file("world_books","other").readBytes())
+    }
+
+    @Test fun committedCardDeletionRemainsRemovedAfterPublicationCancellation():Unit=runBlocking {
+        val f=Fixture();f.seed();val other=f.file("character_cards","other").readBytes()
+        cancelAtRemoval(f,"character_cards",CharacterCard.serializer(),"c",{it.id}){f.cards.delete("c")}
+        assertEquals(setOf("other"),f.cards.getAll().map{it.id}.toSet())
+        assertEquals(setOf("other"),CharacterRepository(JsonFileStorage(f.context)).getAll().map{it.id}.toSet())
+        assertArrayEquals(other,f.file("character_cards","other").readBytes())
+    }
+
+    @Test fun conditionalDeletionKeepsRefusedDataAndPublishesMatchedRemoval():Unit=runBlocking {
+        val f=Fixture();f.seed();val bytes=f.file("character_cards","c").readBytes()
+        assertFalse(f.cards.deleteWhen("c"){false})
+        assertArrayEquals(bytes,f.file("character_cards","c").readBytes())
+        assertEquals(setOf("c","other"),f.cards.cachedCharacters.map{it.id}.toSet())
+        cancelAtRemoval(f,"character_cards",CharacterCard.serializer(),"c",{it.id}){
+            f.cards.deleteWhen("c"){it.greeting=="Retain greeting"}
+        }
+        assertEquals(setOf("other"),f.cards.cachedCharacters.map{it.id}.toSet())
+    }
+
+    @Test fun failedBookRereadKeepsTheNewCommitAndOtherLastGoodRows():Unit=runBlocking {
+        val f=Fixture();f.seed();val file=f.file("world_books","other");val original=file.readBytes()
+        val broken="{ synthetic unreadable other book }".toByteArray();file.writeBytes(broken)
+        try {
+            val error=runCatching{f.books.save(f.book.copy(name="After"))}.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(setOf("w","other"),f.books.getAll().map{it.id}.toSet())
+            assertEquals("After",f.books.getAll().single{it.id=="w"}.name)
+            assertArrayEquals(broken,file.readBytes())
+            assertEquals("Retain entry",f.books.getAll().single{it.id=="w"}.entries.single().content)
+        } finally {file.writeBytes(original)}
+        assertEquals(f.books.getAll().toSet(),WorldBookRepository(JsonFileStorage(f.context)).getAll().toSet())
+    }
+
+    @Test fun failedCardRereadKeepsTheNewCommitAndOtherLastGoodRows():Unit=runBlocking {
+        val f=Fixture();f.seed();val file=f.file("character_cards","other");val original=file.readBytes()
+        val broken="{ synthetic unreadable other card }".toByteArray();file.writeBytes(broken)
+        try {
+            val error=runCatching{f.cards.update(f.card.copy(name="After"))}.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(setOf("c","other"),f.cards.getAll().map{it.id}.toSet())
+            val saved=f.cards.getAll().single{it.id=="c"}
+            assertEquals("After",saved.name);assertEquals("Retain greeting",saved.greeting)
+            assertEquals("Retain appearance",saved.characters.single().appearance)
+            assertArrayEquals(broken,file.readBytes())
+        } finally {file.writeBytes(original)}
+        assertEquals(f.cards.getAll().toSet(),CharacterRepository(JsonFileStorage(f.context)).getAll().toSet())
+    }
+
+    @Test fun normalOperationsKeepContentsSortSearchAndUnrelatedRawBytes():Unit=runBlocking {
+        val f=Fixture();f.seed()
+        for(type in listOf("world_books","character_cards")){
+            val file=f.file(type,"other");file.writeText(file.readText().dropLast(1)+",\"futureUntouched\":7e+04}")
+        }
+        val otherBook=f.file("world_books","other").readBytes();val otherCard=f.file("character_cards","other").readBytes()
+        f.books.save(f.book.copy(name="After"));f.cards.update(f.card.copy(name="After"))
+        assertEquals(listOf("After","Other"),f.books.getAll().map{it.name})
+        assertEquals(listOf("After","Other"),f.cards.getAll().map{it.name})
+        assertEquals("c",f.cards.search("After").single().id)
+        assertEquals("Retain entry",f.books.getById("w",true)!!.entries.single().content)
+        assertEquals("Retain greeting",f.cards.getById("c",true)!!.greeting)
+        f.books.delete("w");f.cards.delete("c")
+        assertEquals(listOf("other"),f.books.getAll().map{it.id});assertEquals(listOf("other"),f.cards.getAll().map{it.id})
+        assertArrayEquals(otherBook,f.file("world_books","other").readBytes())
+        assertArrayEquals(otherCard,f.file("character_cards","other").readBytes())
+    }
+
+    @Test fun initialTolerantLoadingStillKeepsHealthyRowsBesideInvalidOnes():Unit=runBlocking {
+        val f=Fixture();f.storage.saveEntity("world_books","w",f.book,WorldBook.serializer())
+        f.storage.saveEntity("character_cards","c",f.card,CharacterCard.serializer())
+        f.file("world_books","broken").writeText("{ synthetic initially invalid book }")
+        f.file("character_cards","broken").writeText("{ synthetic initially invalid card }")
+        assertEquals(listOf("w"),f.books.getAll().map{it.id});assertEquals(listOf("c"),f.cards.getAll().map{it.id})
+        assertTrue(f.file("world_books","broken").exists());assertTrue(f.file("character_cards","broken").exists())
+    }
+
+    @Test fun cancellationAfterRealStagingEncodingDoesNotPublish():Unit=runBlocking {
+        val f=Fixture();f.seed();val original=f.file("world_books","w").readBytes()
+        var encoded=false;lateinit var publishing:Job;val delegate=WorldBook.serializer()
+        val cancelling=object:KSerializer<WorldBook>{
+            override val descriptor=delegate.descriptor
+            override fun serialize(encoder:Encoder,value:WorldBook){delegate.serialize(encoder,value);encoded=true;publishing.cancel()}
+            override fun deserialize(decoder:Decoder)=delegate.deserialize(decoder)
+        }
+        publishing=launch(start=CoroutineStart.LAZY){f.storage.saveEntity("world_books","w",f.book.copy(name="After"),cancelling)}
+        publishing.start();publishing.join()
+        assertTrue(encoded);assertTrue(publishing.isCancelled)
+        assertArrayEquals(original,f.file("world_books","w").readBytes())
+        assertEquals("Before",f.books.getAll().single{it.id=="w"}.name)
+    }
+}
