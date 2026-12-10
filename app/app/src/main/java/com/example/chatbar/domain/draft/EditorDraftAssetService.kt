@@ -8,6 +8,7 @@ import com.example.chatbar.data.local.entity.DocumentInfo
 import com.example.chatbar.data.local.entity.EditorDraft
 import com.example.chatbar.data.local.entity.EditorDraftType
 import com.example.chatbar.domain.backup.LocalDataMaintenance
+import com.example.chatbar.domain.backup.BackupDataRegistry
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -57,7 +58,8 @@ class EditorDraftAssetService(private val context: Context) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val paths = mutableMapOf<String, String?>()
             fun image(path: String?): String? = path?.let {
-                paths.getOrPut(it) { materializeFile(it, "images") }
+                val sourceKey = draftSourceFile(it)?.path ?: it
+                paths.getOrPut(sourceKey) { materializeFile(it, "images") }
             }
             card.copy(
                 avatar = image(card.avatar),
@@ -149,10 +151,20 @@ class EditorDraftAssetService(private val context: Context) {
         }
     }
 
+    // Promotion resolves accepted local spellings. Keep the File(path)-based
+    // deletion predicate unchanged until those callers use the resolved path too.
+    private fun draftSourceFile(path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        return runCatching {
+            val canonical = BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, path)
+                ?: return@runCatching null
+            File(canonical).takeIf { it.toPath().startsWith(draftRoot().canonicalFile.toPath()) }
+        }.getOrNull()
+    }
+
     private fun materializeFile(path: String?, dirName: String): String? {
         return com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            if (!isDraftAsset(path)) return path
-            val source = File(path!!)
+            val source = draftSourceFile(path) ?: return path
             check(source.isFile && source.length() > 0L) {
                 "草稿资源文件不存在或为空：${source.name}"
             }
