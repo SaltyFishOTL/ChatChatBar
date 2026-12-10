@@ -362,8 +362,10 @@ class JsonFileStorage(private val context: Context) {
         }
     }
 
-    private fun deleteFile(file: File, requireSuccess: Boolean = false): Boolean {
+    private fun deleteFile(file: File, requireSuccess: Boolean = false, checkActive: () -> Unit = {}): Boolean {
+        checkActive()
         SaveSlotRestoreJournal.captureEntityChange(file)
+        checkActive()
         return if (requireSuccess || SaveSlotRestoreJournal.recording) Files.deleteIfExists(file.toPath()) else file.delete()
     }
 
@@ -917,9 +919,10 @@ class JsonFileStorage(private val context: Context) {
         onRemoved: (() -> Unit)? = null
     ) = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
             val file = entityFile(entityType, id)
             try {
-                deleteFile(file, requireSuccess)
+                deleteFile(file, requireSuccess) { caller.ensureActive() }
             } catch (error: IOException) {
                 throw IOException("删除本地记录失败", error)
             }
@@ -942,6 +945,8 @@ class JsonFileStorage(private val context: Context) {
         onRemoved: (() -> Unit)? = null
     ): Boolean = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
             val file = entityFile(entityType, id)
             val value = try {
                 openSerializedInput(file).use { json.decodeFromStream(serializer, it) }
@@ -949,7 +954,8 @@ class JsonFileStorage(private val context: Context) {
                 null
             }
             if (value != null && !matches(value)) return@withContext false
-            if (value != null) deleteFile(file, requireSuccess = true)
+            caller.ensureActive()
+            if (value != null) deleteFile(file, requireSuccess = true) { caller.ensureActive() }
             onRemoved?.invoke()
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
