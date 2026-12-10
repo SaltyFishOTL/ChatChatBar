@@ -380,6 +380,72 @@ class BackupDeclaredIdentityEntryHostTest {
         assertArrayEquals(before, file.readBytes())
     }
 
+    @Test fun captureExtraEqualLongUnknownValuesStillMatchByRealFingerprint() = longUnknownFingerprint(false)
+    @Test fun captureExtraDifferentLongUnknownSuffixesKeepBothRecords() = longUnknownFingerprint(true)
+
+    private fun longUnknownFingerprint(different: Boolean) = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder()
+        val prefix = "x".repeat(32768)
+        fun post(root: File, id: String, suffix: String): File {
+            val post = MomentPost(id, "card", "session", senderName = "Synthetic", text = "keep body",
+                scheduledAt = 1, generatedAt = 2, createdAt = 2, updatedAt = 2)
+            val future = buildJsonObject { put("characterId", prefix + suffix) }
+            return write(root, "entities/moment_posts/$id.json", JsonObject(backupJson.encodeToJsonElement(post).jsonObject +
+                ("future" to future)).toString())
+        }
+        val retained = post(local, "local", "A"); val before = retained.readBytes()
+        post(source, "incoming", if (different) "B" else "A")
+        restore(local, source, AppBackupSelection(moments = true), AppBackupRestoreMode.UPDATE_EXISTING)
+        val files = File(local, "entities/moment_posts").listFiles()!!.filter { it.extension == "json" }
+        if (different) {
+            assertEquals("different tails must not collapse after a bounded prefix", 2, files.size)
+            assertArrayEquals("unmatched local record stays byte-identical", before, retained.readBytes())
+            assertEquals(setOf(prefix + "A", prefix + "B"), files.map {
+                backupJson.parseToJsonElement(it.readText()).jsonObject["future"]!!.jsonObject["characterId"]!!.jsonPrimitive.content
+            }.toSet())
+        } else {
+            assertEquals(1, files.size)
+            val raw = backupJson.parseToJsonElement(files.single().readText()).jsonObject
+            assertEquals("local", raw["id"]!!.jsonPrimitive.content)
+            assertEquals(prefix + "A", raw["future"]!!.jsonObject["characterId"]!!.jsonPrimitive.content)
+            assertEquals("keep body", raw["text"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test fun captureExtraEnumDiscriminatorsAndIdentityGuardsRemainEffective() = runBlocking {
+        val root = temporary.newFolder()
+        write(root, "entities/vector_chunks/chunk.json", backupJson.encodeToString(VectorChunk("chunk",
+            ChunkSourceType.CHARACTER_SETTING, "card", content = "synthetic", embedding = emptyList(), createdAt = 1)))
+        write(root, "entities/edit_drafts/draft.json", backupJson.encodeToString(EditorDraft("draft", EditorDraftType.FORMAT_CARD,
+            EditorDraftMode.EDIT, targetId = "format", draftSessionId = "draft-session", createdAt = 1, updatedAt = 1)))
+        val before = snapshot(root)
+        val records = BackupMergeCatalog.read(root) {}
+        val identity = BackupMergeIdentity(true)
+        identity.bind("character_cards", "card", "copied-card")
+        identity.bind("format_cards", "format", "copied-format")
+        identity.bind("chat_sessions", "card", "wrong-session")
+        assertEquals("copied-card", identity.string(records.single { it.type == "vector_chunks" }, "card", listOf("sourceId")))
+        assertEquals("copied-format", identity.string(records.single { it.type == "edit_drafts" }, "format", listOf("targetId")))
+        assertEquals(before, snapshot(root))
+        val blank = temporary.newFolder()
+        format(blank, "empty", "Synthetic", "body", mapOf("id" to JsonPrimitive("  ")))
+        val blankBefore = snapshot(blank)
+        assertThrows(IllegalStateException::class.java) { runBlocking { BackupEntityValidator.validateTree(context(blank), blank, checkActive = {}) } }
+        assertEquals(blankBefore, snapshot(blank))
+        val duplicate = temporary.newFolder()
+        format(duplicate, "one", "One", "body", mapOf("id" to JsonPrimitive("same")))
+        format(duplicate, "two", "Two", "body", mapOf("id" to JsonPrimitive("same")))
+        val duplicateBefore = snapshot(duplicate)
+        assertThrows(IllegalStateException::class.java) { runBlocking { BackupEntityValidator.validateTree(context(duplicate), duplicate, checkActive = {}) } }
+        assertEquals(duplicateBefore, snapshot(duplicate))
+        val nested = temporary.newFolder()
+        write(nested, "entities/chat_sessions/session.json", backupJson.encodeToString(ChatSession("session", "x".repeat(32769), "Synthetic", createdAt = 1, updatedAt = 1)))
+        val nestedBefore = snapshot(nested)
+        assertThrows(IllegalArgumentException::class.java) { BackupMergeCatalog.read(nested) {} }
+        assertEquals(nestedBefore, snapshot(nested))
+    }
+
+
     private fun selectedSession() = AppBackupSelection(characterIds = setOf("card"), sessions = mapOf("session" to BackupSessionChoice()))
     private fun context(root: File) = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
         override fun getFilesDir(): File = root
