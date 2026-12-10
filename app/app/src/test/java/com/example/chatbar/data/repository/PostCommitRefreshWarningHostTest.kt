@@ -41,6 +41,8 @@ import org.robolectric.annotation.LooperMode
 class PostCommitRefreshWarningHostTest {
     private lateinit var app:ChatBarApp
     private val models=mutableListOf<ViewModel>()
+    private var previousHandler:Thread.UncaughtExceptionHandler?=null
+    private val uncaught=Collections.synchronizedList(mutableListOf<Throwable>())
     @Before fun setup(){
         app=ChatBarApp()
         ContextWrapper::class.java.getDeclaredMethod("attachBaseContext",Context::class.java)
@@ -49,6 +51,13 @@ class PostCommitRefreshWarningHostTest {
         app.applicationScope.cancel()
         ChatBarApp::class.java.getDeclaredMethod("initializeDependencies").apply{isAccessible=true}.invoke(app)
         app.presetCatalogService.javaClass.getDeclaredField("initialized").apply{isAccessible=true}.setBoolean(app.presetCatalogService,true)
+        previousHandler=Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _,failure ->
+            uncaught.add(failure)
+            File("build/origin-safety-evidence/WARNING_TEST_UNCAUGHT.txt").apply {
+                parentFile!!.mkdirs();appendText(failure.stackTraceToString()+"\n")
+            }
+        }
     }
     private fun drive(condition:()->Boolean){
         val deadline=System.nanoTime()+20_000_000_000L
@@ -56,9 +65,12 @@ class PostCommitRefreshWarningHostTest {
         assertTrue("Actual production entry did not reach its controlled boundary",condition())
     }
     @After fun stop(){
-        models.forEach{it.viewModelScope.cancel()}
-        drive{models.all{it.viewModelScope.coroutineContext[Job]?.isCompleted!=false}}
-        if(::app.isInitialized){app.applicationScope.cancel();runCatching{app.voicePlaybackController.stop()}}
+        try {
+            models.forEach{it.viewModelScope.cancel()}
+            drive{models.all{it.viewModelScope.coroutineContext[Job]?.isCompleted!=false}}
+            if(::app.isInitialized){app.applicationScope.cancel();runCatching{app.voicePlaybackController.stop()}}
+            assertTrue("Unexpected uncaught failure: "+synchronized(uncaught){uncaught.joinToString("\n"){it.stackTraceToString()}},uncaught.isEmpty())
+        } finally {Thread.setDefaultUncaughtExceptionHandler(previousHandler)}
     }
     private fun file(type:String,id:String)=File(app.filesDir,"entities/$type/$id.json")
 
