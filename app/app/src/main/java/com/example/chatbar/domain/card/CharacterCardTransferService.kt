@@ -230,27 +230,22 @@ class CharacterCardTransferService(
                 DocumentInfo.create(packaged.fileName, file.absolutePath, packaged.fileType).copy(id = docId, addedAt = now)
             }
             val card = packageData.card
-            val availableWorldBooks = worldBookRepository.getAll().toMutableList()
+            val existingWorldBooks = worldBookRepository.getAll()
+            val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
             val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(packageData.worldBooks, card.characterBook)
-            val selectedWorldBookIds = mutableSetOf<String>()
-            val importedWorldBooks = requestedWorldBooks.map { source ->
-                val resolved = WorldBookReusePolicy.findReusable(
-                    source,
-                    availableWorldBooks.filterNot { it.id in selectedWorldBookIds },
-                    requestedWorldBooks
-                ) ?: createImportedWorldBook(
+            val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(requestedWorldBooks, existingWorldBooks)
+            val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
+                reusedWorldBooks[index] ?: createImportedWorldBook(
                     source = source,
                     cardName = name,
                     presetKey = presetKey,
                     presetVersion = presetVersion,
                     now = now,
-                    existingNames = availableWorldBooks.map { it.name }
+                    existingNames = worldBookNames
                 ).also {
                     worldBookRepository.save(it)
-                    availableWorldBooks += it
+                    worldBookNames += it.name
                 }
-                selectedWorldBookIds += resolved.id
-                resolved
             }
             return CharacterCard(
                 id = id,

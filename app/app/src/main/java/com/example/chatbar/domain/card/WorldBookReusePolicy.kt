@@ -27,34 +27,71 @@ object WorldBookReusePolicy {
         return explicit + listOfNotNull(fallback)
     }
 
-    fun findReusable(
-        source: WorldBook,
-        existing: Iterable<WorldBook>,
-        requestedDependencies: List<WorldBook> = listOf(source)
-    ): WorldBook? {
-        val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-        if (sourcePresetKey != null) {
-            val matches = existing.filter { it.sourcePresetKey == sourcePresetKey }
-            val requested = requestedDependencies.filter { it.sourcePresetKey == sourcePresetKey }
-            // Keep the existing single-source local-edit behavior. A package
-            // explicitly requesting several bindings must not collapse them.
-            if (matches.size == 1 && requested.size == 1) return matches.single()
-            matches.firstOrNull { it.id == source.id &&
-                (source.sourcePresetVersion == null || it.sourcePresetVersion == source.sourcePresetVersion)
-            }?.let { return it }
-            // A version fallback may not consume another request's declared
-            // local identity, even when that request appears later in the package.
-            val unclaimed = matches.filterNot { local ->
-                requested.any { request -> request.id == local.id &&
-                    (request.sourcePresetVersion == null || request.sourcePresetVersion == local.sourcePresetVersion)
-                }
-            }
-            val version = source.sourcePresetVersion ?: return null
-            if (requested.count { it.sourcePresetVersion == version } > 1) return null
-            return unclaimed.singleOrNull { it.sourcePresetVersion == version }
-        }
+    fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
+        reusablePackagedDependencies(listOf(source), existing.toList()).single()
 
-        val sourceName = source.name.takeIf { it.isNotBlank() } ?: return null
-        return existing.firstOrNull { NamePolicy.isSame(it.name, sourceName) }
+    // Choose all existing bindings before materializing new books. Stronger
+    // declared identity/source matches are protected from weaker name matching.
+    internal fun reusablePackagedDependencies(
+        sources: List<WorldBook>,
+        existing: List<WorldBook>
+    ): List<WorldBook?> {
+        val original = existing.toList()
+        val selected = arrayOfNulls<WorldBook>(sources.size)
+        sources.forEachIndexed { index, source ->
+            selected[index] = declaredIdentity(source, original)
+        }
+        val taken = selected.mapNotNull { it?.id }.toMutableSet()
+        sources.forEachIndexed { index, source ->
+            if (selected[index] == null && source.declaredKey() != null) {
+                selected[index] = declaredFallback(source, original, sources, taken)
+                selected[index]?.let { taken += it.id }
+            }
+        }
+        sources.forEachIndexed { index, source ->
+            if (selected[index] == null && source.declaredKey() == null) {
+                selected[index] = nameFallback(source, original, sources, taken)
+                selected[index]?.let { taken += it.id }
+            }
+        }
+        return selected.toList()
     }
+
+    private fun declaredIdentity(source: WorldBook, original: List<WorldBook>): WorldBook? {
+        val key = source.declaredKey() ?: return null
+        return original.singleOrNull { it.id == source.id && it.declaredKey() == key &&
+            (source.sourcePresetVersion == null || it.sourcePresetVersion == source.sourcePresetVersion)
+        }
+    }
+
+    private fun declaredFallback(
+        source: WorldBook,
+        original: List<WorldBook>,
+        requested: List<WorldBook>,
+        taken: Set<String>
+    ): WorldBook? {
+        val key = source.declaredKey() ?: return null
+        val allMatches = original.filter { it.declaredKey() == key }
+        val requests = requested.filter { it.declaredKey() == key }
+        val available = allMatches.filterNot { it.id in taken }
+        // Local-edit compatibility depends on the original stored set, never
+        // on a set reduced by another selection or enlarged by materialization.
+        if (allMatches.size == 1 && requests.size == 1) return available.singleOrNull()
+        val version = source.sourcePresetVersion ?: return null
+        if (requests.count { it.sourcePresetVersion == version } != 1) return null
+        return available.singleOrNull { it.sourcePresetVersion == version }
+    }
+
+    private fun nameFallback(
+        source: WorldBook,
+        original: List<WorldBook>,
+        requested: List<WorldBook>,
+        taken: Set<String>
+    ): WorldBook? {
+        val name = source.name.takeIf { it.isNotBlank() } ?: return null
+        if (requested.count { it.declaredKey() == null && NamePolicy.isSame(it.name, name) } != 1) return null
+        return original.singleOrNull { it.id !in taken && NamePolicy.isSame(it.name, name) }
+    }
+
+    private fun WorldBook.declaredKey(): String? = sourcePresetKey?.takeIf { it.isNotBlank() }
 }
