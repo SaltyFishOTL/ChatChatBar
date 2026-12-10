@@ -58,6 +58,7 @@ class RepositoryPublicationEntryHostTest {
         runBlocking{
             app.worldBookRepository.save(original)
             app.worldBookRepository.save(original.copy(id="other",name="Untouched other"))
+            assertEquals(setOf("w","other"),app.worldBookRepository.getAll().map{it.id}.toSet())
         }
         val other=file("world_books","other").readBytes()
         val vm=ManageViewModel().also{models.add(it)}
@@ -85,6 +86,8 @@ class RepositoryPublicationEntryHostTest {
         runBlocking{
             app.worldBookRepository.save(WorldBook(id="w",name="Synthetic editor",createdAt=1,updatedAt=1))
             app.characterRepository.save(card)
+            assertEquals("c",app.characterRepository.getAll().single().id)
+            assertEquals("w",app.worldBookRepository.getAll().single().id)
         }
         assertFalse(card.usesUnifiedCharacterInfo)
         val bookBytes=file("world_books","w").readBytes()
