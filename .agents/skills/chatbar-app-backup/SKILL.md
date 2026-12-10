@@ -56,3 +56,5 @@ BackupExportSelectionTest covers dependencies, three global defaults and indepen
 Manual acceptance: doc/app_backup_manual_acceptance.md.
 
 - Functional alignment media: chatBackgroundImages arrays are registered image references. Copy/merge remaps characterParticipation (and legacy desktopCharacterParticipation) cardId into character_cards and disabled/automatically-paused person ID sets into characters; never remap unrelated cardId fields or extension payloads.
+
+- Registered media retirement validates owner DTOs before the unchanged resource-reference scan. MediaOwnerSchemaCheck uses a disposable bounded-text projection in hidden sibling staging, skips only DTO-unknown fields there, and never rewrites raw owners. Suppressed replacement subtrees do not trigger record/Base64 validation. Unreadable owners abort deletion; cancellation and revision/deletion guards remain intact.

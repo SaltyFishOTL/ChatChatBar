@@ -86,7 +86,7 @@ internal class BackupJsonStream(
                     whitespace()
                     expect(':')
                     if (field != null) ancestors.add(field)
-                    val resourceRecord = if (resourceKey && validationSkeleton) java.io.StringWriter() else null
+                    val resourceRecord = if (!suppressEffects && resourceKey && validationSkeleton) java.io.StringWriter() else null
                     val currentOutput = output
                     if (resourceRecord != null) output = resourceRecord
                     val valueObserver = if (suppressEffects) null else observeValue(ancestors + key)
@@ -138,7 +138,7 @@ internal class BackupJsonStream(
                 val suppress = validationSkeleton && depth == 1 &&
                     field in setOf("messages", "vectorChunks", "voiceMessages", "turns")
                 if (look != ']'.code) while (true) {
-                    val record = if (suppress) java.io.StringWriter() else null
+                    val record = if (suppress && !suppressEffects) java.io.StringWriter() else null
                     if (record != null) output = record
                     value(field, depth + 1)
                     if (record != null) {
@@ -165,7 +165,7 @@ internal class BackupJsonStream(
                 if (strip) output = discardWriter else if (bounded != null) output = bounded
                 val text = string(capture = resource || identity || captureField || mapped || modal, observePrefix = !suppressEffects && field == "encodedVibe",
                     observer = if (suppressEffects) null else observeString(ancestors + listOfNotNull(field)),
-                    base64 = validationSkeleton && field == "data" &&
+                    base64 = !suppressEffects && validationSkeleton && field == "data" &&
                         ancestors.any { it == "imageResources" || it == "audioResources" })
                 output = destination
                 if (identity) observeId(text)
