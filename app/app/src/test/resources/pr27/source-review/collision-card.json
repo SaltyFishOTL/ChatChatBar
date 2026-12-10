@@ -1,0 +1,1 @@
+{"schemaVersion":10,"card":{"name":"Synthetic preset","greeting":"Synthetic greeting"},"worldBooks":[{"id":"source","name":"Legacy local dependency","entries":[{"id":"legacy-entry","content":"legacy namespace content","constant":true}]}]}

@@ -231,8 +231,9 @@ class CharacterCardTransferService(
             }
             val card = packageData.card
             val availableWorldBooks = worldBookRepository.getAll().toMutableList()
-            val importedWorldBooks = (packageData.worldBooks + listOfNotNull(card.characterBook))
-                .distinctBy { it.id }
+            val importedWorldBooks = WorldBookReusePolicy.distinctDependencies(
+                packageData.worldBooks + listOfNotNull(card.characterBook)
+            )
                 .map { source ->
                     WorldBookReusePolicy.findReusable(source, availableWorldBooks)
                         ?: createImportedWorldBook(
