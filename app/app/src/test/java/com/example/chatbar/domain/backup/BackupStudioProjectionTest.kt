@@ -172,6 +172,45 @@ class BackupStudioProjectionTest {
         }
     }
 
+    @Test fun designCurrentLongSettingNamesRemainOpaque() = designUnknown(false, true)
+    @Test fun designConversationLongSettingNamesRemainOpaque() = designUnknown(true, true)
+    @Test fun designCurrentSameLengthUnrelatedTextStillExports() = designUnknown(false, false)
+    @Test fun designConversationSameLengthUnrelatedTextStillExports() = designUnknown(true, false)
+
+    private fun designUnknown(conversation: Boolean, settingNames: Boolean) {
+        val root = fixture()
+        val extension = buildJsonObject {
+            if (settingNames) {
+                put("aiDesignModelId", "m".repeat(32769))
+                put("importedCharacterCardId", "c".repeat(32769))
+            } else put("note", "n".repeat(32769))
+        }
+        val name = if (conversation) "novelai_design_conversations" else "novelai_design_current"
+        val value = if (conversation) backupJson.encodeToJsonElement(NovelAiDesignConversation(
+            id = "design-1", title = "Synthetic design", createdAt = 1, updatedAt = 1)).jsonObject
+        else backupJson.encodeToJsonElement(NovelAiDesignCurrentState("design-1")).jsonObject
+        val original = JsonObject(value + extension + ("future" to extension))
+        write(root, entityRelative(name), original.toString())
+        val out = roundTrip(root, AppBackupSelection(studioSettings = true))
+        assertEquals(original, json(out, name))
+    }
+
+    @Test fun unselectedWorkspaceLongValuesDoNotBlockUnrelatedSettingsExport() {
+        val names = listOf("novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint",
+            "novelai_design_current", "novelai_design_conversations")
+        for (name in names) {
+            val root = fixture()
+            val original = buildJsonObject {
+                if (name == "novelai_design_conversations") put("id", "design-1")
+                put("future", buildJsonObject { put("aiDesignModelId", "x".repeat(32769)) })
+            }
+            write(root, entityRelative(name), original.toString())
+            val out = roundTrip(root, AppBackupSelection(globalOptions = setOf("themeMode")))
+            assertFalse(File(out, entityRelative(name)).exists())
+            assertTrue(File(out, "entities/app_settings.json").isFile)
+        }
+    }
+
     private fun draft() = NovelAiStudioDraft(stylePrompt = "synthetic style", basePrompt = "synthetic base",
         negativePrompt = "synthetic negative", importedCharacterCardId = "card", aiDesignModelId = "explicit-design",
         followDefaultNovelAiImageModel = true, updatedAt = 1)
@@ -199,7 +238,9 @@ class BackupStudioProjectionTest {
         assertArrayEquals("extraction must not edit the input package", packed, file.readBytes())
         return File(stage, "files")
     }
-    private fun json(root: File, name: String) = backupJson.parseToJsonElement(File(root, "entities/$name.json").readText()).jsonObject
+    private fun entityRelative(name: String) = if (name == "novelai_design_conversations")
+        "entities/$name/design-1.json" else "entities/$name.json"
+    private fun json(root: File, name: String) = backupJson.parseToJsonElement(File(root, entityRelative(name)).readText()).jsonObject
     private fun snapshot(root: File) = root.walkTopDown().filter(File::isFile).associate { it.relativeTo(root).invariantSeparatorsPath to it.readBytes().toList() }
     private fun write(root: File, name: String, text: String) = File(root, name).also { it.parentFile!!.mkdirs(); it.writeText(text) }
 }

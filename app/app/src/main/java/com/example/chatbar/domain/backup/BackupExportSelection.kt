@@ -26,6 +26,10 @@ internal fun llmCredentialRedaction(relative: String, fields: List<String>): Str
     }
 }
 
+private val STUDIO_SETTINGS_RECORD_TYPES = setOf(
+    "novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint",
+    "novelai_design_conversations", "novelai_design_current"
+)
 private val STUDIO_DRAFT_SETTING_FIELDS = setOf("importedCharacterCardId", "followDefaultNovelAiImageModel", "aiDesignModelId")
 
 /** Shared ownership for catalog capture and selected-export projection. */
@@ -221,7 +225,7 @@ class BackupExportCatalog internal constructor(
                 ?: sourceSettings?.string("defaultFormatCardId"))
         }
         val archives = records.filter { it.type == "save_slots" && selection.sessions[it.string("sessionId")]?.archives == true }
-        val studio = if (selection.studioSettings) records.filter { it.type.startsWith("novelai_studio_") || it.type.startsWith("novelai_design_") } else emptyList()
+        val studio = if (selection.studioSettings) records.filter { it.type in STUDIO_SETTINGS_RECORD_TYPES } else emptyList()
         val drafts = records.filter { it.type == "edit_drafts" && ("editorDrafts" in selection.globalOptions || it.string("targetId") in selection.characterIds) }
         val dependencyRecords = cards + chats + archives + studio + drafts + if (selection.globalOptions.isNotEmpty()) settings else emptyList()
         fun dependencies(vararg fields: String): Set<String> = dependencyRecords.flatMap { record ->
@@ -261,8 +265,7 @@ class BackupExportCatalog internal constructor(
                 "edit_drafts" -> "editorDrafts" in selection.globalOptions || record.string("targetId") in selection.characterIds
                 "moment_posts", "moment_tasks" -> selection.moments
                 "novelai_generation_history", "novelai_history_fold_preferences" -> selection.studioHistory
-                "novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint",
-                "novelai_design_conversations", "novelai_design_current" -> selection.studioSettings
+                in STUDIO_SETTINGS_RECORD_TYPES -> selection.studioSettings
                 "preset_import_state", "model_configuration_migration", "character_speaker_migration_state", "world_book_migration_state" -> true
                 "pending_deletions" -> false
                 else -> record.string("sessionId") in selection.sessions
@@ -343,7 +346,7 @@ class BackupExportCatalog internal constructor(
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = captured,
                             captureFieldAt = { path ->
-                                !type.startsWith("novelai_studio_") || path.lastOrNull() !in STUDIO_DRAFT_SETTING_FIELDS ||
+                                type !in STUDIO_SETTINGS_RECORD_TYPES || path.lastOrNull() !in STUDIO_DRAFT_SETTING_FIELDS ||
                                     isStudioDraftField(type, path, path.last())
                             },
                             editorDraft = relative.startsWith("entities/edit_drafts/"),

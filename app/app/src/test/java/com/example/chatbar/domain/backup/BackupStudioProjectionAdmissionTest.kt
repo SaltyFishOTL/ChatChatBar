@@ -65,14 +65,27 @@ class BackupStudioProjectionAdmissionTest {
         assertEquals(literal, copied["draft.aiDesignModelId"])
     }
 
+    @Test fun designCurrentUnknownValuesSurviveBothValidationEntrypoints() {
+        val known = backupJson.encodeToJsonElement(NovelAiDesignCurrentState()).jsonObject
+        val raw = JsonObject(known + extension + ("future" to extension))
+        assertEquals(raw, exportAndValidate("novelai_design_current", raw))
+    }
+
+    @Test fun designConversationUnknownValuesSurviveBothValidationEntrypoints() {
+        val known = backupJson.encodeToJsonElement(NovelAiDesignConversation(
+            id = "design-1", title = "Synthetic design", createdAt = 1, updatedAt = 1)).jsonObject
+        val raw = JsonObject(known + extension + ("future" to extension))
+        assertEquals(raw, exportAndValidate("novelai_design_conversations", raw))
+    }
+
     private fun exportAndValidate(name: String, raw: JsonObject): JsonObject = runBlocking {
         val root = temporary.newFolder()
         val noBackup = temporary.newFolder()
-        val context = object : ContextWrapper(RuntimeEnvironment.getApplication<Application>()) {
+        val context = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getFilesDir(): File = root
             override fun getNoBackupFilesDir(): File = noBackup
         }
-        val relative = "entities/$name.json"
+        val relative = if (name == "novelai_design_conversations") "entities/$name/design-1.json" else "entities/$name.json"
         val source = File(root, relative).also { it.parentFile!!.mkdirs(); it.writeText(raw.toString()) }
         val before = source.readBytes()
         val plan = BackupExportCatalog.read(root) {}.plan(AppBackupSelection(studioSettings = true))
