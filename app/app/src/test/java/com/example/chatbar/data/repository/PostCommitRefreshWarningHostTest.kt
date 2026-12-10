@@ -50,7 +50,7 @@ class PostCommitRefreshWarningHostTest {
     private val uncaught=Collections.synchronizedList(mutableListOf<Throwable>())
     @Before fun setup(){
         app=ChatBarApp()
-        val runtime=RuntimeEnvironment.getApplication<Application>()
+        val runtime:Application=RuntimeEnvironment.getApplication()
         fixtureArchive=File.createTempFile("refresh-model-manifest-", ".zip", runtime.cacheDir)
         ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
             zip.putNextEntry(ZipEntry("assets/presets/manifest.json"))
