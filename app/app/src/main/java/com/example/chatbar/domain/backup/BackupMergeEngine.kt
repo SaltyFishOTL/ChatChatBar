@@ -611,7 +611,11 @@ internal class BackupMergeEngine(
                         if (type == null) transfer(input, out) else {
                             val record = slot.copy(type = type, file = source,
                                 relative = slot.relative + if (entry.name == "manifest.json") "!manifest.json" else "!${entry.name}",
-                                values = slot.values + ("sourceType" to listOf("CHAT_MEMORY")) + ("__packageName" to listOf(destination.name)))
+                                values = slot.values + ("sourceType" to listOf("CHAT_MEMORY")) + ("__packageName" to listOf(destination.name))).also {
+                                // The package manifest shares this save-slot's reference context.
+                                // JSONL entries have different DTOs and must not inherit that context.
+                                if (type == slot.type) it.structuralValues = slot.structuralValues
+                            }
                             val reader = input.strictUtf8Reader()
                             val writer = OutputStreamWriter(out, Charsets.UTF_8)
                             transform(record, reader, writer, sequence = true)

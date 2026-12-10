@@ -67,7 +67,8 @@ internal object BackupEntityValidator {
                                         "turns" -> entityJson.decodeFromString(NovelAiDesignTurn.serializer(), record)
                                     }
                                 }, observeId = { id ->
-                                    require(id.isNotBlank() && identities.add(type to id)) { "实体 ID 无效或重复" }
+                                    if (BackupIdentityShape.referencePath(type, listOf("id")) != null)
+                                        require(id.isNotBlank() && identities.add(type to id)) { "实体 ID 无效或重复" }
                                 }, checkActive = checkActive,
                                 replaceValue = { fields -> selection?.replacement(file, fields) },
                                 extraRootFields = selection?.extraFields(file).orEmpty()
