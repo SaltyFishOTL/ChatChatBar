@@ -112,7 +112,7 @@ internal class BackupMergeEngine(
             }
         }
         imported.filter { it.type == "save_slots" }.forEach { slot ->
-            slot.text("packageRef.fileName")?.let { old ->
+            slot.textAt("packageRef", "fileName")?.let { old ->
                 val name = identity.value("save_slots", requireNotNull(slot.id)) + ".cbsave"
                 val destination = BackupDataRegistry.target(target, "save_slot_packages/$name")
                 rewritePackage(File(source, "save_slot_packages/$old"), destination, slot)
@@ -196,7 +196,7 @@ internal class BackupMergeEngine(
         }
         val incomingCards = importedByType["character_cards"].orEmpty().map { identity.value("character_cards", requireNotNull(it.id)) }.toSet()
         val replacedDocuments = current.filter { it.type == "character_cards" && it.id in incomingCards }
-            .flatMap { it.values["customDocuments.id"].orEmpty() }.toSet()
+            .flatMap { it.valuesAt(listOf("customDocuments", "id")) }.toSet()
         val retainedMessages = mutableSetOf<String>()
         if (mode == AppBackupRestoreMode.REPLACE_ALL) {
             val incomingMessages = importedByType["chat_messages"].orEmpty().groupBy { it.sessionId }
@@ -247,8 +247,8 @@ internal class BackupMergeEngine(
             val session = record.sessionId?.takeIf(String::isNotBlank) ?: incomingMessages[record.text("messageId")]?.sessionId
             if (session == null) return@recordLoop
             val owner = identity.value("chat_sessions", session)
-            record.values.forEach fieldLoop@ { (field, values) ->
-                val space = identity.fieldSpace(record, field.split('.')) ?: return@fieldLoop
+            record.identityEntries().forEach fieldLoop@ { (path, values) ->
+                val space = identity.fieldSpace(record, path) ?: return@fieldLoop
                 if (space !in scoped) return@fieldLoop
                 values.forEach { value ->
                     val existing = currentById[space to value]
@@ -361,9 +361,9 @@ internal class BackupMergeEngine(
         val required = mutableSetOf<Pair<String, String>>()
         val settingFields = BackupSettingOptions.fields(scope.globalOptions)
         current.filter { it.file.canonicalPath !in removed && it.type !in types }.forEach { record ->
-            record.values.forEach { (field, values) ->
-                if (record.type != "app_settings" || field !in settingFields) {
-                    val type = identity.fieldSpace(record, field.split('.'))
+            record.identityEntries().forEach { (path, values) ->
+                if (record.type != "app_settings" || path.singleOrNull() !in settingFields) {
+                    val type = identity.fieldSpace(record, path)
                     if (type in dependencyTypes) values.forEach { required.add(requireNotNull(type) to it) }
                 }
             }
@@ -431,16 +431,21 @@ internal class BackupMergeEngine(
             "characterBook.entries" to "world_entries", "characterBook" to "world_books")
         val reserved = groups.values.distinct().associateWith { mutableSetOf<String>() }
         current.filter { it.type in setOf("character_cards", "world_books") }.forEach { record ->
-            groups.forEach { (path, space) -> reserved.getValue(space).addAll(record.values["$path.id"].orEmpty()) }
+            groups.forEach { (path, space) ->
+                val fields = path.split('.') + "id"
+                if (identity.fieldSpace(record, fields) == space) reserved.getValue(space).addAll(record.valuesAt(fields))
+            }
         }
         imported.filter { it.type in setOf("character_cards", "world_books") }.forEach { record ->
             val existing = targets[record.relative]
             groups.forEach { (path, space) ->
-                val ids = record.values["$path.id"].orEmpty()
-                val oldIds = existing?.values?.get("$path.id").orEmpty()
+                val fields = path.split('.')
+                if (identity.fieldSpace(record, fields + "id") != space) return@forEach
+                val ids = record.valuesAt(fields + "id")
+                val oldIds = existing?.valuesAt(fields + "id").orEmpty()
                 val label = if (path == "customDocuments") "fileName" else "name"
-                val names = record.values["$path.$label"].orEmpty()
-                val oldNames = existing?.values?.get("$path.$label").orEmpty()
+                val names = record.valuesAt(fields + label)
+                val oldNames = existing?.valuesAt(fields + label).orEmpty()
                 val byName = if (oldIds.size == oldNames.size) oldIds.zip(oldNames).groupBy { BackupMergeNames.normalize(it.second) } else emptyMap()
                 val counts = if (ids.size == names.size) names.groupingBy(BackupMergeNames::normalize).eachCount() else emptyMap()
                 ids.forEachIndexed { index, id ->
@@ -505,6 +510,7 @@ internal class BackupMergeEngine(
         val preservedInlineOwners = identity.preservedInlineMemoryOwnerPaths(record)
         BackupMessageVersionIdentity(record.type, writer, File(work, "message-versions"), checkActive).use { versions ->
             val stream = BackupJsonStream(reader, versions.writer, checkActive = checkActive, mappedFields = BackupMergeIdentity.fields,
+                captureFieldAt = { path -> BackupIdentityShape.captureField(record.type, path) },
                 editorDraft = record.type == "edit_drafts",
                 observeObject = { path, start -> versions.objectEvent(path, start); proof.objectEvent(path, start) },
                 capturedFields = proof.observedFields + versions.observedFields,
@@ -514,7 +520,7 @@ internal class BackupMergeEngine(
                     if (fields in preservedInlineOwners) value
                     else proof.string(value, fields) ?: identity.string(record, value, fields)
                 },
-                mapKey = identity::key,
+                mapKey = { value, fields -> identity.key(record, value, fields) },
                 replaceValueStream = { fields, output -> retained[fields.singleOrNull()]?.let { it(output); true } ?: false },
                 replaceValue = { fields -> modelFields[fields.singleOrNull()] ?: proof.replacement(fields) ?: when {
                     fields == listOf("packageRef", "fileName") -> (packages[record.relative]?.first ?: record.text("__packageName"))?.let { backupJson.encodeToString(it) }
@@ -606,7 +612,11 @@ internal class BackupMergeEngine(
                         if (type == null) transfer(input, out) else {
                             val record = slot.copy(type = type, file = source,
                                 relative = slot.relative + if (entry.name == "manifest.json") "!manifest.json" else "!${entry.name}",
-                                values = slot.values + ("sourceType" to listOf("CHAT_MEMORY")) + ("__packageName" to listOf(destination.name)))
+                                values = slot.values + ("sourceType" to listOf("CHAT_MEMORY")) + ("__packageName" to listOf(destination.name))).also {
+                                // The package manifest shares this save-slot's reference context.
+                                // JSONL entries have different DTOs and must not inherit that context.
+                                if (type == slot.type) it.structuralValues = slot.structuralValues
+                            }
                             val reader = input.strictUtf8Reader()
                             val writer = OutputStreamWriter(out, Charsets.UTF_8)
                             transform(record, reader, writer, sequence = true)
@@ -625,6 +635,7 @@ internal class BackupMergeEngine(
         val writer = CompactJsonWriter(OutputStreamWriter(DigestOutputStream(NullOutputStream, digest), Charsets.UTF_8))
         record.file.strictUtf8Reader().use { reader ->
             BackupJsonStream(reader, writer, checkActive = checkActive, mappedFields = BackupMergeIdentity.fields,
+                captureFieldAt = { path -> BackupIdentityShape.captureField(record.type, path) },
                 mapString = { text, fields -> if (root == source && mode == AppBackupRestoreMode.UPDATE_EXISTING) identity.string(record, text, fields) else text },
                 replaceValue = { fields -> "null".takeIf { fields.size == 1 && fields.single() in setOf("id", "updatedAt") } }
             ) { path, _ ->
