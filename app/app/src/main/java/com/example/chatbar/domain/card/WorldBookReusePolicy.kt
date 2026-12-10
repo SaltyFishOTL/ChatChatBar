@@ -6,7 +6,9 @@ object WorldBookReusePolicy {
     fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? {
         val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
         if (sourcePresetKey != null) {
-            existing.firstOrNull { it.sourcePresetKey == sourcePresetKey }?.let { return it }
+            // A declared source identifies the dependency even when it is absent locally.
+            // Name fallback is only for incoming books without a source identity.
+            return existing.firstOrNull { it.sourcePresetKey == sourcePresetKey }
         }
 
         val sourceName = source.name.takeIf { it.isNotBlank() } ?: return null
