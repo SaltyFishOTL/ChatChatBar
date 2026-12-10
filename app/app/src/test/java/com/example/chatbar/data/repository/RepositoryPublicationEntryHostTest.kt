@@ -35,7 +35,7 @@ class RepositoryPublicationEntryHostTest {
     @Before fun setup(){
         app=ChatBarApp()
         ContextWrapper::class.java.getDeclaredMethod("attachBaseContext",Context::class.java)
-            .apply{isAccessible=true}.invoke(app,RuntimeEnvironment.getApplication<Application>())
+            .apply{isAccessible=true}.invoke(app,RuntimeEnvironment.getApplication())
         ChatBarApp::class.java.getDeclaredField("instance").apply{isAccessible=true}.set(null,app)
         app.applicationScope.cancel()
         ChatBarApp::class.java.getDeclaredMethod("initializeDependencies").apply{isAccessible=true}.invoke(app)
