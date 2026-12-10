@@ -7,6 +7,7 @@ import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.data.repository.ChatRepository
 import com.example.chatbar.domain.memory.MemoryHashes
 import com.example.chatbar.domain.chat.SaveSlotPackageStorage
+import com.example.chatbar.domain.rag.ChatMemoryIndexPolicy
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -134,24 +135,37 @@ class BackupDeclaredIdentityEntryHostTest {
             assertEquals(JsonPrimitive(unknownId), backupJson.parseToJsonElement(File(local, "entities/chat_drafts/$id.json").readText()).jsonObject["id"])
         }
     }
-    @Test fun packagedPlayerReferencesAgreeWithTheRestoredHeaderAndCard() = runBlocking {
+    @Test fun packagedPlayerReferencesAgreeWithTheRestoredHeaderAndCard() = packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES)
+    @Test fun packagedBindingsFollowTheExistingCardWhenUpdatedByName() = packagedPlayerReferences(AppBackupRestoreMode.UPDATE_EXISTING)
+    @Test fun packagedCsvReferencesStillFollowTheirActualMessages() = packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES, true)
+
+    private fun packagedPlayerReferences(mode: AppBackupRestoreMode, csv: Boolean = false) = runBlocking {
         val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
+        if (mode == AppBackupRestoreMode.UPDATE_EXISTING) {
+            write(local, "entities/character_cards/local-card.json", backupJson.encodeToString(CharacterCard("local-card", "Synthetic",
+                characters = listOf(CharacterInfo("local-person", "Person")), createdAt = 1, updatedAt = 2)))
+        }
         val reference = PlayerCharacterReference("card", "person")
         val avatar = PlayerAvatar(PlayerAvatarSource.CHARACTER, character = reference)
         val profile = PlayerImageProfile(character = reference, positivePrompt = "synthetic_blue_eyes")
         val slot = SaveSlot(schemaVersion = 8, id = "slot", sessionId = "session", name = "Synthetic", createdAt = 1,
             playerAvatar = avatar, playerImageProfile = profile,
-            packageRef = SaveSlotPackageRef("slot.cbsave", messageCount = 1))
+            packageRef = SaveSlotPackageRef("slot.cbsave", messageCount = if (csv) 2 else 1, ragChunkCount = if (csv) 1 else 0))
         val message = ChatMessage("message", "session", MessageRole.USER, "synthetic", createdAt = 1, updatedAt = 2)
         val packageFile = File(source, "save_slot_packages/slot.cbsave").also { it.parentFile!!.mkdirs() }
         ZipOutputStream(packageFile.outputStream()).use { zip ->
             fun put(name: String, text: String) { zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()); zip.closeEntry() }
             put("manifest.json", backupJson.encodeToString(slot))
-            put("messages.jsonl", backupJson.encodeToString(message) + "\n")
-            put("rag.jsonl", ""); put("voices.jsonl", ""); put("voice_anchors.jsonl", "")
+            put("messages.jsonl", backupJson.encodeToString(message) + "\n" +
+                if (csv) backupJson.encodeToString(message.copy(id = "second", content = "second body")) + "\n" else "")
+            val chunk = VectorChunk("vector", ChunkSourceType.CHAT_MEMORY, "session", messageId = "message", content = "synthetic memory",
+                embedding = listOf(0.25f), metadata = mapOf("messageIds" to "message,second",
+                    ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS to "message,second", "sourceTurnIds" to "turn1,turn2", "free" to "message"), createdAt = 1)
+            put("rag.jsonl", if (csv) backupJson.encodeToString(chunk) + "\n" else "")
+            put("voices.jsonl", ""); put("voice_anchors.jsonl", "")
         }
         write(source, "entities/save_slots/slot.json", backupJson.encodeToString(slot.copy(packageRef = slot.packageRef!!.copy(byteLength = packageFile.length()))))
-        restore(local, source, selectedSession(), AppBackupRestoreMode.ADD_COPIES)
+        restore(local, source, selectedSession(), mode)
         val card = known.decodeFromString<CharacterCard>(File(local, "entities/character_cards").listFiles()!!.single().readText())
         val header = known.decodeFromString<SaveSlot>(File(local, "entities/save_slots").listFiles()!!.single().readText())
         val manifest = ZipFile(File(local, "save_slot_packages/" + header.packageRef!!.fileName)).use { zip ->
@@ -164,6 +178,19 @@ class BackupDeclaredIdentityEntryHostTest {
         assertEquals(header.playerAvatar, manifest.playerAvatar)
         assertEquals(header.playerImageProfile, manifest.playerImageProfile)
         assertEquals("synthetic_blue_eyes", manifest.playerImageProfile?.positivePrompt)
+        if (mode == AppBackupRestoreMode.UPDATE_EXISTING) assertEquals(PlayerCharacterReference("local-card", "local-person"), expected)
+        if (csv) ZipFile(File(local, "save_slot_packages/" + header.packageRef!!.fileName)).use { zip ->
+            val messages = zip.getInputStream(zip.getEntry("messages.jsonl")).bufferedReader().useLines { lines ->
+                lines.filter(String::isNotBlank).map { known.decodeFromString<ChatMessage>(it) }.toList() }
+            val chunk = known.decodeFromString<VectorChunk>(zip.getInputStream(zip.getEntry("rag.jsonl")).bufferedReader().use { it.readText().trim() })
+            assertEquals(2, messages.size)
+            assertEquals(messages.map { it.id }.joinToString(","), chunk.metadata["messageIds"])
+            assertEquals(messages.map { it.id }.joinToString(","), chunk.metadata[ChatMemoryIndexPolicy.ACTION_CHOICE_SOURCE_IDS])
+            assertEquals(messages.first().id, chunk.messageId)
+            assertEquals(header.sessionId, chunk.sourceId)
+            assertEquals("turn1,turn2", chunk.metadata["sourceTurnIds"])
+            assertEquals("message", chunk.metadata["free"])
+        }
         val coldRoot = temporary.newFolder()
         val cold = File(local, "save_slot_packages/" + header.packageRef!!.fileName).inputStream().use {
             SaveSlotPackageStorage(context(coldRoot)).importPackage(it, header.sessionId) { "Cold imported" }.slot
