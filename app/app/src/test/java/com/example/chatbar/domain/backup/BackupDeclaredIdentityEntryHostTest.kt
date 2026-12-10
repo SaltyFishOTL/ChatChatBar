@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.*
 import com.example.chatbar.data.repository.ChatRepository
+import com.example.chatbar.domain.memory.MemoryHashes
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -23,6 +24,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [28], application = Application::class, manifest = Config.NONE)
 class BackupDeclaredIdentityEntryHostTest {
     @get:Rule val temporary = TemporaryFolder(File(System.getProperty("java.io.tmpdir")).canonicalFile)
+    private val known = Json(backupJson) { ignoreUnknownKeys = true }
 
     @Test fun unknownSessionIdCannotDeleteAnUnselectedFormat() = unselectedFormat(true)
     @Test fun normalUnselectedFormatIsRetained() = unselectedFormat(false)
@@ -31,6 +33,99 @@ class BackupDeclaredIdentityEntryHostTest {
     @Test fun normalDraftRemainsReadableInBothModes() {
         draft(AppBackupRestoreMode.UPDATE_EXISTING, false)
         draft(AppBackupRestoreMode.ADD_COPIES, false)
+    }
+    @Test fun unknownNestedReferenceStringsAndMapKeysRemainAuthored() = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder()
+        card(source)
+        val authored = buildJsonObject {
+            put("sessionId", "session"); put("characterCardId", "card"); put("characterId", "person")
+            put("timedWorldInfo", buildJsonObject { put("entry", buildJsonObject { put("entryId", "entry") }) })
+        }
+        val book = WorldBook("book", "Book", entries = listOf(WorldBookEntry("entry", "Entry")))
+        write(source, "entities/world_books/book.json", backupJson.encodeToString(book))
+        val original = ChatSession("session", "card", "Synthetic", extraWorldBookIds = listOf("book"),
+            timedWorldInfo = mapOf("entry" to TimedEffectState("entry", stickyUntil = 3)), createdAt = 1, updatedAt = 2)
+        write(source, "entities/chat_sessions/session.json", JsonObject(backupJson.encodeToJsonElement(original).jsonObject +
+            ("future" to authored)).toString())
+        restore(local, source, selectedSession(), AppBackupRestoreMode.ADD_COPIES)
+        val raw = backupJson.parseToJsonElement(File(local, "entities/chat_sessions").listFiles()!!.single().readText()).jsonObject
+        assertEquals("unknown names and map keys are authored data", authored, raw["future"])
+        val copied = known.decodeFromJsonElement<ChatSession>(raw)
+        val copiedBook = backupJson.decodeFromString<WorldBook>(File(local, "entities/world_books").listFiles()!!.single().readText())
+        val entry = copiedBook.entries.single().id
+        assertNotEquals("session", copied.id); assertNotEquals("card", copied.characterCardId); assertNotEquals("entry", entry)
+        assertEquals(setOf(entry), copied.timedWorldInfo.keys)
+        assertEquals(entry, copied.timedWorldInfo.getValue(entry).entryId)
+    }
+    @Test fun unknownWorldBookCharactersCannotRebindRealCardPeople() = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder()
+        fun personCard(root: File, id: String, people: List<CharacterInfo>) = write(root, "entities/character_cards/$id.json",
+            backupJson.encodeToString(CharacterCard(id, id, characters = people, createdAt = 1, updatedAt = 2)))
+        personCard(local, "retained", listOf(CharacterInfo("local-person", "Actor")))
+        val retained = File(local, "entities/character_cards/retained.json").readBytes()
+        personCard(local, "updated", emptyList())
+        personCard(source, "updated", listOf(CharacterInfo("new-person", "Actor")))
+        fun book(root: File, person: String) {
+            val value = backupJson.encodeToJsonElement(WorldBook("book", "Book")).jsonObject
+            val people = JsonArray(listOf(buildJsonObject { put("id", person); put("name", "Actor") }))
+            write(root, "entities/world_books/book.json", JsonObject(value + ("characters" to people)).toString())
+        }
+        book(local, "local-person"); book(source, "new-person")
+        restore(local, source, AppBackupSelection(characterIds = setOf("updated"), globalOptions = setOf("resources")), AppBackupRestoreMode.UPDATE_EXISTING)
+        assertArrayEquals(retained, File(local, "entities/character_cards/retained.json").readBytes())
+        val updated = backupJson.decodeFromString<CharacterCard>(File(local, "entities/character_cards/updated.json").readText())
+        assertEquals("an unknown book field must not overwrite the person's mapping", "new-person", updated.characters.single().id)
+        val rawBook = backupJson.parseToJsonElement(File(local, "entities/world_books/book.json").readText()).jsonObject
+        assertEquals(JsonPrimitive("new-person"), rawBook["characters"]!!.jsonArray.single().jsonObject["id"])
+    }
+    @Test fun dottedUnknownPlayerPathCannotSuppressTheDeclaredBinding() = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder(); card(source)
+        val reference = PlayerCharacterReference("card", "person")
+        val player = PlayerSetting(updatedAt = 1, playerAvatar = PlayerAvatar(PlayerAvatarSource.CHARACTER, character = reference))
+        val unknown = buildJsonObject { put("characterCardId", "not-imported"); put("characterId", "unrelated") }
+        val fields = linkedMapOf<String, JsonElement>("playerAvatar.character" to unknown)
+        fields.putAll(backupJson.encodeToJsonElement(player).jsonObject)
+        write(source, "entities/player_setting.json", JsonObject(fields).toString())
+        restore(local, source, AppBackupSelection(characterIds = setOf("card"), globalOptions = setOf("player")), AppBackupRestoreMode.ADD_COPIES)
+        val raw = backupJson.parseToJsonElement(File(local, "entities/player_setting.json").readText()).jsonObject
+        assertEquals(unknown, raw["playerAvatar.character"])
+        val copied = known.decodeFromJsonElement<PlayerSetting>(raw)
+        val owner = backupJson.decodeFromString<CharacterCard>(File(local, "entities/character_cards").listFiles()!!.single().readText())
+        assertEquals(PlayerCharacterReference(owner.id, owner.characters.single().id), copied.playerAvatar.character)
+        assertNotEquals(reference, copied.playerAvatar.character)
+    }
+    @Test fun nestedUnknownCoverageSourceCannotRewriteTheRealUnit() = memoryUnknown("sourceId")
+    @Test fun nestedUnknownCoverageTextCannotAddARealUnit() = memoryUnknown("text")
+    @Test fun unknownNodesCannotBecomeMemoryProofNodes() = memoryUnknown("nodes")
+
+    private fun memoryUnknown(kind: String) = runBlocking {
+        val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
+        val leaf = MemoryNode("leaf", "session", MemoryTier.EPISODE, sourceTurnIds = listOf("turn"), content = "body",
+            sourceHash = "leaf-proof", sourceHashes = mapOf("turn" to "evidence"),
+            coverageHash = MemoryHashes.episodeCoverage(listOf("turn"), mapOf("turn" to "evidence"), "body"), createdAt = 1)
+        val units = MemoryHashes.parentCoverageUnits(listOf(leaf))
+        val parent = MemoryNode("parent", "session", MemoryTier.ARC, sourceTurnIds = leaf.sourceTurnIds, childIds = listOf(leaf.id),
+            coverageUnits = units, content = "parent body", sourceHash = MemoryHashes.text("${leaf.id}:${leaf.sourceHash}"),
+            coverageHash = MemoryHashes.parentCoverage(listOf(leaf), units), createdAt = 1)
+        val raw = backupJson.encodeToJsonElement(parent).jsonObject
+        val future = if (kind == "nodes") buildJsonObject {
+            put("nodes", JsonArray(listOf(buildJsonObject { put("id", "unrelated"); put("childIds", JsonArray(listOf(JsonPrimitive("missing")))) })))
+        } else buildJsonObject { put(kind, if (kind == "text") "authored nested text" else "not-a-child") }
+        val extra = if (kind == "nodes") raw + ("future" to future) else raw + ("coverageUnits" to JsonArray(listOf(
+            JsonObject(backupJson.encodeToJsonElement(units.single()).jsonObject + ("future" to future)))))
+        write(source, "entities/memory_nodes/leaf.json", backupJson.encodeToString(leaf))
+        write(source, "entities/memory_nodes/parent.json", JsonObject(extra).toString())
+        restore(local, source, selectedSession(), AppBackupRestoreMode.ADD_COPIES)
+        val nodes = File(local, "entities/memory_nodes").listFiles()!!.map { backupJson.parseToJsonElement(it.readText()).jsonObject }
+        val copiedLeaf = nodes.single { it["tier"] == JsonPrimitive("EPISODE") }
+        val copiedParent = nodes.single { it["tier"] == JsonPrimitive("ARC") }
+        assertEquals("parent body", copiedParent["content"]!!.jsonPrimitive.content)
+        assertEquals(copiedLeaf["id"], copiedParent["coverageUnits"]!!.jsonArray.single().jsonObject["sourceId"])
+        assertEquals(future, if (kind == "nodes") copiedParent["future"] else copiedParent["coverageUnits"]!!.jsonArray.single().jsonObject["future"])
+        val decodedLeaf = known.decodeFromJsonElement<MemoryNode>(copiedLeaf)
+        val decodedParent = known.decodeFromJsonElement<MemoryNode>(copiedParent)
+        assertEquals(MemoryHashes.parentCoverage(listOf(decodedLeaf), decodedParent.coverageUnits), decodedParent.coverageHash)
+        assertEquals(listOf("turn"), decodedParent.sourceTurnIds)
     }
     @Test fun unknownDisplayTitleCannotSelectAnUnrelatedFormatForReplacement() = runBlocking {
         val local = temporary.newFolder()
