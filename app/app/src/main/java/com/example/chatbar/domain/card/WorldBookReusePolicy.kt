@@ -42,9 +42,16 @@ object WorldBookReusePolicy {
             matches.firstOrNull { it.id == source.id &&
                 (source.sourcePresetVersion == null || it.sourcePresetVersion == source.sourcePresetVersion)
             }?.let { return it }
+            // A version fallback may not consume another request's declared
+            // local identity, even when that request appears later in the package.
+            val unclaimed = matches.filterNot { local ->
+                requested.any { request -> request.id == local.id &&
+                    (request.sourcePresetVersion == null || request.sourcePresetVersion == local.sourcePresetVersion)
+                }
+            }
             val version = source.sourcePresetVersion ?: return null
             if (requested.count { it.sourcePresetVersion == version } > 1) return null
-            return matches.singleOrNull { it.sourcePresetVersion == version }
+            return unclaimed.singleOrNull { it.sourcePresetVersion == version }
         }
 
         val sourceName = source.name.takeIf { it.isNotBlank() } ?: return null
