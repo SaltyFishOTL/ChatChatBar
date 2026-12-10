@@ -269,6 +269,13 @@ class BackupExportCatalog internal constructor(
                         } == true
                 }
         }.mapTo(hashSetOf()) { it.relative }
+        // These settings belong to a draft, not arbitrary same-named extension fields.
+        fun isStudioDraftField(record: BackupExportRecord, fields: List<String>, field: String): Boolean =
+            when (record.type) {
+                "novelai_studio_draft" -> fields == listOf(field)
+                "novelai_studio_history_undo" -> fields == listOf("draft", field)
+                else -> false
+            }
         val replacements: (BackupExportRecord, List<String>) -> String? = { record, fields ->
             when {
                 fields == PLAYER_AVATAR_PATH && record.relative in omittedInactiveAvatars -> "null"
@@ -284,11 +291,11 @@ class BackupExportCatalog internal constructor(
                     fields.size == 1 && fields.single() in setOf("images", "generatedImageMetadata") -> "[]"
                 record.type == "moment_posts" && !selection.momentsImages &&
                     fields.size == 1 && fields.single() in setOf("imagePath", "generatedImageMetadata", "imageVersions") -> if (fields.single() == "imageVersions") "[]" else "null"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "importedCharacterCardId" &&
+                isStudioDraftField(record, fields, "importedCharacterCardId") &&
                     record.strings(fields.joinToString(".")).any { it !in selection.characterIds } -> "null"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "followDefaultNovelAiImageModel" &&
+                isStudioDraftField(record, fields, "followDefaultNovelAiImageModel") &&
                     "novelAiImageModel" !in settingsFields -> "false"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "aiDesignModelId" &&
+                isStudioDraftField(record, fields, "aiDesignModelId") &&
                     "defaultModelId" !in settingsFields && record.string(fields.joinToString(".")) == null ->
                     sourceSettings?.string("defaultModelId")?.let { backupJson.encodeToString(it) }
                 else -> null
