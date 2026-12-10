@@ -58,6 +58,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -192,7 +193,7 @@ fun ChatScreen(
     val isArchived by viewModel.isArchived.collectAsState()
     val relinkCards by viewModel.relinkCharacterCards.collectAsState(initial = emptyList())
     var searchOpen by remember(sessionId) { mutableStateOf(false) }
-    var searchTarget by remember(sessionId) { mutableStateOf(initialMessageId) }
+    var searchTarget by rememberSaveable(sessionId, initialMessageId) { mutableStateOf(initialMessageId) }
     var searchJumpSerial by remember(sessionId) { mutableStateOf(0) }
     var relinkOpen by remember(sessionId) { mutableStateOf(false) }
     var relinkSelectedId by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -1025,6 +1026,7 @@ fun ChatScreen(
             }
             if (location == com.example.chatbar.domain.chat.ChatSearchLocation.FOUND) {
                 commitViewport()
+                searchTarget = null
             } else {
                 val restored = try {
                     viewModel.restoreMessageWindowAfterSearch(searchFallbackPosition?.anchorMessageId)
@@ -1035,7 +1037,10 @@ fun ChatScreen(
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     false
                 }
-                if (restored) commitViewport()
+                if (restored) {
+                    commitViewport()
+                    searchTarget = null
+                }
                 val message = failureMessage ?: when (location) {
                     com.example.chatbar.domain.chat.ChatSearchLocation.MISSING -> "该消息已删除或无法定位，请重新查找"
                     else -> "消息布局尚未就绪，请重新定位"
