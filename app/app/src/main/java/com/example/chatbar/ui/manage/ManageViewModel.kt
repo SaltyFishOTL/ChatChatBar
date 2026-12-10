@@ -526,11 +526,11 @@ class ManageViewModel : ViewModel() {
                 val characterRefs = characterRepository.getAll().filter { id in it.worldBookIds }.map { it.name }
                 val sessionRefs = ChatBarApp.instance.chatRepository.getAllSessions().filter { id in it.extraWorldBookIds }.map { it.title }
                 if (characterRefs.isNotEmpty() || sessionRefs.isNotEmpty()) {
-                buildString {
-                    append("世界书仍被引用，请先解绑。")
-                    if (characterRefs.isNotEmpty()) append(" 角色：${characterRefs.take(3).joinToString("、")}")
-                    if (sessionRefs.isNotEmpty()) append(" 会话：${sessionRefs.take(3).joinToString("、")}")
-                }
+                    buildString {
+                        append("世界书仍被引用，请先解绑。")
+                        if (characterRefs.isNotEmpty()) append(" 角色：${characterRefs.take(3).joinToString("、")}")
+                        if (sessionRefs.isNotEmpty()) append(" 会话：${sessionRefs.take(3).joinToString("、")}")
+                    }
                 } else {
                     worldBookRepository.delete(id)
                     null
