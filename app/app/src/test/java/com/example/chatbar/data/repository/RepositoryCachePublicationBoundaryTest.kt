@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.encoding.Decoder
@@ -85,7 +86,8 @@ class RepositoryCachePublicationBoundaryTest {
         val broken="{ synthetic unreadable other book }".toByteArray();file.writeBytes(broken)
         try {
             val error=runCatching{f.books.save(f.book.copy(name="After"))}.exceptionOrNull()
-            assertTrue(error is IOException)
+            assertNull("Committed write must not become a write failure", error)
+            assertFalse(f.books.refreshWarning.first().isNullOrBlank())
             assertEquals(setOf("w","other"),f.books.getAll().map{it.id}.toSet())
             assertEquals("After",f.books.getAll().single{it.id=="w"}.name)
             assertArrayEquals(broken,file.readBytes())
@@ -99,7 +101,8 @@ class RepositoryCachePublicationBoundaryTest {
         val broken="{ synthetic unreadable other card }".toByteArray();file.writeBytes(broken)
         try {
             val error=runCatching{f.cards.update(f.card.copy(name="After"))}.exceptionOrNull()
-            assertTrue(error is IOException)
+            assertNull("Committed write must not become a write failure", error)
+            assertFalse(f.cards.refreshWarning.first().isNullOrBlank())
             assertEquals(setOf("c","other"),f.cards.getAll().map{it.id}.toSet())
             val saved=f.cards.getAll().single{it.id=="c"}
             assertEquals("After",saved.name);assertEquals("Retain greeting",saved.greeting)

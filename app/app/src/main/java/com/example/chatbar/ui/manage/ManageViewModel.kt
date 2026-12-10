@@ -35,6 +35,7 @@ import com.example.chatbar.domain.chat.SessionDisplayTitlePolicy
 import com.example.chatbar.domain.chat.StreamingChatService
 import com.example.chatbar.domain.rag.EmbeddingService
 import java.io.File
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -97,6 +98,11 @@ class ManageViewModel : ViewModel() {
     private val modelResolver = ChatBarApp.instance.effectiveModelResolver
     private val novelAiCredentials = ChatBarApp.instance.novelAiCredentialStore
     private val fishAudioCredentials = ChatBarApp.instance.fishAudioCredentialStore
+    val repositoryRefreshWarnings: StateFlow<List<String>> = combine(
+        characterRepository.refreshWarning, worldBookRepository.refreshWarning
+    ) { character, worldBook -> listOfNotNull(character, worldBook) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     // 数据流绑定到 Compose State
     val characterCards: StateFlow<List<CharacterCard>> = characterRepository.characters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

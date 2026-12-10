@@ -396,18 +396,17 @@ class JsonFileStorage(private val context: Context) {
     internal suspend fun <T : Any> saveEntityWithPublication(
         entityType: String, id: String, entity: T, serializer: KSerializer<T>,
         onPublished: ((T) -> Unit)? = null
-    ) {
+    ) = withContext(Dispatchers.IO) {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
         val planned = if (onPublished == null) entity else freezeForPublication(entity, serializer)
         mutateEntities(entityType) {
-            withContext(Dispatchers.IO) {
-                val caller = currentCoroutineContext()
-                caller.ensureActive()
-                val file = entityFile(entityType, id)
-                writeJsonFile(file, planned, serializer,
-                    checkActive = { caller.ensureActive() }, onPublished = onPublished)
-                val flow = getCacheFlow<T>(entityType)
-                flow.value = flow.value + (id to planned)
-            }
+            caller.ensureActive()
+            val file = entityFile(entityType, id)
+            writeJsonFile(file, planned, serializer,
+                checkActive = { caller.ensureActive() }, onPublished = onPublished)
+            val flow = getCacheFlow<T>(entityType)
+            flow.value = flow.value + (id to planned)
         }
     }
 

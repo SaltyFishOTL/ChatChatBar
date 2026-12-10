@@ -15,6 +15,7 @@ class CharacterRepository(private val storage: JsonFileStorage) {
 
     private val projection = PublishedEntityCache<CharacterCard>(compareByDescending { it.updatedAt }) { it.id }
     val characters: Flow<List<CharacterCard>> = projection.values
+    val refreshWarning: Flow<String?> = projection.refreshWarning
     internal val cachedCharacters: List<CharacterCard> get() = projection.current
 
     private var initialized = false
@@ -30,6 +31,12 @@ class CharacterRepository(private val storage: JsonFileStorage) {
         projection.reload { requireComplete -> storage.loadAll(ENTITY_TYPE, CharacterCard.serializer(), requireComplete = requireComplete) }
     }
 
+    private suspend fun refreshAfterCommit() {
+        projection.reloadAfterCommit("角色卡变更已保存，但列表刷新失败") { requireComplete ->
+            storage.loadAll(ENTITY_TYPE, CharacterCard.serializer(), requireComplete = requireComplete)
+        }
+    }
+
     suspend fun getAll(): List<CharacterCard> {
         initialize()
         return projection.current
@@ -41,7 +48,7 @@ class CharacterRepository(private val storage: JsonFileStorage) {
 
     suspend fun save(card: CharacterCard) {
         storage.saveEntityWithPublication(ENTITY_TYPE, card.id, card, CharacterCard.serializer(), projection::published)
-        refreshCache()
+        refreshAfterCommit()
     }
 
     suspend fun update(card: CharacterCard) {

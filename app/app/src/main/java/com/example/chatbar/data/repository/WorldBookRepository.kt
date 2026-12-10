@@ -12,6 +12,7 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
 
     private val projection = PublishedEntityCache<WorldBook>(compareBy { it.name }) { it.id }
     val worldBooks: Flow<List<WorldBook>> = projection.values
+    val refreshWarning: Flow<String?> = projection.refreshWarning
 
     private var initialized = false
 
@@ -25,6 +26,12 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
         projection.reload { requireComplete -> storage.loadAll(ENTITY_TYPE, WorldBook.serializer(), requireComplete = requireComplete) }
     }
 
+    private suspend fun refreshAfterCommit() {
+        projection.reloadAfterCommit("世界书变更已保存，但列表刷新失败") { requireComplete ->
+            storage.loadAll(ENTITY_TYPE, WorldBook.serializer(), requireComplete = requireComplete)
+        }
+    }
+
     suspend fun getAll(): List<WorldBook> {
         initialize()
         return projection.current
@@ -36,11 +43,11 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
 
     suspend fun save(book: WorldBook) {
         storage.saveEntityWithPublication(ENTITY_TYPE, book.id, book.copy(updatedAt = System.currentTimeMillis()), WorldBook.serializer(), projection::published)
-        refreshCache()
+        refreshAfterCommit()
     }
 
     suspend fun delete(id: String) {
         storage.deleteEntityWithPublication<WorldBook>(ENTITY_TYPE, id, requireSuccess = true, onRemoved = { projection.removed(id) })
-        refreshCache()
+        refreshAfterCommit()
     }
 }

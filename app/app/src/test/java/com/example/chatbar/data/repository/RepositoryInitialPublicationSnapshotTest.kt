@@ -34,7 +34,8 @@ class RepositoryInitialPublicationSnapshotTest {
         try {
             assertNotNull("Actual file was committed before the controlled read failure", published)
             assertEquals("Initial publication is a real last-good snapshot too", listOf("Committed"), repo.worldBooks.first().map { it.name })
-            assertTrue("Incomplete reread must be reported", outcome.exceptionOrNull() is IOException)
+            assertTrue("Committed write must finish successfully", outcome.isSuccess)
+            assertFalse("Incomplete reread must be reported separately", repo.refreshWarning.first().isNullOrBlank())
         } finally { published?.let { file.writeBytes(it) } }
         assertEquals(listOf("Committed"), repo.getAll().map { it.name })
         assertArrayEquals(published, file.readBytes())
@@ -58,7 +59,8 @@ class RepositoryInitialPublicationSnapshotTest {
         try {
             assertNotNull(published)
             assertEquals("First-save callback must not be erased by permissive initialization", listOf("Committed"), repo.characters.first().map { it.name })
-            assertTrue(outcome.exceptionOrNull() is IOException)
+            assertTrue(outcome.isSuccess)
+            assertFalse(repo.refreshWarning.first().isNullOrBlank())
         } finally { published?.let { file.writeBytes(it) } }
         assertEquals(listOf("Committed"), repo.getAll().map { it.name })
         assertArrayEquals(published, file.readBytes())
