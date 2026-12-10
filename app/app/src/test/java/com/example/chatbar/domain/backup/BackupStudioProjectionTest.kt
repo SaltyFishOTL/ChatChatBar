@@ -211,6 +211,21 @@ class BackupStudioProjectionTest {
         }
     }
 
+    @Test fun cancellationWhileStreamingUnknownSettingValuePropagatesWithoutEditingSource() {
+        val root = temporary.newFolder()
+        val raw = buildJsonObject { put("future", buildJsonObject { put("aiDesignModelId", "x".repeat(32769)) }) }
+        val source = write(root, "entities/novelai_studio_draft.json", raw.toString())
+        val before = source.readBytes()
+        val cancellation = java.util.concurrent.CancellationException("synthetic cancellation")
+        var checks = 0
+        val thrown = assertThrows(java.util.concurrent.CancellationException::class.java) {
+            BackupExportCatalog.read(root) { if (++checks == 2) throw cancellation }
+        }
+        assertSame(cancellation, thrown)
+        assertEquals(2, checks)
+        assertArrayEquals(before, source.readBytes())
+    }
+
     private fun draft() = NovelAiStudioDraft(stylePrompt = "synthetic style", basePrompt = "synthetic base",
         negativePrompt = "synthetic negative", importedCharacterCardId = "card", aiDesignModelId = "explicit-design",
         followDefaultNovelAiImageModel = true, updatedAt = 1)
