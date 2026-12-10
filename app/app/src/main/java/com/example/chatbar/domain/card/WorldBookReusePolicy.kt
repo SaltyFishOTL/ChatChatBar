@@ -15,7 +15,14 @@ object WorldBookReusePolicy {
     internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> {
         val explicit = books.distinctBy { source ->
             val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-            Triple(key, source.sourcePresetVersion.takeIf { key != null }, source.id)
+            // These fields are normalized/recreated by import. Every other
+            // payload difference remains an independent explicit dependency.
+            source.copy(
+                name = NamePolicy.normalize(source.name),
+                sourcePresetKey = key,
+                sourcePresetVersion = source.sourcePresetVersion.takeIf { key != null },
+                createdAt = 0, updatedAt = 0
+            )
         }
         val fallback = embedded?.takeUnless { source ->
             val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
@@ -38,10 +45,16 @@ object WorldBookReusePolicy {
     ): List<WorldBook?> {
         val original = existing.toList()
         val selected = arrayOfNulls<WorldBook>(sources.size)
-        sources.forEachIndexed { index, source ->
-            selected[index] = declaredIdentity(source, original)
-        }
-        val taken = selected.mapNotNull { it?.id }.toMutableSet()
+        val proposed = sources.map { declaredIdentity(it, original) }
+        val taken = mutableSetOf<String>()
+        proposed.indices.filter { proposed[it] != null }.groupBy { proposed[it]!!.id }
+            .forEach { (id, claimants) ->
+                // Even a contested identity is unavailable to weaker fallback.
+                taken += id
+                val specific = claimants.filter { sources[it].sourcePresetVersion != null }
+                val owner = (if (specific.isNotEmpty()) specific else claimants).singleOrNull()
+                if (owner != null) selected[owner] = proposed[owner]
+            }
         sources.forEachIndexed { index, source ->
             if (selected[index] == null && source.declaredKey() != null) {
                 selected[index] = declaredFallback(source, original, sources, taken)
