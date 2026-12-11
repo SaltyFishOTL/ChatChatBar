@@ -108,7 +108,8 @@ class DeletionCoordinator(
         // The draft service's raw files parameter remains absolute-path only.
         val paths = task.filePaths.mapNotNull(storage::canonicalMediaPath).toSet()
         return task.copy(draftRetirementId = draftAssets.prepareRetirement(
-            files = paths, originKey = retirementOrigin(task)))
+            // This parent task must remain pending on a physical cleanup failure.
+            files = paths, requireFileDeletion = true, originKey = retirementOrigin(task)))
     }
 
     private suspend fun complete(task: PendingDeletion): Boolean {
