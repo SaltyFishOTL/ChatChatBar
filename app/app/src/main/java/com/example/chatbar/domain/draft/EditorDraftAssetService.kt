@@ -102,7 +102,10 @@ class EditorDraftAssetService(private val context: Context) {
                     }
                     val references = draft.draftAssetPaths + draft.pendingDeletedAssets +
                         draft.characterPayload?.let(::ownedAssetPaths).orEmpty() + listOfNotNull(modalImage)
-                    references.mapNotNullTo(this) { namespace(File(it).canonicalFile.toPath()) }
+                    references.mapNotNullTo(this) { reference ->
+                        val canonical = BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, reference)
+                        namespace(File(canonical ?: reference).canonicalFile.toPath())
+                    }
                 }
             }
             val removed = files.filterTo(mutableSetOf()) { file ->
