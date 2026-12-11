@@ -86,7 +86,9 @@ internal class BackupJsonStream(
                     whitespace()
                     expect(':')
                     if (field != null) ancestors.add(field)
-                    val resourceRecord = if (!suppressEffects && resourceKey && validationSkeleton) java.io.StringWriter() else null
+                    // Inline archive records belong to root media maps. A dynamic
+                // key with the same name inside another map is not a new collection.
+                val resourceRecord = if (!suppressEffects && depth == 1 && resourceKey && validationSkeleton) java.io.StringWriter() else null
                     val currentOutput = output
                     if (resourceRecord != null) output = resourceRecord
                     val valueObserver = if (suppressEffects) null else observeValue(ancestors + key)
