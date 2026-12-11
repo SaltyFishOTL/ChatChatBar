@@ -303,6 +303,7 @@ class EditorDraftAssetService(
         val files = request.files.associateBy { admitted(it.path) }
         val cleared = mutableSetOf<Path>()
         val removed = mutableSetOf<String>()
+        var retryNeeded = false
         fun protected(path: Path) = root.resolve(root.relativize(path).getName(0)) in protectedDirectories
         fun emptyDirectory(path: Path): Boolean = try { Files.deleteIfExists(path); true }
             catch (_: DirectoryNotEmptyException) { false }
@@ -334,6 +335,7 @@ class EditorDraftAssetService(
                             Files.deleteIfExists(path); true
                         } else emptyDirectory(path)
                         if (deleted) removed.addAll(directory.originals)
+                        else if (directory.originals.isNotEmpty()) retryNeeded = true
                     }
                     cleared.add(path)
                 } else {
@@ -342,13 +344,13 @@ class EditorDraftAssetService(
                     if (fileVersion(path) != file.version) return@deleteUnreferencedRegisteredMedia
                     val deleted = if (request.requireFileDeletion) { Files.deleteIfExists(path); true }
                         else path.toFile().let { it.delete() || !it.exists() }
-                    check(deleted) { "草稿资源文件无法删除" }
-                    removed.addAll(file.originals)
+                    if (deleted) removed.addAll(file.originals)
+                    else retryNeeded = true
                 }
                 prune(path)
             }
         }
-        storage.deleteUncachedIfUnchanged(retirementType, request.id, request, DraftAssetRetirement.serializer())
+        if (!retryNeeded) storage.deleteUncachedIfUnchanged(retirementType, request.id, request, DraftAssetRetirement.serializer())
         return removed
     }
 
