@@ -17,6 +17,7 @@ import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.descriptors.PolymorphicKind
 import kotlinx.serialization.encoding.CompositeDecoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.decodeFromStream
 
 /** A syntactically valid, unreadable owner cannot prove that its media is orphaned. */
@@ -31,8 +32,13 @@ internal object MediaOwnerSchemaCheck {
             descriptor = when (descriptor.kind) {
                 StructureKind.MAP -> descriptor.getElementDescriptor(1)
                 StructureKind.CLASS, StructureKind.OBJECT -> {
-                    val index = descriptor.getElementIndex(field)
-                    if (index == CompositeDecoder.UNKNOWN_NAME) return false
+                    val primary = descriptor.getElementIndex(field)
+                    val index = if (primary != CompositeDecoder.UNKNOWN_NAME) primary else {
+                        (0 until descriptor.elementsCount).firstOrNull { candidate ->
+                            descriptor.getElementAnnotations(candidate).filterIsInstance<JsonNames>()
+                                .any { field in it.names }
+                        } ?: return false
+                    }
                     descriptor.getElementDescriptor(index)
                 }
                 // Let the actual polymorphic serializer decide its discriminator.
