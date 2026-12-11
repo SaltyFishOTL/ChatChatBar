@@ -56,3 +56,5 @@ BackupExportSelectionTest covers dependencies, three global defaults and indepen
 Manual acceptance: doc/app_backup_manual_acceptance.md.
 
 - Functional alignment media: chatBackgroundImages arrays are registered image references. Copy/merge remaps characterParticipation (and legacy desktopCharacterParticipation) cardId into character_cards and disabled/automatically-paused person ID sets into characters; never remap unrelated cardId fields or extension payloads.
+
+- Draft-asset retirement control rows `.draft_asset_retirements` and `.draft_asset_retirement_root` are device-local, unregistered derived cleanup state, not portable authored entities. Their unreferenced random resource-root marker is not a requested media resource. Restoring/replacing the resource root invalidates old retirement authority; normal referenced draft assets and editable drafts retain their existing archive behavior.

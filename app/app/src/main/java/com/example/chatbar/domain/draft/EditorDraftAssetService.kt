@@ -19,6 +19,7 @@ import java.nio.file.FileVisitResult
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.Path
 import java.util.UUID
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -89,130 +90,267 @@ class EditorDraftAssetService(
         }
     }
 
+    private val retirementMutex = kotlinx.coroutines.sync.Mutex()
+
+    // These device-local control rows are deliberately not archive entities. Restoring
+    // content must not restore an old device's authority to delete that content.
+    private val retirementType = ".draft_asset_retirements"
+    private val retirementRootType = ".draft_asset_retirement_root"
+
+    private fun checkedRoot(): Path {
+        val root = context.filesDir.canonicalFile.toPath().resolve("draft_assets")
+        check(draftRoot().canonicalFile.toPath() == root && Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+            "草稿资源根目录无效"
+        }
+        return root
+    }
+
+    private fun deletionPath(value: String, root: Path): Path? {
+        val original = File(value)
+        val visible = original.absoluteFile.toPath().normalize()
+        val visibleRoot = draftRoot().absoluteFile.toPath().normalize()
+        val expected = when {
+            visible.startsWith(root) -> visible
+            visible.startsWith(visibleRoot) -> root.resolve(visibleRoot.relativize(visible))
+            else -> return null
+        }
+        return expected.takeIf {
+            it != root && original.canonicalFile.toPath() == it && it.toFile().canonicalFile.toPath() == it
+        }
+    }
+
+    private fun sessionDirectory(session: String, root: Path): Path = root.resolve(safeName(session)).also {
+        check(it.parent == root && it.toFile().canonicalFile.toPath() == it) { "草稿资源目录无效" }
+    }
+
+    private fun parents(path: Path, root: Path): List<Path> = generateSequence(path.parent) { it.parent }
+        .takeWhile { it != root && it.startsWith(root) }.toList()
+
+    private suspend fun retirementRoot(root: Path): DraftRetirementRoot {
+        val previous = storage.loadEntity(retirementRootType, "root", DraftRetirementRoot.serializer(), requireReadable = true)
+        if (previous != null) {
+            val marker = root.resolve(previous.marker)
+            check(marker.parent == root && previous.marker.startsWith(".retirement-")) { "草稿回收标记无效" }
+            if (Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS) && marker.toFile().canonicalFile.toPath() == marker &&
+                marker.toFile().readText() == previous.epoch) return previous
+        }
+        val next = DraftRetirementRoot(".retirement-${UUID.randomUUID()}", UUID.randomUUID().toString())
+        // CREATE_NEW does not overwrite a user file, even at this randomly chosen name.
+        Files.write(root.resolve(next.marker), next.epoch.toByteArray(Charsets.UTF_8), java.nio.file.StandardOpenOption.CREATE_NEW)
+        storage.saveEntity(retirementRootType, "root", next, DraftRetirementRoot.serializer())
+        return next
+    }
+
+    private fun fileVersion(path: Path): DraftRetirementVersion? {
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: java.nio.file.NoSuchFileException) { return null }
+        check(attributes.isRegularFile && path.toFile().canonicalFile.toPath() == path) { "草稿资源文件已变化" }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        path.toFile().inputStream().buffered().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val after = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        check(after.isRegularFile && attributes.size() == after.size() &&
+            attributes.lastModifiedTime() == after.lastModifiedTime() && attributes.fileKey() == after.fileKey()) {
+            "草稿资源文件已变化"
+        }
+        return DraftRetirementVersion(after.size(), after.lastModifiedTime().toMillis(),
+            digest.digest().joinToString("") { "%02x".format(it) }, after.fileKey()?.toString())
+    }
+
+    /** Freeze and persist a retry before deleting its draft/card owner. No content is deleted here. */
+    internal suspend fun prepareRetirement(
+        sessions: List<String> = emptyList(), files: Set<String> = emptySet(),
+        requireFileDeletion: Boolean = false, originKey: String? = null, discardedDraft: EditorDraft? = null,
+    ): String = withContext(Dispatchers.IO) {
+        LocalDataMaintenance.access {
+            retirementMutex.withLock {
+                prepareRetirementLocked(sessions, files, requireFileDeletion, originKey, discardedDraft).id
+            }
+        }
+    }
+
+    private suspend fun prepareRetirementLocked(
+        sessions: List<String>, files: Set<String>, requireFileDeletion: Boolean,
+        originKey: String?, discardedDraft: EditorDraft?,
+    ): DraftAssetRetirement {
+        val root = checkedRoot()
+        val identity = retirementRoot(root)
+        val marker = root.resolve(identity.marker)
+        val explicit = files.mapNotNull { value -> deletionPath(value, root)?.let { it to value } }
+            .filter { it.first != marker }.groupBy({ it.first }, { it.second })
+        val directories = linkedSetOf<Path>()
+        val prunable = linkedSetOf<Path>()
+        val candidates = linkedSetOf<Path>()
+        fun include(path: Path) { candidates.add(path); directories.addAll(parents(path, root)) }
+        for (path in explicit.keys) {
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                directories.add(path); directories.addAll(parents(path, root))
+            } else include(path)
+        }
+        for (directory in sessions.distinct().map { sessionDirectory(it, root) }) {
+            if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) continue
+            Files.walkFileTree(directory, object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    check(dir.toFile().canonicalFile.toPath() == dir) { "草稿资源目录已变化" }
+                    directories.add(dir); prunable.add(dir)
+                    return FileVisitResult.CONTINUE
+                }
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (!attrs.isSymbolicLink) include(file)
+                    return FileVisitResult.CONTINUE
+                }
+            })
+        }
+        val request = DraftAssetRetirement(
+            id = UUID.randomUUID().toString(), epoch = identity.epoch,
+            files = candidates.map { DraftRetirementFile(it.toString(), explicit[it].orEmpty(), fileVersion(it)) },
+            directories = directories.sortedBy { it.nameCount }.map {
+                DraftRetirementDirectory(it.toString(), explicit[it].orEmpty(), it in prunable,
+                    if (Files.exists(it, LinkOption.NOFOLLOW_LINKS)) Files.readAttributes(it, BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS).fileKey()?.toString() else null)
+            },
+            requireFileDeletion = requireFileDeletion, originKey = originKey,
+            discardedDraftId = discardedDraft?.id,
+            discardedDraftFingerprint = discardedDraft?.let(::draftFingerprint),
+        )
+        storage.saveEntity(retirementType, request.id, request, DraftAssetRetirement.serializer())
+        return request
+    }
+
+    private fun draftFingerprint(draft: EditorDraft): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(storage.json.encodeToString(EditorDraft.serializer(), draft).toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    internal suspend fun cancelRetirement(id: String) = retirementMutex.withLock {
+        storage.deleteEntity<DraftAssetRetirement>(retirementType, id, requireSuccess = true)
+    }
+
+    internal suspend fun completeRetirement(id: String, remainingDrafts: List<EditorDraft>, originKey: String? = null): Set<String> =
+        withContext(Dispatchers.IO) {
+            LocalDataMaintenance.access {
+                retirementMutex.withLock {
+                    val request = storage.loadEntity(retirementType, id, DraftAssetRetirement.serializer(), requireReadable = true)
+                        ?: return@withLock emptySet()
+                    check(request.originKey == originKey) { "草稿回收请求不匹配" }
+                    completeRetirementLocked(request, remainingDrafts)
+                }
+            }
+        }
+
+    internal suspend fun resumeRetirements(remainingDrafts: List<EditorDraft>) = withContext(Dispatchers.IO) {
+        LocalDataMaintenance.access {
+            retirementMutex.withLock {
+                storage.loadAll(retirementType, DraftAssetRetirement.serializer(), requireComplete = true).sortedBy { it.createdAt }.forEach { request ->
+                    // Card requests are driven only by their conditional pending deletion.
+                    if (request.originKey != null) return@forEach
+                    if (remainingDrafts.any { it.id == request.discardedDraftId && draftFingerprint(it) == request.discardedDraftFingerprint }) {
+                        return@forEach
+                    }
+                    try { completeRetirementLocked(request, remainingDrafts) }
+                    catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                    catch (error: Exception) { android.util.Log.e("EditorDraftAssetService", "草稿资源回收等待重试", error) }
+                }
+            }
+        }
+    }
+
     suspend fun deleteUnreferencedDraftAssets(
-        remainingDrafts: List<EditorDraft>,
-        sessions: List<String> = emptyList(),
-        files: Set<String> = emptySet(),
+        remainingDrafts: List<EditorDraft>, sessions: List<String> = emptyList(), files: Set<String> = emptySet(),
         requireFileDeletion: Boolean = false,
     ): Set<String> = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
-            val visibleRoot = draftRoot().absoluteFile.toPath().normalize()
-            // Trust the platform filesDir identity, not a redirected draft_assets root.
-            val root = context.filesDir.canonicalFile.toPath().resolve("draft_assets")
-            check(draftRoot().canonicalFile.toPath() == root && Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
-                "草稿资源根目录无效"
+            retirementMutex.withLock {
+                val request = prepareRetirementLocked(sessions, files, requireFileDeletion, null, null)
+                completeRetirementLocked(request, remainingDrafts)
             }
-            fun sessionDirectory(session: String): Path = root.resolve(safeName(session)).also {
-                check(it.parent == root && it.toFile().canonicalFile.toPath() == it) { "草稿资源目录无效" }
-            }
-            fun deletionPath(value: String): Path? {
-                val original = File(value)
-                val visible = original.absoluteFile.toPath().normalize()
-                // The platform may alias filesDir itself. That does not authorize
-                // redirects within draft_assets or from one session into another.
-                val expected = when {
-                    visible.startsWith(root) -> visible
-                    visible.startsWith(visibleRoot) -> root.resolve(visibleRoot.relativize(visible))
-                    else -> return null
-                }
-                return expected.takeIf {
-                    original.canonicalFile.toPath() == it && it.toFile().canonicalFile.toPath() == it
-                }
-            }
-            fun namespace(path: Path): Path? = path.takeIf { it != root && it.startsWith(root) }
-                ?.let { root.resolve(root.relativize(it).getName(0)) }
-            val protectedDirectories = buildSet {
-                for (draft in remainingDrafts) {
-                    add(sessionDirectory(draft.draftSessionId))
-                    val modalImage = draft.openModalState?.takeIf { draft.entityType == EditorDraftType.CHARACTER_CARD }?.let {
-                        modalJson.decodeFromString(CharacterOpenModalState.serializer(), it).character?.appearanceImage
-                    }
-                    val references = draft.draftAssetPaths + draft.pendingDeletedAssets +
-                        draft.characterPayload?.let(::ownedAssetPaths).orEmpty() + listOfNotNull(modalImage)
-                    references.mapNotNullTo(this) { namespace(File(it).canonicalFile.toPath()) }
-                }
-            }
-            val explicit = files.mapNotNull { file -> deletionPath(file)?.let { it to file } }
-                .groupBy({ it.first }, { it.second })
-                .filterKeys { path -> namespace(path)?.let { it !in protectedDirectories } == true }
-            val directories = linkedSetOf<Path>()
-            val prunable = linkedSetOf<Path>()
-            val fileCandidates = linkedSetOf<Path>()
-            fun parents(path: Path): List<Path> = generateSequence(path.parent) { it.parent }
-                .takeWhile { it != root && it.startsWith(root) }.toList()
-            fun includeFile(path: Path) {
-                fileCandidates.add(path)
-                directories.addAll(parents(path))
-            }
-            for (path in explicit.keys) {
-                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                    directories.add(path)
-                    directories.addAll(parents(path))
-                } else includeFile(path)
-            }
-            for (directory in sessions.distinct().map(::sessionDirectory)) {
-                if (directory in protectedDirectories || Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) continue
-                // Collect only this requested namespace. Never follow links into another directory.
-                Files.walkFileTree(directory, object : SimpleFileVisitor<Path>() {
-                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        check(dir.toFile().canonicalFile.toPath() == dir) { "草稿资源目录已变化" }
-                        directories.add(dir)
-                        prunable.add(dir)
-                        return FileVisitResult.CONTINUE
-                    }
-                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (!attrs.isSymbolicLink) includeFile(file)
-                        return FileVisitResult.CONTINUE
-                    }
-                })
-            }
-            val removed = mutableSetOf<String>()
-            val clearedDirectories = mutableSetOf<Path>()
-            fun checkPath(path: Path) {
-                check(path.toFile().canonicalFile.toPath() == path) { "草稿资源路径已变化" }
-            }
-            fun deleteEmptyDirectory(path: Path) {
-                checkPath(path)
-                try {
-                    Files.deleteIfExists(path)
-                } catch (_: DirectoryNotEmptyException) {
-                    // A retained or newly created file still owns this directory.
-                }
-            }
-            fun pruneParents(path: Path) {
-                for (parent in parents(path)) {
-                    if (parent !in prunable || parent !in clearedDirectories) break
-                    deleteEmptyDirectory(parent)
-                }
-            }
-            // Directory sentinels precede their descendants. A declared directory reference
-            // therefore protects its whole subtree, while an owned file keeps its parents nonempty.
-            val candidates = linkedSetOf<String>().apply {
-                directories.sortedBy { it.nameCount }.forEach { add(it.toString()) }
-                fileCandidates.forEach { add(it.toString()) }
-            }
-            storage.deleteUnreferencedRegisteredMedia(candidates, BackupDataRegistry.entitySerializers.keys) { value ->
-                val path = File(value).toPath()
-                if (parents(path).all { it in clearedDirectories }) {
-                    checkPath(path)
-                    if (path in directories) {
-                        if (path in explicit) {
-                            val deleted = if (requireFileDeletion) { Files.deleteIfExists(path); true }
-                                else path.toFile().let { it.delete() || !it.exists() }
-                            if (deleted) removed.addAll(explicit.getValue(path))
-                        } else if (path in prunable) deleteEmptyDirectory(path)
-                        clearedDirectories.add(path)
-                    } else {
-                        val deleted = if (requireFileDeletion) { Files.deleteIfExists(path); true }
-                            else path.toFile().let { it.delete() || !it.exists() }
-                        if (deleted) explicit[path]?.let(removed::addAll)
-                    }
-                    pruneParents(path)
-                }
-            }
-            removed
         }
     }
+
+    private suspend fun completeRetirementLocked(request: DraftAssetRetirement, remainingDrafts: List<EditorDraft>): Set<String> {
+        check(request.version == 1) { "草稿回收版本不支持" }
+        val root = checkedRoot()
+        val identity = retirementRoot(root)
+        // Replacing/restoring the resource root invalidates old device-local deletion authority.
+        if (request.epoch != identity.epoch) {
+            storage.deleteUncachedIfUnchanged(retirementType, request.id, request, DraftAssetRetirement.serializer())
+            return emptySet()
+        }
+        val protectedDirectories = buildSet {
+            for (draft in remainingDrafts) {
+                add(sessionDirectory(draft.draftSessionId, root))
+                val modalImage = draft.openModalState?.takeIf { draft.entityType == EditorDraftType.CHARACTER_CARD }?.let {
+                    modalJson.decodeFromString(CharacterOpenModalState.serializer(), it).character?.appearanceImage
+                }
+                val references = draft.draftAssetPaths + draft.pendingDeletedAssets +
+                    draft.characterPayload?.let(::ownedAssetPaths).orEmpty() + listOfNotNull(modalImage)
+                references.forEach { reference ->
+                    val path = File(reference).canonicalFile.toPath()
+                    if (path != root && path.startsWith(root)) add(root.resolve(root.relativize(path).getName(0)))
+                }
+            }
+        }
+        fun admitted(value: String): Path = checkNotNull(deletionPath(value, root)) { "草稿资源路径已变化" }.also {
+            check(it != root.resolve(identity.marker)) { "草稿回收标记不能删除" }
+        }
+        val directories = request.directories.associateBy { admitted(it.path) }
+        val files = request.files.associateBy { admitted(it.path) }
+        val cleared = mutableSetOf<Path>()
+        val removed = mutableSetOf<String>()
+        fun protected(path: Path) = root.resolve(root.relativize(path).getName(0)) in protectedDirectories
+        fun emptyDirectory(path: Path): Boolean = try { Files.deleteIfExists(path); true }
+            catch (_: DirectoryNotEmptyException) { false }
+        fun prune(path: Path) {
+            for (parent in parents(path, root)) {
+                if (directories[parent]?.prunable != true || parent !in cleared) break
+                check(parent.toFile().canonicalFile.toPath() == parent) { "草稿资源路径已变化" }
+                if (!emptyDirectory(parent)) break
+            }
+        }
+        val candidates = linkedSetOf<String>().apply {
+            directories.keys.sortedBy { it.nameCount }.forEach { add(it.toString()) }
+            files.keys.forEach { add(it.toString()) }
+        }
+        // A pending deletion is an intent, not a live media owner of its own candidates.
+        val ownerTypes = BackupDataRegistry.entitySerializers.keys - "pending_deletions"
+        storage.deleteUnreferencedRegisteredMedia(candidates, ownerTypes) { value ->
+            val path = admitted(value)
+            if (!protected(path) && parents(path, root).all { it in cleared }) {
+                val directory = directories[path]
+                if (directory != null) {
+                    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                        check(attributes.isDirectory) { "草稿资源目录已变化" }
+                        if (directory.fileKey != null && directory.fileKey != attributes.fileKey()?.toString()) return@deleteUnreferencedRegisteredMedia
+                    }
+                    if (directory.prunable || directory.originals.isNotEmpty()) {
+                        val deleted = emptyDirectory(path)
+                        if (request.requireFileDeletion && directory.originals.isNotEmpty()) check(deleted) { "草稿资源目录不是空目录" }
+                        if (deleted) removed.addAll(directory.originals)
+                    }
+                    cleared.add(path)
+                } else {
+                    val file = files.getValue(path)
+                    // A replay never enumerates the old namespace or deletes changed/new bytes.
+                    if (fileVersion(path) != file.version) return@deleteUnreferencedRegisteredMedia
+                    val deleted = if (request.requireFileDeletion) { Files.deleteIfExists(path); true }
+                        else path.toFile().let { it.delete() || !it.exists() }
+                    check(deleted) { "草稿资源文件无法删除" }
+                    removed.addAll(file.originals)
+                }
+                prune(path)
+            }
+        }
+        storage.deleteUncachedIfUnchanged(retirementType, request.id, request, DraftAssetRetirement.serializer())
+        return removed
+    }
+
 
     suspend fun deleteFiles(paths: Iterable<String>) = withContext(Dispatchers.IO) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {

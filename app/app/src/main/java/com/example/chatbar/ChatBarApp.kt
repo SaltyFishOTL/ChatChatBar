@@ -578,7 +578,9 @@ class ChatBarApp : Application() {
             voicePlaybackController,
             fishAudioGenerationCoordinator,
             longTermMemoryAutoMaintenanceCoordinator,
-            storyOutlineCoordinator
+            storyOutlineCoordinator,
+            editorDraftAssetService,
+            editorDraftRepository,
         )
         StreamingNotificationManager.init(this)
         QqVoiceTransferNotificationManager.init(this)
