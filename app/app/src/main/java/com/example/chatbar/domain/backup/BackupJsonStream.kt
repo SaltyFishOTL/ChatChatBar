@@ -28,6 +28,7 @@ internal class BackupJsonStream(
     private val observeObject: (List<String>, Boolean) -> Unit = { _, _ -> },
     private val observeString: (List<String>) -> Writer? = { null },
     private val observeValue: (List<String>) -> Writer? = { null },
+    private val captureFieldAt: (List<String>) -> Boolean = { true },
     private val mapPath: (String, List<String>) -> String
 ) {
     private var look = input.read()
@@ -156,7 +157,7 @@ internal class BackupJsonStream(
                 val resource = !suppressEffects && field != null && BackupDataRegistry.isResourceField(field, ancestors)
                 val modal = !suppressEffects && editorDraft && depth == 1 && field == "openModalState"
                 val identity = !suppressEffects && field == "id" && depth == 1
-                val captureField = !suppressEffects && field in capturedFields
+                val captureField = !suppressEffects && field != null && field in capturedFields && captureFieldAt(ancestors + field)
                 val mapped = !suppressEffects && field in mappedFields
                 val strip = validationSkeleton && (field == "encodedVibe" ||
                     (field == "data" && ancestors.any { it == "imageResources" || it == "audioResources" }))
