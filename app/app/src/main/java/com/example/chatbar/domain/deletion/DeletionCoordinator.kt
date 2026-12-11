@@ -1,6 +1,8 @@
 package com.example.chatbar.domain.deletion
 
 import com.example.chatbar.domain.chat.StoryOutlineCoordinator
+import com.example.chatbar.domain.draft.EditorDraftAssetService
+import com.example.chatbar.data.repository.EditorDraftRepository
 
 import android.util.Log
 import com.example.chatbar.data.local.JsonFileStorage
@@ -42,7 +44,9 @@ class DeletionCoordinator(
     private val voicePlayback: VoicePlaybackController,
     private val voiceGeneration: FishAudioGenerationCoordinator,
     private val memoryMaintenance: LongTermMemoryAutoMaintenanceCoordinator,
-    private val storyOutlines: StoryOutlineCoordinator
+    private val storyOutlines: StoryOutlineCoordinator,
+    private val draftAssets: EditorDraftAssetService? = null,
+    private val draftRepository: EditorDraftRepository? = null,
 ) {
     private val cleanupMutex = Mutex()
 
@@ -65,11 +69,16 @@ class DeletionCoordinator(
 
     suspend fun resumePending() {
         drainPending()
+        try {
+            draftRepository?.withDraftsForAssetCleanup { remaining -> draftAssets?.resumeRetirements(remaining) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { Log.e(TAG, "Draft resource cleanup awaits retry", error) }
     }
 
     private suspend fun submit(task: PendingDeletion) {
-        storage.saveEntity(TASK_TYPE, task.id, task, PendingDeletion.serializer())
-        check(complete(task)) { "记录已更新，请重新确认删除" }
+        val prepared = prepareDraftRetirement(task)
+        storage.saveEntity(TASK_TYPE, prepared.id, prepared, PendingDeletion.serializer())
+        check(complete(prepared)) { "记录已更新，请重新确认删除" }
     }
 
     private suspend fun drainPending() = com.example.chatbar.domain.backup.LocalDataMaintenance.access {
@@ -87,9 +96,28 @@ class DeletionCoordinator(
         }
     }
 
+    private fun retirementOrigin(task: PendingDeletion) = "${task.id}:${task.ownerFingerprint}"
+
+    private suspend fun prepareDraftRetirement(task: PendingDeletion): PendingDeletion {
+        if (task.type != PendingDeletionType.CHARACTER || task.draftRetirementId != null || draftAssets == null) return task
+        // An old task without a frozen candidate must not snapshot replacement bytes
+        // after its original owner has disappeared or changed.
+        val current = characterRepository.getById(task.ownerId, requireReadable = true) ?: return task
+        if (task.ownerFingerprint != fingerprint(CharacterCard.serializer(), current)) return task
+        // Only a confirmed card's declared paths gain URI/root-relative resolution.
+        // The draft service's raw files parameter remains absolute-path only.
+        val paths = task.filePaths.mapNotNull(storage::canonicalMediaPath).toSet()
+        return task.copy(draftRetirementId = draftAssets.prepareRetirement(
+            // This parent task must remain pending on a physical cleanup failure.
+            files = paths, requireFileDeletion = true, originKey = retirementOrigin(task)))
+    }
+
     private suspend fun complete(task: PendingDeletion): Boolean {
-        val removed = process(task)
-        storage.deleteEntity<PendingDeletion>(TASK_TYPE, task.id, requireSuccess = true)
+        val prepared = prepareDraftRetirement(task)
+        if (prepared != task) storage.saveEntity(TASK_TYPE, prepared.id, prepared, PendingDeletion.serializer())
+        val removed = process(prepared)
+        if (!removed) prepared.draftRetirementId?.let { draftAssets?.cancelRetirement(it) }
+        storage.deleteUncachedIfUnchanged(TASK_TYPE, prepared.id, prepared, PendingDeletion.serializer())
         return removed
     }
 
@@ -101,6 +129,11 @@ class DeletionCoordinator(
                     }) return false
                 // Historical posts own their saved author identity and media independently of the card.
                 CharacterMediaCleanup.deleteUnreferenced(storage, task.filePaths)
+                task.draftRetirementId?.let { retirement ->
+                    draftRepository?.withDraftsForAssetCleanup { remaining ->
+                        draftAssets?.completeRetirement(retirement, remaining, retirementOrigin(task))
+                    }
+                }
                 ragRepository.deleteChunksBySource(ChunkSourceType.DOCUMENT, task.ownerId, requireSuccessfulDelete = true)
                 momentRepository.deletePendingTasksForCharacter(task.ownerId)
             }
@@ -145,7 +178,8 @@ private data class PendingDeletion(
     val ownerId: String,
     val filePaths: List<String> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
-    val ownerFingerprint: String? = null
+    val ownerFingerprint: String? = null,
+    val draftRetirementId: String? = null,
 ) {
     companion object {
         fun forCharacter(card: CharacterCard, fingerprint: String) = PendingDeletion(
