@@ -96,9 +96,24 @@ class EditorDraftAssetService(
         requireFileDeletion: Boolean = false,
     ): Set<String> = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
+            val visibleRoot = draftRoot().absoluteFile.toPath().normalize()
             val root = draftRoot().canonicalFile.toPath()
-            fun sessionDirectory(session: String): Path = draftDir(session).canonicalFile.toPath().also {
-                check(it.parent == root) { "草稿资源目录无效" }
+            fun sessionDirectory(session: String): Path = root.resolve(safeName(session)).also {
+                check(it.parent == root && it.toFile().canonicalFile.toPath() == it) { "草稿资源目录无效" }
+            }
+            fun deletionPath(value: String): Path? {
+                val original = File(value)
+                val visible = original.absoluteFile.toPath().normalize()
+                // The platform may alias filesDir itself. That does not authorize
+                // redirects within draft_assets or from one session into another.
+                val expected = when {
+                    visible.startsWith(root) -> visible
+                    visible.startsWith(visibleRoot) -> root.resolve(visibleRoot.relativize(visible))
+                    else -> return null
+                }
+                return expected.takeIf {
+                    original.canonicalFile.toPath() == it && it.toFile().canonicalFile.toPath() == it
+                }
             }
             fun namespace(path: Path): Path? = path.takeIf { it != root && it.startsWith(root) }
                 ?.let { root.resolve(root.relativize(it).getName(0)) }
@@ -113,7 +128,8 @@ class EditorDraftAssetService(
                     references.mapNotNullTo(this) { namespace(File(it).canonicalFile.toPath()) }
                 }
             }
-            val explicit = files.groupBy { File(it).canonicalFile.toPath() }
+            val explicit = files.mapNotNull { file -> deletionPath(file)?.let { it to file } }
+                .groupBy({ it.first }, { it.second })
                 .filterKeys { path -> namespace(path)?.let { it !in protectedDirectories } == true }
             val directories = linkedSetOf<Path>()
             val prunable = linkedSetOf<Path>()
