@@ -100,6 +100,10 @@ class DeletionCoordinator(
 
     private suspend fun prepareDraftRetirement(task: PendingDeletion): PendingDeletion {
         if (task.type != PendingDeletionType.CHARACTER || task.draftRetirementId != null || draftAssets == null) return task
+        // An old task without a frozen candidate must not snapshot replacement bytes
+        // after its original owner has disappeared or changed.
+        val current = characterRepository.getById(task.ownerId, requireReadable = true) ?: return task
+        if (task.ownerFingerprint != fingerprint(CharacterCard.serializer(), current)) return task
         // Only a confirmed card's declared paths gain URI/root-relative resolution.
         // The draft service's raw files parameter remains absolute-path only.
         val paths = task.filePaths.mapNotNull(storage::canonicalMediaPath).toSet()
