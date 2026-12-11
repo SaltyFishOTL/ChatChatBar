@@ -97,7 +97,11 @@ class EditorDraftAssetService(
     ): Set<String> = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
             val visibleRoot = draftRoot().absoluteFile.toPath().normalize()
-            val root = draftRoot().canonicalFile.toPath()
+            // Trust the platform filesDir identity, not a redirected draft_assets root.
+            val root = context.filesDir.canonicalFile.toPath().resolve("draft_assets")
+            check(draftRoot().canonicalFile.toPath() == root && Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+                "草稿资源根目录无效"
+            }
             fun sessionDirectory(session: String): Path = root.resolve(safeName(session)).also {
                 check(it.parent == root && it.toFile().canonicalFile.toPath() == it) { "草稿资源目录无效" }
             }
