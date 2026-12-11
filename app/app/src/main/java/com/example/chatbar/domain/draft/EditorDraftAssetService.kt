@@ -2,6 +2,8 @@ package com.example.chatbar.domain.draft
 
 import android.content.Context
 import android.net.Uri
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.domain.backup.BackupDataRegistry
 import com.example.chatbar.data.local.entity.CharacterCard
 import com.example.chatbar.domain.card.assetPaths
 import com.example.chatbar.data.local.entity.DocumentInfo
@@ -10,13 +12,21 @@ import com.example.chatbar.data.local.entity.EditorDraftType
 import com.example.chatbar.domain.backup.LocalDataMaintenance
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.DirectoryNotEmptyException
+import java.nio.file.LinkOption
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.FileVisitResult
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.Path
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
-class EditorDraftAssetService(private val context: Context) {
+class EditorDraftAssetService(
+    private val context: Context,
+    private val storage: JsonFileStorage = JsonFileStorage(context),
+) {
     private val modalJson = Json { ignoreUnknownKeys = true }
 
     fun isDraftAsset(path: String?): Boolean =
@@ -103,20 +113,81 @@ class EditorDraftAssetService(private val context: Context) {
                     references.mapNotNullTo(this) { namespace(File(it).canonicalFile.toPath()) }
                 }
             }
-            val removed = files.filterTo(mutableSetOf()) { file ->
-                val path = File(file).canonicalFile.toPath()
-                val directory = namespace(path) ?: return@filterTo false
-                if (directory in protectedDirectories) return@filterTo false
-                if (requireFileDeletion) {
-                    Files.deleteIfExists(path)
-                    true
-                } else {
-                    path.toFile().let { it.delete() || !it.exists() }
-                }
+            val explicit = files.groupBy { File(it).canonicalFile.toPath() }
+                .filterKeys { path -> namespace(path)?.let { it !in protectedDirectories } == true }
+            val directories = linkedSetOf<Path>()
+            val prunable = linkedSetOf<Path>()
+            val fileCandidates = linkedSetOf<Path>()
+            fun parents(path: Path): List<Path> = generateSequence(path.parent) { it.parent }
+                .takeWhile { it != root && it.startsWith(root) }.toList()
+            fun includeFile(path: Path) {
+                fileCandidates.add(path)
+                directories.addAll(parents(path))
+            }
+            for (path in explicit.keys) {
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    directories.add(path)
+                    directories.addAll(parents(path))
+                } else includeFile(path)
             }
             for (directory in sessions.distinct().map(::sessionDirectory)) {
-                if (directory !in protectedDirectories) {
-                    check(directory.toFile().deleteRecursively()) { "删除草稿资源目录失败" }
+                if (directory in protectedDirectories || Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) continue
+                // Collect only this requested namespace. Never follow links into another directory.
+                Files.walkFileTree(directory, object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        check(dir.toFile().canonicalFile.toPath() == dir) { "草稿资源目录已变化" }
+                        directories.add(dir)
+                        prunable.add(dir)
+                        return FileVisitResult.CONTINUE
+                    }
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (!attrs.isSymbolicLink) includeFile(file)
+                        return FileVisitResult.CONTINUE
+                    }
+                })
+            }
+            val removed = mutableSetOf<String>()
+            val clearedDirectories = mutableSetOf<Path>()
+            fun checkPath(path: Path) {
+                check(path.toFile().canonicalFile.toPath() == path) { "草稿资源路径已变化" }
+            }
+            fun deleteEmptyDirectory(path: Path) {
+                checkPath(path)
+                try {
+                    Files.deleteIfExists(path)
+                } catch (_: DirectoryNotEmptyException) {
+                    // A retained or newly created file still owns this directory.
+                }
+            }
+            fun pruneParents(path: Path) {
+                for (parent in parents(path)) {
+                    if (parent !in prunable || parent !in clearedDirectories) break
+                    deleteEmptyDirectory(parent)
+                }
+            }
+            // Directory sentinels precede their descendants. A declared directory reference
+            // therefore protects its whole subtree, while an owned file keeps its parents nonempty.
+            val candidates = linkedSetOf<String>().apply {
+                directories.sortedBy { it.nameCount }.forEach { add(it.toString()) }
+                fileCandidates.forEach { add(it.toString()) }
+            }
+            storage.deleteUnreferencedRegisteredMedia(candidates, BackupDataRegistry.entitySerializers.keys) { value ->
+                val path = File(value).toPath()
+                if (parents(path).all { it in clearedDirectories }) {
+                    checkPath(path)
+                    if (path in directories) {
+                        if (path in explicit) {
+                            val deleted = if (requireFileDeletion) { Files.deleteIfExists(path); true }
+                                else path.toFile().let { it.delete() || !it.exists() }
+                            if (deleted) removed.addAll(explicit.getValue(path))
+                        } else if (path in prunable) deleteEmptyDirectory(path)
+                        clearedDirectories.add(path)
+                    } else {
+                        val deleted = if (requireFileDeletion) { Files.deleteIfExists(path); true }
+                            else path.toFile().let { it.delete() || !it.exists() }
+                        if (deleted) explicit[path]?.let(removed::addAll)
+                    }
+                    pruneParents(path)
                 }
             }
             removed

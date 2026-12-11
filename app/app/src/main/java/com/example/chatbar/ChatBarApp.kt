@@ -316,7 +316,7 @@ class ChatBarApp : Application() {
         appBackupService = AppBackupService(this, applicationScope, settleReplyRemovals = { replyRemovalCoordinator.resumePending() }) {
             persistentInitializationMutex.withLock { novelAiStudioRepository.flushLatestDraft() }
         }
-        editorDraftAssetService = EditorDraftAssetService(this)
+        editorDraftAssetService = EditorDraftAssetService(this, jsonFileStorage)
 
         // 3. 初始化 RAG 服务和其它引擎
         chunkingEngine = ChunkingEngine()
