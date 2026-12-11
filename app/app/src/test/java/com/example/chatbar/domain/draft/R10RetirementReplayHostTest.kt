@@ -118,10 +118,10 @@ class R10RetirementReplayHostTest {
         val discard=failedDiscard("newer-draft")
         val newer=runBlocking{app.editorDraftRepository.save(discard.draft.copy(
             characterPayload=discard.draft.characterPayload!!.copy(name="New unsaved edits"),updatedAt=discard.draft.updatedAt+1))}
-        val raw=File(app.filesDir,"entities/editor_drafts/${newer.id}.json").readBytes()
+        val raw=File(app.filesDir,"entities/edit_drafts/${newer.id}.json").readBytes()
         repairAndResume(discard)
         assertEquals(newer,runBlocking{app.editorDraftRepository.getById(newer.id)})
-        assertArrayEquals(raw,File(app.filesDir,"entities/editor_drafts/${newer.id}.json").readBytes())
+        assertArrayEquals(raw,File(app.filesDir,"entities/edit_drafts/${newer.id}.json").readBytes())
         assertArrayEquals(byteArrayOf(2,7),discard.source.readBytes())
     }
 

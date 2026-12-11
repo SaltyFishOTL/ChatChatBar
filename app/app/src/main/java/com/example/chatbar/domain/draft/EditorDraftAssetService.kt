@@ -330,8 +330,9 @@ class EditorDraftAssetService(
                         if (directory.fileKey != null && directory.fileKey != attributes.fileKey()?.toString()) return@deleteUnreferencedRegisteredMedia
                     }
                     if (directory.prunable || directory.originals.isNotEmpty()) {
-                        val deleted = emptyDirectory(path)
-                        if (request.requireFileDeletion && directory.originals.isNotEmpty()) check(deleted) { "草稿资源目录不是空目录" }
+                        val deleted = if (request.requireFileDeletion && directory.originals.isNotEmpty()) {
+                            Files.deleteIfExists(path); true
+                        } else emptyDirectory(path)
                         if (deleted) removed.addAll(directory.originals)
                     }
                     cleared.add(path)
