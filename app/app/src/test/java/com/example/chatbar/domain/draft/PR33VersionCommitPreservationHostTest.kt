@@ -111,18 +111,20 @@ class PR33VersionCommitPreservationHostTest {
         val request=service.prepareRetirement(sessions=listOf("retiring-session"))
         val previous=System.getSecurityManager();val gate=Gate(target.path,previous)
         val cleanup=async(Dispatchers.IO,start=CoroutineStart.LAZY) { service.completeRetirement(request,EditorDraftRepository(storage)) }
-        val writerStarted=CountDownLatch(1)
         val writer=async(Dispatchers.IO,start=CoroutineStart.LAZY) {
-            writerStarted.countDown()
             service.writeDocumentToDraft("retiring-session","same.txt","New published bytes")
         }
         var sameFinished=false;var otherPath:String?=null
         try {
             System.setSecurityManager(gate);cleanup.start()
             assertTrue(gate.entered.await(10,TimeUnit.SECONDS))
-            writer.start();assertTrue(writerStarted.await(10,TimeUnit.SECONDS))
-            sameFinished=withTimeoutOrNull(200) { writer.await();true } ?: false
+            writer.start()
+            val session=target.parentFile.canonicalFile.toPath()
+            withTimeout(5_000) { while(contentSessionUsers(session)!=2) yield() }
+            assertFalse("Actual same-session writer is admitted behind the held content lease",writer.isCompleted)
             otherPath=withTimeout(5_000) { service.writeDocumentToDraft("independent-session","new.txt","Independent new bytes") }
+            assertEquals("Both actual operations remain registered in that session",2,contentSessionUsers(session))
+            sameFinished=writer.isCompleted
         } finally {
             gate.release.countDown()
             try {
@@ -157,6 +159,14 @@ class PR33VersionCommitPreservationHostTest {
         assertArrayEquals(bytes,input.readBytes())
         assertEquals("First file",File(written).readText())
         assertArrayEquals(bytes,File(copied).readBytes())
+    }
+
+    private fun contentSessionUsers(path:java.nio.file.Path):Int {
+        val map=DraftAssetContentAccess::class.java.getDeclaredField("entries").apply { isAccessible=true }.get(DraftAssetContentAccess) as Map<*,*>
+        return synchronized(map) {
+            val entry=map[path] ?: return@synchronized 0
+            entry.javaClass.getDeclaredField("users").apply { isAccessible=true }.getInt(entry)
+        }
     }
 
     // Test orchestration only: confirm actual APIs reached the scoped request
