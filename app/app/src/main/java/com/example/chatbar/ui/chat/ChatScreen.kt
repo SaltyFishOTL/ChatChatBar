@@ -357,6 +357,7 @@ fun ChatScreen(
     // A failed jump may leave a usable window without confirming its reading position.
     // Permit paging there while keeping the durable bookmark uncommitted.
     var unconfirmedSearchViewport by remember(sessionId) { mutableStateOf(false) }
+    var readingInputAttempt by remember(sessionId) { mutableStateOf<Pair<Int, Pair<String?, Int>>?>(null) }
     var searchFallbackPosition by remember(sessionId) { mutableStateOf<ChatScrollPosition?>(null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
@@ -430,6 +431,7 @@ fun ChatScreen(
 
     fun commitViewport() {
         viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        readingInputAttempt = null
         unconfirmedSearchViewport = false
         initialScrollDone = true
         searchFallbackPosition = null
@@ -449,24 +451,45 @@ fun ChatScreen(
         (initialScrollDone || unconfirmedSearchViewport) && !restoringViewport && !searchViewportGuard.active.value
 
     val latestConfirmUserReading by rememberUpdatedState(::confirmUserReading)
+    val latestCanReadFailedViewport by rememberUpdatedState(::canReadFailedSearchViewport)
+    fun visibleReadingPosition() =
+        (listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String) to listState.firstVisibleItemScrollOffset
+    val latestQueueReadingInput by rememberUpdatedState { before: Pair<String?, Int> ->
+        if (canReadFailedSearchViewport() && before.first != null) {
+            readingInputAttempt = searchJumpSerial to before
+        }
+    }
 
-    // Only explicit reading inputs may replace a bookmark after an unconfirmed
-    // fallback. Passive remeasurement, paging and streaming are not user choices.
+    // Consumption and the measured viewport need not be published in the same
+    // input callback. Confirm only a real viewport change after that user input,
+    // never a passive index shift caused by prepending a page.
+    LaunchedEffect(readingInputAttempt) {
+        val attempt = readingInputAttempt ?: return@LaunchedEffect
+        repeat(2) { withFrameNanos { } }
+        val previous = attempt.second
+        if (readingInputAttempt == attempt && attempt.first == searchJumpSerial &&
+            latestCanReadFailedViewport() && previous.first != null &&
+            latestTimelineMessages.any { it.id == previous.first } && visibleReadingPosition() != previous) {
+            latestConfirmUserReading()
+        }
+        if (readingInputAttempt == attempt) readingInputAttempt = null
+    }
+
     val readingInput = remember(sessionId, listState) {
         object : NestedScrollConnection {
-            private var before: Pair<Int, Int>? = null
+            private var before: Pair<String?, Int>? = null
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                before = if (source == NestedScrollSource.UserInput && canReadFailedSearchViewport()) {
-                    listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                before = if (source == NestedScrollSource.UserInput && latestCanReadFailedViewport()) {
+                    visibleReadingPosition()
                 } else null
                 return Offset.Zero
             }
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 val previous = before
                 before = null
-                if (source == NestedScrollSource.UserInput && consumed.y != 0f && previous != null &&
-                    previous != (listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset)) {
-                    latestConfirmUserReading()
+                if (source == NestedScrollSource.UserInput && consumed.y != 0f && previous != null) {
+                    if (visibleReadingPosition() != previous) latestConfirmUserReading()
+                    else if (listState.isScrollInProgress) latestQueueReadingInput(previous)
                 }
                 return Offset.Zero
             }
@@ -1059,6 +1082,7 @@ fun ChatScreen(
         if (initialScrollDone) searchFallbackPosition = captureScrollPosition()
         // Also blocks disposal if cancellation releases the guard before onDispose runs.
         initialScrollDone = false
+        readingInputAttempt = null
         unconfirmedSearchViewport = false
         try {
             viewModel.awaitInitialMessageLoad()
