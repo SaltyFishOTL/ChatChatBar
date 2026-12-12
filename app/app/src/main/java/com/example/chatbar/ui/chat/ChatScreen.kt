@@ -66,6 +66,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -348,6 +354,9 @@ fun ChatScreen(
     val searchNavigationActive by searchViewportGuard.active.collectAsState()
     val viewportRestorationActive = restoringViewport || searchNavigationActive
     var initialScrollDone by remember(sessionId) { mutableStateOf(false) }
+    // A failed jump may leave a usable window without confirming its reading position.
+    // Permit paging there while keeping the durable bookmark uncommitted.
+    var unconfirmedSearchViewport by remember(sessionId) { mutableStateOf(false) }
     var searchFallbackPosition by remember(sessionId) { mutableStateOf<ChatScrollPosition?>(null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
@@ -418,6 +427,60 @@ fun ChatScreen(
         firstVisibleItemIndex = listState.firstVisibleItemIndex,
         firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
     )
+
+    fun commitViewport() {
+        viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        unconfirmedSearchViewport = false
+        initialScrollDone = true
+        searchFallbackPosition = null
+    }
+
+    fun canReadFailedSearchViewport() =
+        unconfirmedSearchViewport && !restoringViewport && !searchViewportGuard.active.value
+
+    fun confirmUserReading() {
+        if (canReadFailedSearchViewport() && captureScrollPosition() != null) {
+            commitViewport()
+            searchTarget = null
+        }
+    }
+
+    fun canPageMessages() =
+        (initialScrollDone || unconfirmedSearchViewport) && !restoringViewport && !searchViewportGuard.active.value
+
+    val latestConfirmUserReading by rememberUpdatedState(::confirmUserReading)
+
+    // Only explicit reading inputs may replace a bookmark after an unconfirmed
+    // fallback. Passive remeasurement, paging and streaming are not user choices.
+    val readingInput = remember(sessionId, listState) {
+        object : NestedScrollConnection {
+            private var before: Pair<Int, Int>? = null
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                before = if (source == NestedScrollSource.UserInput && canReadFailedSearchViewport()) {
+                    listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                } else null
+                return Offset.Zero
+            }
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val previous = before
+                before = null
+                if (source == NestedScrollSource.UserInput && consumed.y != 0f && previous != null &&
+                    previous != (listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset)) {
+                    latestConfirmUserReading()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    suspend fun navigateForReading(scroll: suspend () -> Unit) {
+        val mayConfirm = canReadFailedSearchViewport()
+        val jumpSerial = searchJumpSerial
+        val before = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key to listState.firstVisibleItemScrollOffset
+        scroll()
+        val after = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key to listState.firstVisibleItemScrollOffset
+        if (mayConfirm && jumpSerial == searchJumpSerial && before != after) confirmUserReading()
+    }
 
     DisposableEffect(viewModel, sessionId) {
         onDispose {
@@ -969,12 +1032,6 @@ fun ChatScreen(
         ) == com.example.chatbar.domain.chat.ChatSearchLocation.FOUND
     }
 
-    fun commitViewport() {
-        viewportAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-        initialScrollDone = true
-        searchFallbackPosition = null
-    }
-
     LaunchedEffect(messages.size, searchTarget, searchJumpSerial) {
         // A route jump owns initial restoration; never commit the default window first.
         if (!initialScrollDone && searchTarget == null && messages.isNotEmpty()) {
@@ -1002,6 +1059,7 @@ fun ChatScreen(
         if (initialScrollDone) searchFallbackPosition = captureScrollPosition()
         // Also blocks disposal if cancellation releases the guard before onDispose runs.
         initialScrollDone = false
+        unconfirmedSearchViewport = false
         try {
             viewModel.awaitInitialMessageLoad()
             if (searchFallbackPosition == null) searchFallbackPosition = viewModel.loadChatScrollPosition()
@@ -1040,6 +1098,8 @@ fun ChatScreen(
                 if (restored) {
                     commitViewport()
                     searchTarget = null
+                } else {
+                    unconfirmedSearchViewport = true
                 }
                 val message = failureMessage ?: when (location) {
                     com.example.chatbar.domain.chat.ChatSearchLocation.MISSING -> "该消息已删除或无法定位，请重新查找"
@@ -1058,6 +1118,7 @@ fun ChatScreen(
         hasNewerMessages,
         messagePageLoading,
         initialScrollDone,
+        unconfirmedSearchViewport,
         viewportRestorationActive
     ) {
         snapshotFlow {
@@ -1071,7 +1132,7 @@ fun ChatScreen(
                 listState.isScrollInProgress
             )
         }.collectLatest { (observedFirst, observedLast, scrolling) ->
-            if (observedFirst < 0 || observedLast < 0 || !initialScrollDone || restoringViewport || searchViewportGuard.active.value) return@collectLatest
+            if (observedFirst < 0 || observedLast < 0 || !canPageMessages()) return@collectLatest
             messages.getOrNull(observedFirst)?.let { message ->
                 viewModel.updateMessageWindowAnchor(message.id)
             }
@@ -1079,7 +1140,7 @@ fun ChatScreen(
             previousViewportFirst = observedFirst
             if (scrolling) return@collectLatest
             delay(200)
-            if (listState.isScrollInProgress || restoringViewport || searchViewportGuard.active.value) return@collectLatest
+            if (listState.isScrollInProgress || !canPageMessages()) return@collectLatest
 
             val visibleIndexes = listState.layoutInfo.visibleItemsInfo
                 .map { it.index }
@@ -1302,6 +1363,16 @@ fun ChatScreen(
                     .widthIn(max = ChatContentMaxWidth)
                     .fillMaxSize()
                     .padding(horizontal = 12.dp)
+                    .nestedScroll(readingInput)
+                    .then(if (unconfirmedSearchViewport) Modifier.semantics {
+                        // Instant accessibility index navigation need not expose a
+                        // scrolling=true frame. Scroll the same real list, then confirm.
+                        scrollToIndex { index ->
+                            require(index in 0 until listState.layoutInfo.totalItemsCount)
+                            scope.launch { navigateForReading { listState.scrollToItem(index) } }
+                            true
+                        }
+                    } else Modifier)
             ) {
                 itemsIndexed(timelineMessages, key = { _, message -> message.id }) { _, message ->
                     if (message.id == streamingMessage?.id) {
@@ -1500,15 +1571,15 @@ fun ChatScreen(
                 if (messages.isNotEmpty()) {
                     ChatJumpControls(
                         canJump = canJumpToEarlier,
-                        onPreviousMessage = { scope.launch { scrollToPreviousMessage() } },
-                        onFirstMessage = { scope.launch { scrollToFirstMessage() } },
+                        onPreviousMessage = { scope.launch { navigateForReading { scrollToPreviousMessage() } } },
+                        onFirstMessage = { scope.launch { navigateForReading { scrollToFirstMessage() } } },
                         modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 8.dp)
                     )
                 }
                 if (!isAtBottom) {
                     Box(
                         Modifier.align(Alignment.BottomEnd).padding(16.dp).size(48.dp).clip(CircleShape).background(ChatBarTheme.colors.primary).clickable {
-                            scope.launch { scrollToBottom(animated = true) }
+                            scope.launch { navigateForReading { scrollToBottom(animated = true) } }
                         },
                         contentAlignment = Alignment.Center
                     ) {
@@ -1753,12 +1824,14 @@ fun ChatScreen(
         onJumpToSource = { sourceTurnId ->
             settingsOpen = false
             scope.launch {
-                val messageId = viewModel.loadSourceTurnWindow(sourceTurnId) ?: return@launch
-                val index = viewModel.messages.value.indexOfFirst { it.id == messageId }
-                if (index >= 0) {
-                    withFrameNanos { }
-                    snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > index }
-                    listState.animateScrollToItem(index)
+                navigateForReading reading@{
+                    val messageId = viewModel.loadSourceTurnWindow(sourceTurnId) ?: return@reading
+                    val index = viewModel.messages.value.indexOfFirst { it.id == messageId }
+                    if (index >= 0) {
+                        withFrameNanos { }
+                        snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > index }
+                        listState.animateScrollToItem(index)
+                    }
                 }
             }
         }
@@ -1845,7 +1918,7 @@ fun ChatScreen(
             onLocateMessage = { messageId ->
                 expandedImageIndex = null
                 messages.indexOfFirst { it.id == messageId }.takeIf { it >= 0 }?.let { index ->
-                    scope.launch { listState.animateScrollToItem(index) }
+                    scope.launch { navigateForReading { listState.animateScrollToItem(index) } }
                 }
             },
             onSetCardAvatar = if (!isArchived && characterCard != null) ({ path ->
