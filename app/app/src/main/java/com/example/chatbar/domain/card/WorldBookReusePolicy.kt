@@ -10,14 +10,13 @@ object WorldBookReusePolicy {
             (key != null) to (key ?: source.id)
         }
 
-    // Explicit package books are stored bindings, so versions/IDs must survive.
-    // The old inline field only supplements dependencies absent from that list.
-    internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> {
-        val explicit = books.distinctBy { source ->
+    // Explicit and legacy inline declarations use the same payload equivalence.
+    // A shared source key alone cannot prove that one declaration replaces another.
+    internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> =
+        (books + listOfNotNull(embedded)).distinctBy { source ->
             val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-            // These fields are normalized/recreated by import. Every other
-            // payload difference remains an independent explicit dependency.
-            // Entry IDs are also rebuilt when an imported book is created.
+            // Import rebuilds these fields. Preserve book identity, declared
+            // source/version and every other authored payload difference.
             source.copy(
                 name = NamePolicy.normalize(source.name),
                 entries = source.entries.map { it.copy(id = "") },
@@ -26,15 +25,6 @@ object WorldBookReusePolicy {
                 createdAt = 0, updatedAt = 0
             )
         }
-        val fallback = embedded?.takeUnless { source ->
-            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-            explicit.any { existing ->
-                if (key != null) existing.sourcePresetKey == key
-                else existing.sourcePresetKey.isNullOrBlank() && existing.id == source.id
-            }
-        }
-        return explicit + listOfNotNull(fallback)
-    }
 
     fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
         reusablePackagedDependencies(listOf(source), existing.toList()).single()

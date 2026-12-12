@@ -141,11 +141,11 @@ class WorldBookPackageVersionRoundTripTest {
         val before = mapOf(record("character_cards", source.id).let { it to it.readBytes() })
         assertMaterializedVersions("EMPTY_TARGET", pkg, listOf(1, 2), before)
     }
-    @Test fun legacyInlineDoesNotBroadenTheExplicitResolvedDependency(): Unit = runBlocking {
+    @Test fun legacyInlineDistinctVersionRemainsBoundAlongsideExplicitVersion(): Unit = runBlocking {
         val source = seed(listOf("local-v2")); val before = snapshots()
         val exported = transfers.decode(transfers.exportJson(source.id))
         val pkg = exported.copy(card = exported.card.copy(characterBook = book("inline-v1", 1)))
-        checkImported("INLINE_FALLBACK", pkg, listOf("local-v2"), before)
+        checkImported("INLINE_DISTINCT_VERSION", pkg, listOf("local-v2", "local-v1"), before)
     }
     @Test fun missingRequestedVersionCreatesItWithoutBorrowingAnotherVersion(): Unit = runBlocking {
         val source = seed(listOf("local-v2")); val before = snapshots()
