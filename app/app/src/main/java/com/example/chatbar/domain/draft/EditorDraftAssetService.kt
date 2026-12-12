@@ -102,7 +102,9 @@ class EditorDraftAssetService(
         }
     }
 
-    private val retirementMutex = kotlinx.coroutines.sync.Mutex()
+    // Only device-local root metadata is serialized globally. A full content
+    // proof must not hold a lock needed by another editor's retirement request.
+    private val retirementRootMutex = kotlinx.coroutines.sync.Mutex()
 
     // These device-local control rows are deliberately not archive entities. Restoring
     // content must not restore an old device's authority to delete that content.
@@ -209,18 +211,16 @@ class EditorDraftAssetService(
         requireFileDeletion: Boolean = false, originKey: String? = null, discardedDraft: EditorDraft? = null,
     ): String = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
-            retirementMutex.withLock {
-                prepareRetirementLocked(sessions, files, requireFileDeletion, originKey, discardedDraft).id
-            }
+            prepareRetirementRequest(sessions, files, requireFileDeletion, originKey, discardedDraft).id
         }
     }
 
-    private suspend fun prepareRetirementLocked(
+    private suspend fun prepareRetirementRequest(
         sessions: List<String>, files: Set<String>, requireFileDeletion: Boolean,
         originKey: String?, discardedDraft: EditorDraft?,
     ): DraftAssetRetirement {
         val root = checkedRoot()
-        val identity = retirementRoot(root)
+        val identity = retirementRootMutex.withLock { retirementRoot(root) }
         val marker = root.resolve(identity.marker)
         val explicit = files.mapNotNull { value -> deletionPath(value, root)?.let { it to value } }
             .filter { it.first != marker }.groupBy({ it.first }, { it.second })
@@ -270,8 +270,12 @@ class EditorDraftAssetService(
         .digest(storage.json.encodeToString(EditorDraft.serializer(), draft).toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
-    internal suspend fun cancelRetirement(id: String) = retirementMutex.withLock {
-        storage.deleteEntity<DraftAssetRetirement>(retirementType, id, requireSuccess = true)
+    internal suspend fun cancelRetirement(id: String) = withContext(Dispatchers.IO) {
+        LocalDataMaintenance.access {
+            DraftAssetContentAccess.withRequest(context.filesDir.canonicalFile.toPath(), id) {
+                storage.deleteEntity<DraftAssetRetirement>(retirementType, id, requireSuccess = true)
+            }
+        }
     }
 
     internal suspend fun completeRetirement(id: String, remainingDrafts: List<EditorDraft>, originKey: String? = null): Set<String> =
@@ -283,11 +287,11 @@ class EditorDraftAssetService(
     private suspend fun completeRetirement(id: String, remainingDrafts: List<EditorDraft>, drafts: EditorDraftRepository?, originKey: String?): Set<String> =
         withContext(Dispatchers.IO) {
             LocalDataMaintenance.access {
-                retirementMutex.withLock {
+                DraftAssetContentAccess.withRequest(context.filesDir.canonicalFile.toPath(), id) {
                     val request = storage.loadEntity(retirementType, id, DraftAssetRetirement.serializer(), requireReadable = true)
-                        ?: return@withLock emptySet()
+                        ?: return@withRequest emptySet()
                     check(request.originKey == originKey) { "草稿回收请求不匹配" }
-                    completeRetirementLocked(request, remainingDrafts, drafts)
+                    completeRetirementRequest(request, remainingDrafts, drafts)
                 }
             }
         }
@@ -298,14 +302,28 @@ class EditorDraftAssetService(
 
     private suspend fun resumeRetirements(remainingDrafts: List<EditorDraft>, drafts: EditorDraftRepository?) = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
-            retirementMutex.withLock {
-                storage.loadAll(retirementType, DraftAssetRetirement.serializer(), requireComplete = true).sortedBy { it.createdAt }.forEach { request ->
-                    // Card requests are driven only by their conditional pending deletion.
-                    if (request.originKey != null) return@forEach
-                    try { completeRetirementLocked(request, remainingDrafts, drafts, resuming = true) }
-                    catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                    catch (error: Exception) { android.util.Log.e("EditorDraftAssetService", "草稿资源回收等待重试", error) }
-                }
+            val requests = storage.loadAll(retirementType, DraftAssetRetirement.serializer(), requireComplete = true).sortedBy { it.createdAt }
+            for (listed in requests) {
+                try {
+                    DraftAssetContentAccess.withRequest(context.filesDir.canonicalFile.toPath(), listed.id) {
+                        // A concurrent completion/cancel may have consumed this snapshot.
+                        // Reacquire only the same durable intent, never a replaced one.
+                        val request = storage.loadEntity(retirementType, listed.id, DraftAssetRetirement.serializer(), requireReadable = true)
+                            ?: return@withRequest
+                        if (request != listed || request.originKey != null) return@withRequest
+                        fun active(current: List<EditorDraft>) = current.any {
+                            it.id == request.discardedDraftId && draftFingerprint(it) == request.discardedDraftFingerprint
+                        }
+                        // Retain the pre-existing no-op path without reading live
+                        // draft contents. The final guard repeats this after proof.
+                        val stillActive = if (drafts == null) active(remainingDrafts)
+                            else drafts.withDraftsForAssetCleanup { active(it) }
+                        if (stillActive) return@withRequest
+                        completeRetirementRequest(request, remainingDrafts, drafts, resuming = true)
+                        Unit
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: Exception) { android.util.Log.e("EditorDraftAssetService", "草稿资源回收等待重试", error) }
             }
         }
     }
@@ -325,20 +343,18 @@ class EditorDraftAssetService(
         requireFileDeletion: Boolean,
     ): Set<String> = withContext(Dispatchers.IO) {
         LocalDataMaintenance.access {
-            retirementMutex.withLock {
-                val request = prepareRetirementLocked(sessions, files, requireFileDeletion, null, null)
-                completeRetirementLocked(request, remainingDrafts, drafts)
-            }
+            val request = prepareRetirementRequest(sessions, files, requireFileDeletion, null, null)
+            completeRetirement(request.id, remainingDrafts, drafts, null)
         }
     }
 
-    private suspend fun completeRetirementLocked(
+    private suspend fun completeRetirementRequest(
         request: DraftAssetRetirement, remainingDrafts: List<EditorDraft>,
         drafts: EditorDraftRepository? = null, resuming: Boolean = false,
     ): Set<String> {
         check(request.version == 1) { "草稿回收版本不支持" }
         val root = checkedRoot()
-        val identity = retirementRoot(root)
+        val identity = retirementRootMutex.withLock { retirementRoot(root) }
         // Replacing/restoring the resource root invalidates old device-local deletion authority.
         if (request.epoch != identity.epoch) {
             storage.deleteUncachedIfUnchanged(retirementType, request.id, request, DraftAssetRetirement.serializer())
@@ -390,6 +406,15 @@ class EditorDraftAssetService(
             }
             // A pending deletion is an intent, not a live media owner of its own candidates.
             val ownerTypes = BackupDataRegistry.entitySerializers.keys - "pending_deletions"
+            // The storage helper returns before its guard for an empty candidate
+            // set. Preserve request ownership even on that no-resource path.
+            if (candidates.isEmpty() && resuming) {
+                fun active(current: List<EditorDraft>) = current.any {
+                    it.id == request.discardedDraftId && draftFingerprint(it) == request.discardedDraftFingerprint
+                }
+                activeDiscardedDraft = if (drafts == null) active(remainingDrafts)
+                    else drafts.withDraftsForAssetCleanup { active(it) }
+            }
             storage.deleteUnreferencedRegisteredMedia(candidates, ownerTypes, guard = { validateOwners ->
                 suspend fun commit(currentDrafts: List<EditorDraft>): Boolean {
                     if (resuming && currentDrafts.any {

@@ -8,6 +8,23 @@ import kotlinx.coroutines.sync.withLock
 internal object DraftAssetContentAccess {
     private class Entry(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val entries = mutableMapOf<Path, Entry>()
+    private data class RequestKey(val root: Path, val id: String)
+    private val requests = mutableMapOf<RequestKey, Entry>()
+
+    // Complete/cancel/resume for the same durable request remain serial, while
+    // unrelated sessions do not share a whole-file content-read critical section.
+    suspend fun <T> withRequest(root: Path, id: String, action: suspend () -> T): T {
+        val key = RequestKey(root, id)
+        val entry = synchronized(requests) {
+            requests.getOrPut(key) { Entry() }.also { it.users++ }
+        }
+        return try { entry.mutex.withLock { action() } } finally {
+            synchronized(requests) {
+                entry.users--
+                if (entry.users == 0) requests.remove(key)
+            }
+        }
+    }
 
     suspend fun <T> withSessions(paths: Collection<Path>, action: suspend () -> T): T {
         val held = synchronized(entries) {
