@@ -854,15 +854,13 @@ class CharacterEditViewModel(
     ) {
         draft?.let { draftRepository.deleteIfUnchanged(it) }
         afterDeletingDraft()
-        draftRepository.withDraftsForAssetCleanup { remaining ->
-            draftAssetService.deleteUnreferencedDraftAssets(
-                remaining,
+        draftAssetService.deleteUnreferencedDraftAssets(
+                draftRepository,
                 sessions = listOfNotNull(draft?.draftSessionId, draftSessionId),
                 files = (draft?.draftAssetPaths.orEmpty() +
                     draft?.characterPayload?.let(draftAssetService::ownedAssetPaths).orEmpty()).toSet(),
                 requireFileDeletion = requireFileDeletion,
             )
-        }
     }
 
     private fun isRedundantDraft(card: CharacterCard, draft: EditorDraft): Boolean {
@@ -883,9 +881,7 @@ class CharacterEditViewModel(
                 restoreConflict = restoreDraft?.let { draftRepository.isChanged(baseCard, it) } == true
                 return
             }
-            draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.deleteUnreferencedDraftAssets(remaining, sessions = listOf(draft.draftSessionId))
-            }
+            draftAssetService.deleteUnreferencedDraftAssets(draftRepository, sessions = listOf(draft.draftSessionId))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -1042,9 +1038,7 @@ class CharacterEditViewModel(
         val removed = removedDraftDocuments - retainedPaths.toSet()
         if (removed.isEmpty()) return
         try {
-            val reclaimed = draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.deleteUnreferencedDraftAssets(remaining, files = removed)
-            }
+            val reclaimed = draftAssetService.deleteUnreferencedDraftAssets(draftRepository, files = removed)
             removedDraftDocuments.removeAll(reclaimed)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -2771,9 +2765,7 @@ class CharacterEditViewModel(
             val stagedAssets = removedAssets.filter(draftAssetService::isDraftAsset).toSet()
             CharacterMediaCleanup.deleteUnreferenced(ChatBarApp.instance.jsonFileStorage, removedAssets - stagedAssets)
             if (stagedAssets.isNotEmpty()) {
-                draftRepository.withDraftsForAssetCleanup { remaining ->
-                    draftAssetService.deleteUnreferencedDraftAssets(remaining, files = stagedAssets)
-                }
+                draftAssetService.deleteUnreferencedDraftAssets(draftRepository, files = stagedAssets)
             }
         }
 
@@ -3250,8 +3242,6 @@ class CharacterEditViewModel(
         viewModelScope.launch {
             _isSaving.value = true
             try {
-                val localFile = draftAssetService.newDraftFile(draftSessionId, "img_${UUID.randomUUID()}.jpg")
-
                 val savedPath = withContext(Dispatchers.IO) {
                     val source = decodeBitmapFromUri(uri)
                     val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
@@ -3271,11 +3261,12 @@ class CharacterEditViewModel(
                             }
                             novelAiImageStorage.save(draftSessionId, bytes)
                         } else {
-                            localFile.outputStream().use { stream ->
-                                check(output.compress(Bitmap.CompressFormat.JPEG, 92, stream)) { "图片裁剪保存失败" }
+                            draftAssetService.writeDraftFile(draftSessionId, "img_${UUID.randomUUID()}.jpg") { localFile ->
+                                localFile.outputStream().use { stream ->
+                                    check(output.compress(Bitmap.CompressFormat.JPEG, 92, stream)) { "图片裁剪保存失败" }
+                                }
+                                check(localFile.exists() && localFile.length() > 0L) { "图片裁剪保存失败" }
                             }
-                            check(localFile.exists() && localFile.length() > 0L) { "图片裁剪保存失败" }
-                            localFile.absolutePath
                         }
                     } finally {
                         source.recycle()

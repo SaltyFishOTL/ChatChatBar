@@ -70,7 +70,7 @@ class DeletionCoordinator(
     suspend fun resumePending() {
         drainPending()
         try {
-            draftRepository?.withDraftsForAssetCleanup { remaining -> draftAssets?.resumeRetirements(remaining) }
+            draftRepository?.let { draftAssets?.resumeRetirements(it) }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { Log.e(TAG, "Draft resource cleanup awaits retry", error) }
     }
@@ -130,8 +130,8 @@ class DeletionCoordinator(
                 // Historical posts own their saved author identity and media independently of the card.
                 CharacterMediaCleanup.deleteUnreferenced(storage, task.filePaths)
                 task.draftRetirementId?.let { retirement ->
-                    draftRepository?.withDraftsForAssetCleanup { remaining ->
-                        draftAssets?.completeRetirement(retirement, remaining, retirementOrigin(task))
+                    draftRepository?.let {
+                        draftAssets?.completeRetirement(retirement, it, retirementOrigin(task))
                     }
                 }
                 ragRepository.deleteChunksBySource(ChunkSourceType.DOCUMENT, task.ownerId, requireSuccessfulDelete = true)

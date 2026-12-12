@@ -220,9 +220,7 @@ class ManageViewModel : ViewModel() {
                         error("草稿已更新，请重新确认")
                     }
                     discarded = true
-                    editorDraftRepository.withDraftsForAssetCleanup { remaining ->
-                        editorDraftAssetService.completeRetirement(retirement, remaining)
-                    }
+                    editorDraftAssetService.completeRetirement(retirement, editorDraftRepository)
                 }
                 null
             } catch (cancelled: CancellationException) {
