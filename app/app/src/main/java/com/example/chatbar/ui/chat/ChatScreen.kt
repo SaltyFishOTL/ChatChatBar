@@ -426,7 +426,9 @@ fun ChatScreen(
 
     fun captureScrollPosition() = ChatScrollPositionPolicy.capture(
         sessionId = sessionId,
-        messageIds = timelineMessages.map { it.id },
+        // Remembered input callbacks must capture from the latest rendered timeline,
+        // not the empty snapshot from the composition that created the callback.
+        messageIds = latestTimelineMessages.map { it.id },
         firstVisibleItemIndex = listState.firstVisibleItemIndex,
         firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
     )
