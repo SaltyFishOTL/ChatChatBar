@@ -21,12 +21,13 @@ class WorldBookMigration(
             ids += card.worldBookIds
             card.boundWorldBookId?.takeIf { it.isNotBlank() }?.let { ids += it }
             card.characterBook?.let { embedded ->
+                val inheritsParentSource = embedded.sourcePresetKey.isNullOrBlank() && card.sourcePresetKey != null
                 val source = embedded.copy(
                     name = embedded.name.ifBlank { "${card.name} 世界书" },
-                    sourcePresetKey = card.sourcePresetKey ?: embedded.sourcePresetKey,
-                    sourcePresetVersion = if (card.sourcePresetKey != null) card.sourcePresetVersion else embedded.sourcePresetVersion
+                    sourcePresetKey = if (inheritsParentSource) card.sourcePresetKey else embedded.sourcePresetKey,
+                    sourcePresetVersion = if (inheritsParentSource) card.sourcePresetVersion else embedded.sourcePresetVersion
                 )
-                val migratedId = persistEmbedded(source, card.id)
+                val migratedId = persistEmbedded(source, card.id, preserveSource = !embedded.sourcePresetKey.isNullOrBlank())
                 // Legacy bound IDs pointing at the embedded book follow its new identity.
                 if (migratedId != embedded.id) {
                     ids.replaceAll { if (it == embedded.id) migratedId else it }
@@ -53,14 +54,14 @@ class WorldBookMigration(
         )
     }
 
-    private suspend fun persistEmbedded(book: WorldBook, cardId: String): String {
+    private suspend fun persistEmbedded(book: WorldBook, cardId: String, preserveSource: Boolean): String {
         if (book.id.isNotBlank()) {
             val existing = worldBookRepository.getById(book.id, requireReadable = true)
             if (existing == null) {
                 worldBookRepository.save(book)
                 return book.id
             }
-            if (existing.sameLegacyContent(book)) return book.id
+            if (existing.sameLegacyContent(book, preserveSource)) return book.id
         }
 
         // A retry after saving the separate book must reuse the same ID and entry IDs.
@@ -75,12 +76,13 @@ class WorldBookMigration(
                 worldBookRepository.save(copy)
                 return id
             }
-            if (existing.sameLegacyContent(copy)) return id
+            if (existing.sameLegacyContent(copy, preserveSource)) return id
             attempt++
         }
     }
 
-    private fun WorldBook.sameLegacyContent(other: WorldBook): Boolean =
+    private fun WorldBook.sameLegacyContent(other: WorldBook, preserveSource: Boolean): Boolean =
+        (!preserveSource || (sourcePresetKey == other.sourcePresetKey && sourcePresetVersion == other.sourcePresetVersion)) &&
         copy(sourcePresetKey = null, sourcePresetVersion = null, createdAt = 0, updatedAt = 0) ==
             other.copy(sourcePresetKey = null, sourcePresetVersion = null, createdAt = 0, updatedAt = 0)
 

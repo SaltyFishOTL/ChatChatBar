@@ -1,0 +1,174 @@
+package com.example.chatbar.domain.card
+
+import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.AssetManager
+import com.example.chatbar.ChatBarApp
+import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.*
+import com.example.chatbar.data.repository.*
+import com.example.chatbar.domain.rag.RagRepository
+import com.example.chatbar.domain.worldbook.WorldBookEngine
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import org.junit.Assert.*
+import org.junit.runner.RunWith
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, sdk = [34], manifest = Config.NONE)
+class PresetDependencyIdentityBoundaryTest {
+    private lateinit var app: ChatBarApp
+    private lateinit var storage: JsonFileStorage
+    private lateinit var cards: CharacterRepository
+    private lateinit var books: WorldBookRepository
+    private lateinit var transfers: CharacterCardTransferService
+    private lateinit var service: PresetCatalogService
+    private var previousApp: Any? = null
+    private lateinit var fixtureAssets: AssetManager
+    private lateinit var fixtureArchive: File
+    private val world = PresetEntry("source", PresetType.WORLD_BOOK, 2, file = "source-review/world.json", displayName = "World")
+    private val other = PresetEntry("other", PresetType.WORLD_BOOK, 1, file = "source-review/other.json", displayName = "Other")
+    private val character = PresetEntry("character", PresetType.CHARACTER, 1, file = "source-review/card.json", displayName = "Card",
+        worldBookPresetKeys = listOf("source"))
+
+    private fun inject(owner: Any, name: String, value: Any) {
+        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(owner, value)
+    }
+
+    @Before fun setup() {
+        // Attach the real Application class without running app startup/network.
+        app = ChatBarApp()
+        val runtime = RuntimeEnvironment.getApplication()
+        fixtureArchive = File.createTempFile("preset-source-fixture-", ".zip", runtime.cacheDir)
+        ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
+            for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json")) {
+                zip.putNextEntry(ZipEntry("assets/source-review/$name"))
+                requireNotNull(javaClass.getResourceAsStream("/pr27/source-review/$name")).use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
+        fixtureAssets = AssetManager::class.java.getDeclaredConstructor().newInstance()
+        val cookie = AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java)
+            .apply { isAccessible = true }.invoke(fixtureAssets, fixtureArchive.absolutePath) as Int
+        check(cookie > 0)
+        val context = object : ContextWrapper(runtime) { override fun getAssets() = fixtureAssets }
+        ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
+            .apply { isAccessible = true }.invoke(app, context)
+        val field = ChatBarApp::class.java.getDeclaredField("instance").apply { isAccessible = true }
+        previousApp = field.get(null); field.set(null, app)
+        storage = JsonFileStorage(app)
+        cards = CharacterRepository(storage); books = WorldBookRepository(storage)
+        val formats = FormatCardRepository(storage); val rag = RagRepository(storage)
+        inject(app, "jsonFileStorage", storage); inject(app, "characterRepository", cards)
+        inject(app, "worldBookRepository", books); inject(app, "formatCardRepository", formats)
+        transfers = CharacterCardTransferService(app, cards, books, formats, rag, storage.json)
+        service = PresetCatalogService(app, storage, transfers, FormatCardTransferService(formats, storage.json),
+            WorldBookTransferService(books, storage.json), rag, storage.json)
+        inject(service, "manifest", PresetManifest(entries = listOf(character, world, other)))
+    }
+
+    @After fun teardown() {
+        app.applicationScope.cancel()
+        if (::fixtureAssets.isInitialized) fixtureAssets.close()
+        if (::fixtureArchive.isInitialized) fixtureArchive.delete()
+        ChatBarApp::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, previousApp)
+    }
+
+    private fun record(type: String, id: String) = File(app.filesDir, "entities/$type/$id.json")
+
+    private suspend fun coldSelected(id: String, count: Int): List<WorldBook> {
+        val coldStorage = JsonFileStorage(app)
+        val coldCard = CharacterRepository(coldStorage).getById(id, requireReadable = true)!!
+        assertEquals(count, coldCard.worldBookIds.size)
+        assertEquals(count, coldCard.worldBookIds.distinct().size)
+        val coldBooks = WorldBookRepository(coldStorage)
+        return coldCard.worldBookIds.map { coldBooks.getById(it, requireReadable = true)!! }
+    }
+
+    @Test fun distinctDeclaredSourcesWithSameRawIdAreBothMaterialized(): Unit = runBlocking {
+        inject(service, "manifest", PresetManifest(entries = listOf(character, world,
+            other.copy(file = "source-review/same-id-other.json"))))
+        val entry = character.copy(worldBookPresetKeys = listOf("source", "other"))
+        val pkg = service.characterPackage(entry)
+        assertEquals(2, pkg.worldBooks.size)
+        assertEquals(1, pkg.worldBooks.map { it.id }.distinct().size)
+        val first = service.importEntryAsNew(entry)
+        val selected = coldSelected(first, 2)
+        assertEquals(setOf("source", "other"), selected.map { it.sourcePresetKey }.toSet())
+        assertEquals(setOf("same synthetic content", "different synthetic content"),
+            WorldBookEngine().evaluateAll(selected, emptyList()).map { it.entry.content }.toSet())
+        val originals = books.getAll().associate { it.id to record("world_books", it.id).readBytes() }
+        val second = service.importEntryAsNew(entry)
+        assertEquals(selected.map { it.id }, coldSelected(second, 2).map { it.id })
+        assertEquals(2, books.getAll().size)
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun declaredKeyCannotCollideWithUnkeyedRawId(): Unit = runBlocking {
+        val entry = character.copy(file = "source-review/collision-card.json")
+        val pkg = service.characterPackage(entry)
+        assertEquals("Declared and legacy identity namespaces must stay separate", 2, pkg.worldBooks.size)
+        val id = service.importEntryAsNew(entry)
+        val selected = coldSelected(id, 2)
+        assertEquals(setOf("character", "source"), selected.map { it.sourcePresetKey }.toSet())
+        assertEquals(setOf("legacy namespace content", "same synthetic content"),
+            WorldBookEngine().evaluateAll(selected, emptyList()).map { it.entry.content }.toSet())
+    }
+
+    @Test fun blankKeysRetainSeparateLegacyIdsThroughCatalogResolution(): Unit = runBlocking {
+        val entry = character.copy(file = "source-review/blank-card.json", worldBookPresetKeys = emptyList())
+        val pkg = service.characterPackage(entry)
+        assertEquals("Blank keys are not a shared dependency identity", 2, pkg.worldBooks.size)
+        val id = service.importEntryAsNew(entry)
+        val selected = coldSelected(id, 2)
+        assertEquals(setOf("Legacy 1", "Legacy 2"), selected.map { it.name }.toSet())
+        assertEquals(setOf("legacy content 1", "legacy content 2"),
+            WorldBookEngine().evaluateAll(selected, emptyList()).map { it.entry.content }.toSet())
+    }
+
+    @Test fun ordinaryDecodedPackageRetainsSameIdSourcesInReverseOrder(): Unit = runBlocking {
+        inject(service, "manifest", PresetManifest(entries = listOf(character, world,
+            other.copy(file = "source-review/same-id-other.json"))))
+        val pkg = service.characterPackage(character.copy(worldBookPresetKeys = listOf("other", "source")))
+        // Exercise normal JSON import validation too, without a catalog preset key.
+        val raw = storage.json.encodeToString(CharacterCardPackage.serializer(), pkg.copy(
+            worldBooks = pkg.worldBooks.map { it.copy(name = "World") }))
+        val decoded = transfers.decode(raw)
+        assertEquals(listOf("other", "source"), decoded.worldBooks.map { it.sourcePresetKey })
+        val first = transfers.importNew(decoded)
+        val selected = coldSelected(first.id, 2)
+        assertEquals(listOf("other", "source"), selected.map { it.sourcePresetKey })
+        assertEquals(setOf("different synthetic content", "same synthetic content"),
+            WorldBookEngine().evaluateAll(selected, emptyList()).map { it.entry.content }.toSet())
+        val originals = selected.associate { it.id to record("world_books", it.id).readBytes() }
+        val second = transfers.importNew(decoded)
+        assertEquals(selected.map { it.id }, coldSelected(second.id, 2).map { it.id })
+        assertEquals(2, books.getAll().size)
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun emptyKeyOrdinaryPackageCreatesThenReusesLegacyBookWithoutRewritingIt(): Unit = runBlocking {
+        val pkg = service.characterPackage(character)
+        val decoded = transfers.decode(storage.json.encodeToString(CharacterCardPackage.serializer(),
+            pkg.copy(worldBooks = pkg.worldBooks.map { it.copy(sourcePresetKey = "") })))
+        val first = transfers.importNew(decoded)
+        val selected = coldSelected(first.id, 1).single()
+        assertNull(selected.sourcePresetKey)
+        assertEquals("same synthetic content", WorldBookEngine().evaluateAll(listOf(selected), emptyList()).single().entry.content)
+        val original = record("world_books", selected.id).readBytes()
+        val second = transfers.importNew(decoded)
+        assertEquals(listOf(selected.id), coldSelected(second.id, 1).map { it.id })
+        assertEquals(1, books.getAll().size)
+        assertArrayEquals(original, record("world_books", selected.id).readBytes())
+    }
+}
