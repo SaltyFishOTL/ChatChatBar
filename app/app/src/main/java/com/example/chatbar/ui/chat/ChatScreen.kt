@@ -183,6 +183,8 @@ internal fun canUseChatImageLongPress(
     screenshotSelectionMode: Boolean
 ): Boolean = !screenshotSelectionMode
 
+private class ChatReadingInputAttempt(val jumpSerial: Int, val before: Pair<String?, Int>)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
@@ -357,7 +359,7 @@ fun ChatScreen(
     // A failed jump may leave a usable window without confirming its reading position.
     // Permit paging there while keeping the durable bookmark uncommitted.
     var unconfirmedSearchViewport by remember(sessionId) { mutableStateOf(false) }
-    var readingInputAttempt by remember(sessionId) { mutableStateOf<Pair<Int, Pair<String?, Int>>?>(null) }
+    var readingInputAttempt by remember(sessionId) { mutableStateOf<ChatReadingInputAttempt?>(null) }
     var searchFallbackPosition by remember(sessionId) { mutableStateOf<ChatScrollPosition?>(null) }
     var imeBottomAnchor by remember(sessionId) { mutableStateOf(false) }
     var previousImeBottomPx by remember(sessionId) { mutableStateOf(0) }
@@ -456,7 +458,7 @@ fun ChatScreen(
         (listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String) to listState.firstVisibleItemScrollOffset
     val latestQueueReadingInput by rememberUpdatedState { before: Pair<String?, Int> ->
         if (canReadFailedSearchViewport() && before.first != null) {
-            readingInputAttempt = searchJumpSerial to before
+            readingInputAttempt = ChatReadingInputAttempt(searchJumpSerial, before)
         }
     }
 
@@ -466,13 +468,13 @@ fun ChatScreen(
     LaunchedEffect(readingInputAttempt) {
         val attempt = readingInputAttempt ?: return@LaunchedEffect
         repeat(2) { withFrameNanos { } }
-        val previous = attempt.second
-        if (readingInputAttempt == attempt && attempt.first == searchJumpSerial &&
+        val previous = attempt.before
+        if (readingInputAttempt === attempt && attempt.jumpSerial == searchJumpSerial &&
             latestCanReadFailedViewport() && previous.first != null &&
             latestTimelineMessages.any { it.id == previous.first } && visibleReadingPosition() != previous) {
             latestConfirmUserReading()
         }
-        if (readingInputAttempt == attempt) readingInputAttempt = null
+        if (readingInputAttempt === attempt) readingInputAttempt = null
     }
 
     val readingInput = remember(sessionId, listState) {
