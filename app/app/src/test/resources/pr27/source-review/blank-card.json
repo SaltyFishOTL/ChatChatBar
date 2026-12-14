@@ -1,0 +1,1 @@
+{"schemaVersion":10,"card":{"name":"Synthetic preset","greeting":"Synthetic greeting"},"worldBooks":[{"id":"legacy-1","name":"Legacy 1","sourcePresetKey":"  ","entries":[{"id":"legacy-entry-1","content":"legacy content 1","constant":true}]},{"id":"legacy-2","name":"Legacy 2","sourcePresetKey":"  ","entries":[{"id":"legacy-entry-2","content":"legacy content 2","constant":true}]}]}

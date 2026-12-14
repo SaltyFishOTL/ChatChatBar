@@ -23,7 +23,7 @@ internal suspend fun resolvePresetCharacterDependencies(
         loadFormat(preset).copy(sourcePresetKey = key, sourcePresetVersion = preset.version)
     }
     return packaged.copy(
-        worldBooks = (packaged.worldBooks + dependencies).distinctBy { it.sourcePresetKey ?: it.id },
+        worldBooks = WorldBookReusePolicy.distinctDependencies(packaged.worldBooks + dependencies),
         defaultFormatCard = defaultFormat
     )
 }
