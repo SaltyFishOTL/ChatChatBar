@@ -2,6 +2,12 @@ package com.example.chatbar.data.repository
 
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.domain.card.CharacterSpeakerNamePolicy
+import com.example.chatbar.domain.card.CharacterSpeakerRawRepresentation
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +51,22 @@ class CharacterRepository(private val storage: JsonFileStorage) {
     suspend fun save(card: CharacterCard) {
         storage.saveEntity(ENTITY_TYPE, card.id, card, CharacterCard.serializer())
         refreshCache()
+    }
+
+    /** Startup owns names only; never serialize an entire old card to normalize them. */
+    internal suspend fun normalizeSpeakerNamesForMigration(expected: CharacterCard): Boolean {
+        val normalized = CharacterSpeakerNamePolicy.normalizeUnique(expected.characters)
+        if (normalized == expected.characters) return false
+        val planned = expected.copy(characters = normalized)
+        val caller = currentCoroutineContext()
+        return withContext(NonCancellable) {
+            val changed = storage.rewriteEntityIfUnchanged(ENTITY_TYPE, expected.id, expected, planned,
+                CharacterCard.serializer(), checkAdmission = { caller.ensureActive() }) { input, output ->
+                CharacterSpeakerRawRepresentation.copy(input, output, expected, planned)
+            }
+            refreshCache()
+            changed
+        }
     }
 
     suspend fun update(card: CharacterCard) {
