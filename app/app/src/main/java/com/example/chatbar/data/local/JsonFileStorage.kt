@@ -329,7 +329,10 @@ class JsonFileStorage(private val context: Context) {
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun <T : Any> writeJsonFile(file: File, entity: T, serializer: KSerializer<T>) {
+    private fun <T : Any> writeJsonFile(
+        file: File, entity: T, serializer: KSerializer<T>,
+        checkActive: () -> Unit = {}, onPublished: ((T) -> Unit)? = null
+    ) {
         // Android's backup rules exclude the settings file and its interrupted writes.
         val stagingDir = if (file.name == "app_settings.json" && file.parentFile?.name == ENTITIES_DIR) {
             File(file.parentFile, ".app-settings-staging").also { it.mkdirs() }
@@ -339,7 +342,9 @@ class JsonFileStorage(private val context: Context) {
             tempFile.outputStream().buffered().use { output ->
                 json.encodeToStream(serializer, entity, output)
             }
+            checkActive()
             SaveSlotRestoreJournal.captureEntityChange(file)
+            checkActive()
             try {
                 Files.move(
                     tempFile.toPath(),
@@ -350,13 +355,17 @@ class JsonFileStorage(private val context: Context) {
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(tempFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+            // Commit the repository view before storage observers can cancel this job.
+            onPublished?.invoke(entity)
         } finally {
             tempFile.delete()
         }
     }
 
-    private fun deleteFile(file: File, requireSuccess: Boolean = false): Boolean {
+    private fun deleteFile(file: File, requireSuccess: Boolean = false, checkActive: () -> Unit = {}): Boolean {
+        checkActive()
         SaveSlotRestoreJournal.captureEntityChange(file)
+        checkActive()
         return if (requireSuccess || SaveSlotRestoreJournal.recording) Files.deleteIfExists(file.toPath()) else file.delete()
     }
 
@@ -372,18 +381,32 @@ class JsonFileStorage(private val context: Context) {
      */
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun <T : Any> saveEntity(
-        entityType: String,
-        id: String,
-        entity: T,
-        serializer: KSerializer<T>
-    ) = mutateEntities(entityType) {
-        withContext(Dispatchers.IO) {
-            val file = entityFile(entityType, id)
-            writeJsonFile(file, entity, serializer)
+        entityType: String, id: String, entity: T, serializer: KSerializer<T>
+    ) = saveEntityWithPublication(entityType, id, entity, serializer)
 
-            // 更新缓存
+    private fun <T : Any> freezeForPublication(entity: T, serializer: KSerializer<T>): T = try {
+        json.decodeFromJsonElement(serializer, json.encodeToJsonElement(serializer, entity)).also {
+            if (it != entity) throw IOException("无法冻结待发布内容，未修改文件")
+        }
+    } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        throw IOException("无法冻结待发布内容，未修改文件", error)
+    }
+
+    internal suspend fun <T : Any> saveEntityWithPublication(
+        entityType: String, id: String, entity: T, serializer: KSerializer<T>,
+        onPublished: ((T) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        val planned = if (onPublished == null) entity else freezeForPublication(entity, serializer)
+        mutateEntities(entityType) {
+            caller.ensureActive()
+            val file = entityFile(entityType, id)
+            writeJsonFile(file, planned, serializer,
+                checkActive = { caller.ensureActive() }, onPublished = onPublished)
             val flow = getCacheFlow<T>(entityType)
-            flow.value = flow.value + (id to entity)
+            flow.value = flow.value + (id to planned)
         }
     }
 
@@ -887,18 +910,23 @@ class JsonFileStorage(private val context: Context) {
      * 删除实体
      */
     suspend fun <T : Any> deleteEntity(
-        entityType: String,
-        id: String,
-        requireSuccess: Boolean = false
+        entityType: String, id: String, requireSuccess: Boolean = false
+    ) = deleteEntityWithPublication<T>(entityType, id, requireSuccess)
+
+    internal suspend fun <T : Any> deleteEntityWithPublication(
+        entityType: String, id: String, requireSuccess: Boolean = false,
+        onRemoved: (() -> Unit)? = null
     ) = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
             val file = entityFile(entityType, id)
             try {
-                deleteFile(file, requireSuccess)
+                deleteFile(file, requireSuccess) { caller.ensureActive() }
             } catch (error: IOException) {
                 throw IOException("删除本地记录失败", error)
             }
 
+            onRemoved?.invoke()
             // 更新缓存
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
@@ -908,8 +936,16 @@ class JsonFileStorage(private val context: Context) {
     @OptIn(ExperimentalSerializationApi::class)
     internal suspend fun <T : Any> deleteEntityWhen(
         entityType: String, id: String, serializer: KSerializer<T>, matches: (T) -> Boolean
+    ): Boolean = deleteEntityWhenWithPublication(entityType, id, serializer, matches)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any> deleteEntityWhenWithPublication(
+        entityType: String, id: String, serializer: KSerializer<T>, matches: (T) -> Boolean,
+        onRemoved: (() -> Unit)? = null
     ): Boolean = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
             val file = entityFile(entityType, id)
             val value = try {
                 openSerializedInput(file).use { json.decodeFromStream(serializer, it) }
@@ -917,7 +953,9 @@ class JsonFileStorage(private val context: Context) {
                 null
             }
             if (value != null && !matches(value)) return@withContext false
-            if (value != null) deleteFile(file, requireSuccess = true)
+            caller.ensureActive()
+            if (value != null) deleteFile(file, requireSuccess = true) { caller.ensureActive() }
+            onRemoved?.invoke()
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
             true
