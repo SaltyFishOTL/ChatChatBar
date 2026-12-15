@@ -51,7 +51,7 @@ class PresetDependencyIdentityBoundaryTest {
         val runtime = RuntimeEnvironment.getApplication()
         fixtureArchive = File.createTempFile("preset-source-fixture-", ".zip", runtime.cacheDir)
         ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
-            for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json")) {
+            for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json", "versions-card.json")) {
                 zip.putNextEntry(ZipEntry("assets/source-review/$name"))
                 requireNotNull(javaClass.getResourceAsStream("/pr27/source-review/$name")).use { it.copyTo(zip) }
                 zip.closeEntry()
@@ -93,6 +93,24 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(count, coldCard.worldBookIds.distinct().size)
         val coldBooks = WorldBookRepository(coldStorage)
         return coldCard.worldBookIds.map { coldBooks.getById(it, requireReadable = true)!! }
+    }
+
+    @Test fun explicitVersionsSurviveManifestSupplementAndColdReimport(): Unit = runBlocking {
+        val entry = character.copy(file = "source-review/versions-card.json",
+            worldBookPresetKeys = listOf("source", "other", "other"))
+        val first = service.importEntryAsNew(entry)
+        val selected = coldSelected(first, 3)
+        assertEquals(listOf("source", "source", "other"), selected.map { it.sourcePresetKey })
+        assertEquals(listOf(2, 1, 1), selected.map { it.sourcePresetVersion })
+        assertEquals(listOf("explicit two", "explicit one", "different synthetic content"),
+            selected.map { it.entries.single().content })
+        assertEquals(listOf("explicit-2", "explicit-1", "other-world"),
+            service.characterPackage(entry).worldBooks.map { it.id })
+        val originals = books.getAll().associate { it.id to record("world_books", it.id).readBytes() }
+        val again = coldSelected(service.importEntryAsNew(entry), 3)
+        assertEquals(selected.map { it.id }, again.map { it.id })
+        assertEquals(3, books.getAll().size)
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
     }
 
     @Test fun distinctDeclaredSourcesWithSameRawIdAreBothMaterialized(): Unit = runBlocking {

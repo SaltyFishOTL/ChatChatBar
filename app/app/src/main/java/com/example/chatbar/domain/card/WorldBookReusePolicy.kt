@@ -3,12 +3,16 @@ package com.example.chatbar.domain.card
 import com.example.chatbar.data.local.entity.WorldBook
 
 object WorldBookReusePolicy {
-    // A catalog requests one resolved dependency per declared source key.
-    internal fun distinctDependencies(sources: Iterable<WorldBook>): List<WorldBook> =
-        sources.distinctBy { source ->
-            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-            (key != null) to (key ?: source.id)
+    // Only catalog supplements are unique by source. Explicit books are
+    // compared by payload later, alongside any legacy inline declaration.
+    internal fun supplementDependencies(explicit: List<WorldBook>, catalog: List<WorldBook>): List<WorldBook> {
+        fun identity(book: WorldBook): Pair<Boolean, String> {
+            val key = book.declaredKey()
+            return (key != null) to (key ?: book.id)
         }
+        val seen = explicit.mapTo(mutableSetOf(), ::identity)
+        return explicit + catalog.filter { seen.add(identity(it)) }
+    }
 
     // Explicit and legacy inline declarations use the same payload equivalence.
     // A shared source key alone cannot prove that one declaration replaces another.
