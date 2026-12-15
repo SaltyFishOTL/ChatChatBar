@@ -56,3 +56,7 @@ BackupExportSelectionTest covers dependencies, three global defaults and indepen
 Manual acceptance: doc/app_backup_manual_acceptance.md.
 
 - Functional alignment media: chatBackgroundImages arrays are registered image references. Copy/merge remaps characterParticipation (and legacy desktopCharacterParticipation) cardId into character_cards and disabled/automatically-paused person ID sets into characters; never remap unrelated cardId fields or extension payloads.
+
+- Registered media retirement validates owner DTOs before the unchanged resource-reference scan. MediaOwnerSchemaCheck uses a disposable bounded-text projection in hidden sibling staging, skips only DTO-unknown fields there, and never rewrites raw owners. Suppressed replacement subtrees do not trigger record/Base64 validation. Inline media-record validation, payload elision and Base64 checks share the declared root media-map context; same-named dynamic keys or polymorphic extension fields are not archive media. Original owner bytes and the separate resource-reference scan stay unchanged. Unreadable owners abort deletion; cancellation and revision/deletion guards remain intact.
+
+- The disposable owner projection recognizes descriptor primary names and declared JsonNames aliases while walking nested/list fields. It leaves raw legacy keys and owner bytes intact; unreadable alias values still fail typed validation. R08RegisteredOwnerAliasTest exercises current registered legacy person/session fields through real CharacterMediaCleanup, including nested draft payloads.
