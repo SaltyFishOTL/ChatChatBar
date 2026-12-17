@@ -22,6 +22,8 @@ data class ChatSearchPage(val hits: List<ChatSearchHit>, val total: Int, val lim
 
 /** Full persisted current bodies, independent of the visible/paged chat window. No writes or API calls. */
 class ChatBodySearch(private val storage: JsonFileStorage) {
+    private val memo = JsonFileStorage.SelectionMemo<SearchMessageOwner, ChatMessage>()
+
     suspend fun search(query: String, sessionId: String? = null, limit: Int = 200): ChatSearchPage =
         withContext(Dispatchers.IO) {
             require(limit in 1..500)
@@ -74,7 +76,7 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                     currentCoroutineContext().ensureActive()
                     if (!id.startsWith("${sessionId}_")) continue
                     val message = storage.loadEntityIfSelected("chat_messages", id,
-                        ChatMessage.serializer(), SearchMessageOwner.serializer()) { owner ->
+                        ChatMessage.serializer(), SearchMessageOwner.serializer(), memo) { owner ->
                         if (owner.sessionId.isBlank()) throw java.io.IOException("消息记录缺少明确会话归属")
                         owner.sessionId == sessionId
                     }

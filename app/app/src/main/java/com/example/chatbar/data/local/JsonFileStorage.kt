@@ -413,6 +413,19 @@ class JsonFileStorage(private val context: Context) {
         }
     }
 
+    /** Scoped to one search dialog and serializer pair. Never trust a filename or timestamp alone. */
+    internal class SelectionMemo<H : Any, T : Any> {
+        data class MemoRow<H, T>(val bytes: ByteArray, val owner: H, val value: T)
+        private val rows = object : LinkedHashMap<String, MemoRow<H, T>>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemoRow<H, T>>) =
+                size > 1280
+        }
+        fun find(id: String, bytes: ByteArray) = rows[id]?.takeIf { it.bytes.contentEquals(bytes) }
+        fun store(id: String, bytes: ByteArray, owner: H, value: T) {
+            rows[id] = MemoRow(bytes, owner, value)
+        }
+    }
+
     /** Select by a declared JSON projection before decoding the full DTO.
      * Both reads share the record lock; app writers cannot change ownership between them.
      * Unknown/corrupt ownership is an error, never evidence that a record is unrelated.
@@ -423,11 +436,35 @@ class JsonFileStorage(private val context: Context) {
         id: String,
         serializer: KSerializer<T>,
         selectionSerializer: KSerializer<H>,
+        memo: SelectionMemo<H, T>? = null,
         select: (H) -> Boolean
     ): T? = mutexFor(entityType).withStorageAccess {
         withContext(Dispatchers.IO) {
             val file = entityFile(entityType, id)
             try {
+                // Access to this dialog memo is serialized by the chat_messages storage lock.
+                // Large records retain the streaming path. Never cache a prefix.
+                if (memo != null && entityType == "chat_messages") {
+                    val bytes = openSerializedInput(file).use { input ->
+                        val buffer = ByteArray(2049)
+                        var n = 0
+                        while (n < buffer.size) {
+                            val count = input.read(buffer, n, buffer.size - n)
+                            if (count < 0) break
+                            n += count
+                        }
+                        if (n == buffer.size) null else buffer.copyOf(n)
+                    }
+                    if (bytes != null) {
+                        val row = memo.find(id, bytes)
+                        val owner = row?.owner ?: json.decodeFromStream(selectionSerializer, bytes.inputStream())
+                        currentCoroutineContext().ensureActive()
+                        if (!select(owner)) return@withContext null
+                        return@withContext row?.value ?: json.decodeFromStream(serializer, bytes.inputStream()).also {
+                            memo.store(id, bytes, owner, it)
+                        }
+                    }
+                }
                 // Use the same complete JSON decoder, including duplicate-key semantics.
                 val selection = openSerializedInput(file).use { json.decodeFromStream(selectionSerializer, it) }
                 currentCoroutineContext().ensureActive()

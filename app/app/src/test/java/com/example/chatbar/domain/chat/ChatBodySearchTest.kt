@@ -144,4 +144,40 @@ class ChatBodySearchTest {
         val route = ChatRoute("s", "old-message")
         assertEquals(route, Json.decodeFromString(ChatRoute.serializer(), Json.encodeToString(ChatRoute.serializer(), route)))
     }
+
+    @Test fun repeatedScopedQueriesRecheckBytesOwnershipAndCurrentSelection() = runTest {
+        session()
+        message("m", "before")
+        val file = File(dir, "entities/chat_messages/s_m.json")
+        val saved = file.readBytes()
+        val modified = file.lastModified()
+        suspend fun count(q: String) = search.search(q, "s").total
+        assertEquals(1, count("before"))
+        file.writeText(file.readText().replace("before", "second"))
+        assertEquals(saved.size.toLong(), file.length())
+        assertTrue(file.setLastModified(modified))
+        assertEquals(0, count("before"))
+        assertEquals(1, count("second"))
+        message("m", "before", alternatives = listOf("visible"))
+        assertEquals(0, count("before"))
+        assertEquals(1, count("visible"))
+        storage.deleteEntityUncached("chat_messages", "s_m")
+        assertEquals(0, count("visible"))
+        file.writeBytes(saved)
+        assertEquals(1, count("before"))
+        val other = ChatMessage("m", "s_other", MessageRole.ASSISTANT, "before", createdAt = 1, updatedAt = 1)
+        file.writeText(storage.json.encodeToString(ChatMessage.serializer(), other))
+        assertEquals(0, count("before"))
+        file.writeText("{")
+        try {
+            count("before")
+            fail("unreadable owner must not reuse the cached row")
+        } catch (_: IOException) { }
+        file.writeBytes(saved)
+        assertEquals(1, count("before"))
+        storage.deleteEntityUncached("chat_sessions", "s")
+        assertEquals(0, count("before"))
+        session()
+        assertEquals(1, count("before"))
+    }
 }
