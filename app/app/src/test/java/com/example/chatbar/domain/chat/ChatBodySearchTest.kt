@@ -180,4 +180,36 @@ class ChatBodySearchTest {
         session()
         assertEquals(1, count("before"))
     }
+
+    @Test fun repeatedScansKeepShortPrefixBeyondCapacityAndReadLongTail() = runTest {
+        session()
+        val memo = JsonFileStorage.SelectionMemo<ChatMessage, ChatMessage>()
+        val serializer = ChatMessage.serializer()
+        val limit = JsonFileStorage.SelectionMemo.MAX_ROWS
+        val directory = File(dir, "entities/chat_messages").apply { mkdirs() }
+        fun put(i: Int, body: String) {
+            val m = ChatMessage("m$i", "s", MessageRole.USER, body, createdAt = 1, updatedAt = 1)
+            File(directory, "s_m$i.json").writeText(storage.json.encodeToString(serializer, m))
+        }
+        put(0, "x".repeat(10_000) + "long-end")
+        for (i in 1..limit + 1) put(i, "short $i")
+        suspend fun scan(): List<ChatMessage> {
+            val cursor = JsonFileStorage.SelectionMemo.Scan(memo)
+            return (0..limit + 1).map { i ->
+                checkNotNull(storage.loadEntityIfSelected("chat_messages", "s_m$i",
+                    serializer, serializer, cursor) { it.sessionId == "s" })
+            }
+        }
+        val first = scan()
+        val second = scan()
+        assertEquals(first, second)
+        assertTrue(second.first().content.endsWith("long-end"))
+        assertNotSame(first.first(), second.first())
+        for (i in 1..limit) assertSame(first[i], second[i])
+        assertNotSame(first.last(), second.last())
+        put(1, "edited!")
+        assertEquals("edited!", scan()[1].content)
+        assertEquals(limit, search.search("short", "s").total)
+        assertEquals("m0", search.search("long-end", "s").hits.single().messageId)
+    }
 }

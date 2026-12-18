@@ -72,11 +72,12 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                 storage.scanEntityRecords("chat_messages", ChatMessage.serializer(), action = ::acceptMessage)
             } else {
                 // The filename prefix is only a coarse filter: opaque IDs may overlap.
+                val scan = JsonFileStorage.SelectionMemo.Scan(memo)
                 for (id in storage.listEntityIdsUncached("chat_messages")) {
                     currentCoroutineContext().ensureActive()
                     if (!id.startsWith("${sessionId}_")) continue
                     val message = storage.loadEntityIfSelected("chat_messages", id,
-                        ChatMessage.serializer(), SearchMessageOwner.serializer(), memo) { owner ->
+                        ChatMessage.serializer(), SearchMessageOwner.serializer(), scan) { owner ->
                         if (owner.sessionId.isBlank()) throw java.io.IOException("消息记录缺少明确会话归属")
                         owner.sessionId == sessionId
                     }
