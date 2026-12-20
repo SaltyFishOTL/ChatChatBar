@@ -1042,7 +1042,7 @@ fun ChatScreen(
             }.first
     }
 
-    suspend fun restoreViewport(position: ChatScrollPosition?): Boolean {
+    suspend fun restoreViewport(position: ChatScrollPosition?, isCurrent: () -> Boolean): Boolean {
         val ids = currentTimelineIds()
         if (ids.isEmpty()) return true
         val index = position?.let { ChatScrollPositionPolicy.restoreMessageIndex(it, ids) } ?: ids.lastIndex
@@ -1052,6 +1052,7 @@ fun ChatScreen(
             currentIds = ::currentTimelineIds,
             awaitRenderedIds = { awaitRenderedTimeline(target) },
             scroll = { renderedIndex ->
+                if (!isCurrent()) throw CancellationException("Search jump superseded")
                 listState.scrollToItem(renderedIndex, position?.scrollOffset ?: 0)
                 withFrameNanos { }
             },
@@ -1082,6 +1083,8 @@ fun ChatScreen(
     }
     LaunchedEffect(sessionId, searchTarget, searchJumpSerial) {
         val target = searchTarget ?: return@LaunchedEffect
+        val requestSerial = searchJumpSerial
+        fun isCurrentJump() = searchJumpSerial == requestSerial && searchTarget == target
         val viewportOwner = searchViewportGuard.acquire()
         if (initialScrollDone) searchFallbackPosition = captureScrollPosition()
         // Also blocks disposal if cancellation releases the guard before onDispose runs.
@@ -1090,8 +1093,10 @@ fun ChatScreen(
         unconfirmedSearchViewport = false
         try {
             viewModel.awaitInitialMessageLoad()
-            if (searchFallbackPosition == null) searchFallbackPosition = viewModel.loadChatScrollPosition()
+            val fallback = searchFallbackPosition ?: viewModel.loadChatScrollPosition()
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (!isCurrentJump()) return@LaunchedEffect
+            searchFallbackPosition = fallback
             var failureMessage: String? = null
             val location = try {
                 val found = viewModel.loadMessageWindowForSearch(target)
@@ -1100,7 +1105,11 @@ fun ChatScreen(
                     target = target,
                     currentIds = { viewModel.messages.value.map { it.id } },
                     awaitRenderedIds = { awaitRenderedTimeline(target) },
-                    scroll = { index -> listState.scrollToItem(index); withFrameNanos { } },
+                    scroll = { index ->
+                        if (!isCurrentJump()) throw CancellationException("Search jump superseded")
+                        listState.scrollToItem(index)
+                        withFrameNanos { }
+                    },
                     isTargetVisible = { listState.layoutInfo.visibleItemsInfo.any { it.key == target } }
                 )
             } catch (cancelled: CancellationException) {
@@ -1110,19 +1119,28 @@ fun ChatScreen(
                 failureMessage = "无法定位消息：${failure.message.orEmpty()}"
                 null
             }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (!isCurrentJump()) return@LaunchedEffect
+            if (location == com.example.chatbar.domain.chat.ChatSearchLocation.INTERRUPTED) {
+                // Let the drag win. Allow paging but keep the bookmark until the user reads here.
+                unconfirmedSearchViewport = true
+                return@LaunchedEffect
+            }
             if (location == com.example.chatbar.domain.chat.ChatSearchLocation.FOUND) {
                 commitViewport()
                 searchTarget = null
             } else {
                 val restored = try {
                     viewModel.restoreMessageWindowAfterSearch(searchFallbackPosition?.anchorMessageId)
-                    restoreViewport(searchFallbackPosition)
+                    restoreViewport(searchFallbackPosition, ::isCurrentJump)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     false
                 }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!isCurrentJump()) return@LaunchedEffect
                 if (restored) {
                     commitViewport()
                     searchTarget = null

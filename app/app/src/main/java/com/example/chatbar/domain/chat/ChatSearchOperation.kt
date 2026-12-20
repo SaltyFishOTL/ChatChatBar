@@ -1,6 +1,7 @@
 package com.example.chatbar.domain.chat
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -26,7 +27,7 @@ internal suspend fun performChatSearch(
     }
 }
 
-internal enum class ChatSearchLocation { FOUND, MISSING, NOT_READY }
+internal enum class ChatSearchLocation { FOUND, MISSING, NOT_READY, INTERRUPTED }
 
 /** Confirm the target's identity after scrolling, since a paged layout can change while suspended. */
 internal suspend fun locateChatSearchResult(
@@ -44,7 +45,14 @@ internal suspend fun locateChatSearchResult(
         if (target !in currentIds()) return@withTimeoutOrNull ChatSearchLocation.MISSING
         val index = rendered.indexOf(target)
         if (index < 0) { kotlinx.coroutines.yield(); continue }
-        scroll(index)
+        try {
+            // MutatorMutex may reject the scroll or cancel its job when a drag wins.
+            // Keep that job separate from the navigation request and its timeout.
+            coroutineScope { scroll(index) }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            return@withTimeoutOrNull ChatSearchLocation.INTERRUPTED
+        }
         if (target !in currentIds()) return@withTimeoutOrNull ChatSearchLocation.MISSING
         if (isTargetVisible()) return@withTimeoutOrNull ChatSearchLocation.FOUND
         yield()

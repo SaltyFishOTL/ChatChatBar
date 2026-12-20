@@ -42,6 +42,34 @@ class ChatSearchOperationTest {
         assertSame(newer, state)
     }
 
+    @Test fun rejectedScrollLeavesNavigationActive() = runTest {
+        val ids = listOf("hit")
+        val result = locateChatSearchResult("hit", { ids }, { ids },
+            { throw CancellationException("drag already active") }, { fail(); false })
+        assertEquals(ChatSearchLocation.INTERRUPTED, result)
+        currentCoroutineContext().ensureActive()
+    }
+
+    @Test fun dragCancellingScrollJobLeavesNavigationActive() = runTest {
+        val ids = listOf("bookmark")
+        val result = locateChatSearchResult("bookmark", { ids }, { ids },
+            { currentCoroutineContext().cancel(); awaitCancellation() }, { fail(); false })
+        assertEquals(ChatSearchLocation.INTERRUPTED, result)
+        currentCoroutineContext().ensureActive()
+    }
+
+    @Test fun cancellingNavigationDuringScrollDoesNotReportInterruption() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val job = launch {
+            locateChatSearchResult("hit", { listOf("hit") }, { listOf("hit") },
+                { started.complete(Unit); awaitCancellation() }, { false })
+            fail("cancelled navigation returned a result")
+        }
+        started.await()
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+    }
+
     @Test fun normalScrollConfirmsTargetIdentity() = runTest {
         val ids = listOf("before", "target", "after"); var scrolled = -1
         assertEquals(ChatSearchLocation.FOUND, locateChatSearchResult("target", { ids }, { ids },
