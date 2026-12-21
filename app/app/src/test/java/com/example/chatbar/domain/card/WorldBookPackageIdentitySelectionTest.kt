@@ -29,4 +29,18 @@ class WorldBookPackageIdentitySelectionTest {
         val v1 = book("v1", 1); val v2 = book("v2", 2)
         assertEquals(v1, WorldBookReusePolicy.findReusable(v2, listOf(v1)))
     }
+
+    @Test fun aPayloadTieCannotBeResolvedByOrderOrByAnotherClaim() {
+        val a = book("a", 2).copy(description = "A")
+        val b = book("b", 2).copy(description = "B")
+        val remote = a.copy(id = "remote")
+        val other = b.copy(id = "other")
+        val duplicate = a.copy(id = "duplicate")
+        assertEquals(listOf(null, b), WorldBookReusePolicy.reusablePackagedDependencies(
+            listOf(remote, other), listOf(a, b, duplicate)))
+        assertEquals(listOf(a, null), WorldBookReusePolicy.reusablePackagedDependencies(
+            listOf(a, remote), listOf(duplicate, a)))
+        assertEquals(listOf(null, b), WorldBookReusePolicy.reusablePackagedDependencies(
+            listOf(remote, other), listOf(a.copy(description = "edited"), b)))
+    }
 }

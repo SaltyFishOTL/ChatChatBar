@@ -51,7 +51,7 @@ class PresetDependencyIdentityBoundaryTest {
         val runtime = RuntimeEnvironment.getApplication()
         fixtureArchive = File.createTempFile("preset-source-fixture-", ".zip", runtime.cacheDir)
         ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
-            for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json", "versions-card.json")) {
+            for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json", "versions-card.json", "twins.json", "swapped.json")) {
                 zip.putNextEntry(ZipEntry("assets/source-review/$name"))
                 requireNotNull(javaClass.getResourceAsStream("/pr27/source-review/$name")).use { it.copyTo(zip) }
                 zip.closeEntry()
@@ -66,6 +66,10 @@ class PresetDependencyIdentityBoundaryTest {
             .apply { isAccessible = true }.invoke(app, context)
         val field = ChatBarApp::class.java.getDeclaredField("instance").apply { isAccessible = true }
         previousApp = field.get(null); field.set(null, app)
+        reopen()
+    }
+
+    private fun reopen() {
         storage = JsonFileStorage(app)
         cards = CharacterRepository(storage); books = WorldBookRepository(storage)
         val formats = FormatCardRepository(storage); val rag = RagRepository(storage)
@@ -189,4 +193,25 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(1, books.getAll().size)
         assertArrayEquals(original, record("world_books", selected.id).readBytes())
     }
+    private suspend fun checkTwins(reverse: Boolean) {
+        fun preset(swapped: Boolean) = character.copy(
+            file = if (swapped) "source-review/swapped.json" else "source-review/twins.json",
+            worldBookPresetKeys = listOf("source", "source"))
+        val first = coldSelected(service.importEntryAsNew(preset(reverse)), 2)
+        val ids = first.associate { it.entries.single().content to it.id }
+        assertEquals(setOf("explicit one", "explicit two"), ids.keys)
+        assertEquals(2, books.getAll().size)
+        val original = first.associate { it.id to record("world_books", it.id).readBytes() }
+        for (swap in listOf(reverse, !reverse)) {
+            reopen()
+            val again = coldSelected(service.importEntryAsNew(preset(swap)), 2)
+            assertEquals(2, books.getAll().size)
+            val order = listOf("explicit two", "explicit one").let { if (swap) it.reversed() else it }
+            assertEquals(order.map { ids.getValue(it) }, again.map { it.id })
+            original.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+        }
+    }
+
+    @Test fun twinsStayBound(): Unit = runBlocking { checkTwins(false) }
+    @Test fun reversedTwinsStayBound(): Unit = runBlocking { checkTwins(true) }
 }

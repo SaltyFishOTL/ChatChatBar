@@ -87,9 +87,22 @@ object WorldBookReusePolicy {
         // on a set reduced by another selection or enlarged by materialization.
         if (allMatches.size == 1 && requests.size == 1) return available.singleOrNull()
         val version = source.sourcePresetVersion ?: return null
-        if (requests.count { it.sourcePresetVersion == version } != 1) return null
-        return available.singleOrNull { it.sourcePresetVersion == version }
+        val sameVersion = requests.filter { it.sourcePresetVersion == version }
+        val stored = allMatches.filter { it.sourcePresetVersion == version }
+        if (sameVersion.size == 1) return available.singleOrNull { it.sourcePresetVersion == version }
+
+        // Import regenerates ids and timestamps and may rename a colliding title.
+        // Match only one-to-one payloads in the original groups, before removing
+        // claimed rows. Identical content or local edits must not be guessed.
+        val payload = source.importPayload()
+        if (sameVersion.count { it.importPayload() == payload } != 1) return null
+        return stored.singleOrNull { it.importPayload() == payload }?.takeUnless { it.id in taken }
     }
+
+    private fun WorldBook.importPayload() = copy(
+        id = "", name = "", entries = entries.map { it.copy(id = "") },
+        createdAt = 0, updatedAt = 0
+    )
 
     private fun nameFallback(
         source: WorldBook,
