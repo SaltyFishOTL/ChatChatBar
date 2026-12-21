@@ -45,6 +45,25 @@ class SpeakerMigrationIsolationTest {
         fun state() = File(root, "entities/character_speaker_migration_state.json")
     }
     private fun fixture() = Fixture(temp.newFolder())
+    @Test fun resumedDeletionBeforeFirstReadAllowsHealthyRowsAndLaterMigrations(): Unit = runBlocking {
+        val f = fixture()
+        val bad = f.put("bad", "{broken")
+        val broken = bad.readBytes()
+        val healthy = f.put("healthy", raw("healthy", 30))
+        val target = f.put("gone", raw("gone", 10))
+        assertTrue(f.repository.deleteWhen("gone") { it.id == "gone" })
+        assertFalse(target.exists())
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertEquals("healthy", f.repository.getAll().single().id)
+        assertEquals(listOf("Alice", "Alice (2)"), f.repository.characters.first().single().characters.map { it.name })
+        assertTrue(healthy.isFile)
+        assertTrue(f.state().isFile)
+        WorldBookMigration(f.storage, f.repository, WorldBookRepository(f.storage)).run()
+        assertTrue(File(f.root, "entities/world_book_migration_state.json").isFile)
+        assertFalse(target.exists())
+        assertArrayEquals(broken, bad.readBytes())
+    }
+
     @Test fun committedNamesSurviveUnreadableNeighborAndStartupContinues(): Unit = runBlocking {
         val f = fixture()
         val original = raw("healthy", 30)

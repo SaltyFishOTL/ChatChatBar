@@ -52,4 +52,31 @@ class PublishedEntityCacheTest {
         assertEquals(listOf(Item("a", "A"), other), cache.current)
         cache.removed("a"); assertEquals(listOf(other), cache.current)
     }
+
+    @Test fun deletionAloneIsNotAReadAndEvenAnEmptyDiskLoadEstablishesStrictness(): Unit = runBlocking {
+        val cache = cache()
+        cache.removed("gone")
+        cache.reload { strict -> assertFalse(strict); emptyList() }
+        cache.removed("other")
+        cache.reload { strict -> assertTrue(strict); emptyList() }
+    }
+
+    @Test fun cancelledFirstLoadAfterDeletionCanRetryAndRetainsPublishedRows(): Unit = runBlocking {
+        val cache = cache()
+        cache.removed("gone")
+        val cancelled = launch(start = CoroutineStart.UNDISPATCHED) {
+            cache.reload { strict -> assertFalse(strict); awaitCancellation() }
+        }
+        cancelled.cancelAndJoin()
+        assertTrue(cancelled.isCancelled)
+        val item = Item("kept", "Retained")
+        cache.published(item)
+        cache.reloadAfterCommit("saved") { strict ->
+            assertTrue(strict)
+            throw java.io.IOException("unreadable")
+        }
+        assertEquals(listOf(item), cache.current)
+        cache.removed(item.id)
+        cache.reload { strict -> assertFalse(strict); emptyList() }
+    }
 }
