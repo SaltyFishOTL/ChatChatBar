@@ -292,7 +292,7 @@ fun MainNavigation(
                         )
                     }
                     entry<ChatRoute> { key ->
-                        ChatScreen(sessionId = key.sessionId, onBack = ::popBackStack,
+                        ChatScreen(sessionId = key.sessionId, onBack = ::popBackStack, initialMessageId = key.messageId,
                             onEditCharacter = { id -> pushRoute(CharacterEditRoute(characterId = id)) })
                     }
                     entry<CharacterEditRoute> { key ->

@@ -90,6 +90,7 @@ fun HomeScreen(
         greetingBusy = false
         android.widget.Toast.makeText(greetingContext, error.message ?: "创建会话失败", android.widget.Toast.LENGTH_LONG).show()
     }
+    var searchOpen by remember { mutableStateOf(false) }
     var showStartDialog by remember { mutableStateOf(false) }
     var showRagNotice by remember { mutableStateOf(false) }
     var actionSession by remember { mutableStateOf<ChatSession?>(null) }
@@ -122,6 +123,7 @@ fun HomeScreen(
                     )
                 },
                 actions = {
+                    CbIconButton(AppIcons.Search, "搜索会话与消息", { searchOpen = true })
                     CbIconButton(
                         AppIcons.Image,
                         "生图工具",
@@ -220,6 +222,13 @@ fun HomeScreen(
             }
         }
     }
+
+    if (searchOpen) com.example.chatbar.ui.components.ChatSearchDialog(
+        sessionId = null, onDismiss = { searchOpen = false }, onSelect = { hit ->
+            searchOpen = false
+            onNavigate(ChatRoute(hit.sessionId, hit.messageId))
+        }
+    )
 
     greetingCardId?.let { id ->
         val card = characters.firstOrNull { it.id == id }

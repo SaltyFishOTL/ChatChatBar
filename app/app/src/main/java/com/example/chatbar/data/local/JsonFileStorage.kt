@@ -304,6 +304,7 @@ class JsonFileStorage(private val context: Context) {
         action: suspend (T) -> Unit
     ) {
         for (id in listEntityIdsUncached(entityType)) {
+            currentCoroutineContext().ensureActive()
             val record = try {
                 loadEntity(entityType, id, serializer, requireReadable = true)
             } catch (error: IOException) {
@@ -465,6 +466,85 @@ class JsonFileStorage(private val context: Context) {
                 if (error is CancellationException) throw error
                 if (requireReadable) throw IOException("无法读取本地记录", error)
                 null
+            }
+        }
+    }
+
+    /** Scoped to one search dialog and serializer pair. Never trust a filename or timestamp alone. */
+    internal class SelectionMemo<H : Any, T : Any> {
+        companion object { const val MAX_ROWS = 1280 }
+        // A new cursor per search keeps admission independent of cancelled or concurrent queries.
+        class Scan<H : Any, T : Any>(val memo: SelectionMemo<H, T>) {
+            val buffer = ByteArray(2049)
+            private var remaining = MAX_ROWS
+            fun admit(): Boolean {
+                if (remaining == 0) return false
+                remaining--
+                return true
+            }
+        }
+        data class MemoRow<H, T>(val bytes: ByteArray, val owner: H, val value: T)
+        private val rows = object : LinkedHashMap<String, MemoRow<H, T>>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemoRow<H, T>>) =
+                size > MAX_ROWS
+        }
+        fun find(id: String, bytes: ByteArray) = rows[id]?.takeIf { it.bytes.contentEquals(bytes) }
+        fun store(id: String, bytes: ByteArray, owner: H, value: T) {
+            rows[id] = MemoRow(bytes, owner, value)
+        }
+    }
+
+    /** Select by a declared JSON projection before decoding the full DTO.
+     * Both reads share the record lock; app writers cannot change ownership between them.
+     * Unknown/corrupt ownership is an error, never evidence that a record is unrelated.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any, H : Any> loadEntityIfSelected(
+        entityType: String,
+        id: String,
+        serializer: KSerializer<T>,
+        selectionSerializer: KSerializer<H>,
+        scan: SelectionMemo.Scan<H, T>? = null,
+        select: (H) -> Boolean
+    ): T? = mutexFor(entityType).withStorageAccess {
+        withContext(Dispatchers.IO) {
+            val file = entityFile(entityType, id)
+            try {
+                // Access to this dialog memo is serialized by the chat_messages storage lock.
+                // Large records retain the streaming path. Never cache a prefix.
+                val selection = openSerializedInput(file).use { input ->
+                    if (scan == null || entityType != "chat_messages") {
+                        return@use json.decodeFromStream(selectionSerializer, input)
+                    }
+                    val buffer = scan.buffer
+                    var n = 0
+                    while (n < buffer.size) {
+                        val count = input.read(buffer, n, buffer.size - n)
+                        if (count < 0) break
+                        n += count
+                    }
+                    if (n == buffer.size) {
+                        // Consume the prefix and remainder as one stream, without opening a probe file.
+                        return@use json.decodeFromStream(selectionSerializer,
+                            java.io.SequenceInputStream(buffer.inputStream(), input))
+                    }
+                    // Reuse the first bounded set of short rows. Never churn it with the scan tail.
+                    val bytes = if (scan.admit()) buffer.copyOf(n) else null
+                    val row = bytes?.let { scan.memo.find(id, it) }
+                    val owner = row?.owner ?: json.decodeFromStream(selectionSerializer, buffer.inputStream(0, n))
+                    currentCoroutineContext().ensureActive()
+                    if (!select(owner)) return@withContext null
+                    return@withContext row?.value ?: json.decodeFromStream(serializer, buffer.inputStream(0, n)).also {
+                        if (bytes != null) scan.memo.store(id, bytes, owner, it)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (select(selection)) decodeStoredJson(file, serializer) else null
+            } catch (_: NoSuchFileException) {
+                null
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw IOException("无法读取本地记录或确认归属", error)
             }
         }
     }
