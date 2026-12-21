@@ -3,6 +3,9 @@ package com.example.chatbar.data.repository
 import android.content.ContextWrapper
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.*
+import com.example.chatbar.domain.card.CharacterMediaCleanup
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -152,5 +155,92 @@ class RepositoryCachePublicationBoundaryTest {
         assertTrue(encoded);assertTrue(publishing.isCancelled)
         assertArrayEquals(original,f.file("world_books","w").readBytes())
         assertEquals("Before",f.books.getAll().single{it.id=="w"}.name)
+    }
+
+    private class PausedCharacters(private val person: CharacterInfo) : AbstractList<CharacterInfo>() {
+        val entered = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+        override val size = 1
+        override fun get(index: Int): CharacterInfo {
+            require(index == 0)
+            if (entered.complete(Unit)) check(resume.await(30, TimeUnit.SECONDS))
+            return person
+        }
+    }
+
+    @Test fun deletionQueuedDuringFreezeCannotBeUndoneByEarlierSave(): Unit = runBlocking {
+        val f = Fixture()
+        val avatar = File(f.root, "images/owned.png").apply { parentFile.mkdirs(); writeText("synthetic") }
+        val original = f.card.copy(avatar = avatar.absolutePath)
+        f.cards.save(original)
+        val paused = PausedCharacters(original.characters.single())
+        val save = async { f.cards.save(original.copy(name = "Progress", characters = paused)) }
+        val observed = CompletableDeferred<String>()
+        // Start the actual conditional deletion up to its first suspension while
+        // the serializer is reading the list. No scheduler sleeps or mock storage.
+        val deletion = try {
+            withTimeout(30_000) { paused.entered.await() }
+            async(start = CoroutineStart.UNDISPATCHED) {
+                check(f.cards.deleteWhen(original.id) { observed.complete(it.name); true })
+                CharacterMediaCleanup.deleteUnreferenced(f.storage, listOf(avatar.absolutePath))
+            }
+        } finally {
+            paused.resume.countDown()
+        }
+        deletion.await()
+        save.await()
+        assertFalse("an earlier save recreated the deleted file", f.file("character_cards", original.id).exists())
+        assertEquals("Progress", observed.await())
+        assertNull(f.cards.getById(original.id))
+        assertTrue(f.cards.cachedCharacters.isEmpty())
+        assertNull(CharacterRepository(JsonFileStorage(f.context)).getById(original.id))
+        assertFalse(avatar.exists())
+        val recreated = f.card.copy(name = "Explicit recreation")
+        f.cards.save(recreated)
+        assertEquals(recreated, f.cards.cachedCharacters.single())
+        assertEquals(recreated, CharacterRepository(JsonFileStorage(f.context)).getById(original.id))
+    }
+
+    @Test fun deletionOfOlderSnapshotMustNotRemoveUpdatedCardOrSharedMedia(): Unit = runBlocking {
+        val f = Fixture()
+        val avatar = File(f.root, "images/shared.png").apply { parentFile.mkdirs(); writeText("shared") }
+        val original = f.card.copy(avatar = avatar.absolutePath)
+        f.cards.save(original)
+        f.cards.save(original.copy(id = "other"))
+        val paused = PausedCharacters(original.characters.single())
+        val save = async { f.cards.save(original.copy(name = "Progress", characters = paused)) }
+        val deletion = try {
+            withTimeout(30_000) { paused.entered.await() }
+            async(start = CoroutineStart.UNDISPATCHED) { f.cards.deleteWhen(original.id) { it == original } }
+        } finally {
+            paused.resume.countDown()
+        }
+        save.await()
+        assertFalse(deletion.await())
+        assertEquals("Progress", f.cards.getById(original.id)?.name)
+        assertTrue(f.cards.deleteWhen(original.id) { it.name == "Progress" })
+        CharacterMediaCleanup.deleteUnreferenced(f.storage, listOf(avatar.absolutePath))
+        assertEquals("shared", avatar.readText())
+        assertEquals("other", f.cards.cachedCharacters.single().id)
+    }
+
+    @Test fun cancellingDuringFreezeReleasesOrderWithoutPublishing(): Unit = runBlocking {
+        val f = Fixture()
+        f.cards.save(f.card)
+        val file = f.file("character_cards", f.card.id)
+        val original = file.readBytes()
+        val paused = PausedCharacters(f.card.characters.single())
+        val save = launch { f.cards.save(f.card.copy(name = "Cancelled", characters = paused)) }
+        try {
+            withTimeout(30_000) { paused.entered.await() }
+            save.cancel()
+        } finally {
+            paused.resume.countDown()
+        }
+        save.join()
+        assertTrue(save.isCancelled)
+        assertArrayEquals(original, file.readBytes())
+        assertEquals(f.card, f.cards.cachedCharacters.single())
+        assertTrue(f.cards.deleteWhen(f.card.id) { it == f.card })
     }
 }

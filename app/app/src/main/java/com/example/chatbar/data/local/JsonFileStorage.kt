@@ -409,11 +409,13 @@ class JsonFileStorage(private val context: Context) {
     internal suspend fun <T : Any> saveEntityWithPublication(
         entityType: String, id: String, entity: T, serializer: KSerializer<T>,
         onPublished: ((T) -> Unit)? = null
-    ) = withContext(Dispatchers.IO) {
-        val caller = currentCoroutineContext()
-        caller.ensureActive()
-        val planned = if (onPublished == null) entity else freezeForPublication(entity, serializer)
-        mutateEntities(entityType) {
+    ) = mutateEntities(entityType) {
+        // Queue before dispatch and snapshotting so a later delete or update
+        // cannot commit first and then be overwritten by this older save.
+        withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            val planned = if (onPublished == null) entity else freezeForPublication(entity, serializer)
             caller.ensureActive()
             val file = entityFile(entityType, id)
             writeJsonFile(file, planned, serializer,
