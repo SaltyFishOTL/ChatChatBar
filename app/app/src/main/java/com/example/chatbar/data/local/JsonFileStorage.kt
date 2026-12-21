@@ -23,6 +23,10 @@ import java.io.File
 import java.io.InputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.io.Reader
+import java.io.Writer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -332,6 +336,14 @@ class JsonFileStorage(private val context: Context) {
     private fun <T : Any> writeJsonFile(
         file: File, entity: T, serializer: KSerializer<T>,
         checkActive: () -> Unit = {}, onPublished: ((T) -> Unit)? = null
+    ) = writeJsonFileAtomically(
+        file, write = { json.encodeToStream(serializer, entity, it) },
+        checkActive = checkActive, publish = { onPublished?.invoke(entity) }
+    )
+
+    private fun writeJsonFileAtomically(
+        file: File, write: (OutputStream) -> Unit, validate: (File) -> Unit = {},
+        checkActive: () -> Unit = {}, publish: () -> Unit = {}
     ) {
         // Android's backup rules exclude the settings file and its interrupted writes.
         val stagingDir = if (file.name == "app_settings.json" && file.parentFile?.name == ENTITIES_DIR) {
@@ -340,8 +352,9 @@ class JsonFileStorage(private val context: Context) {
         val tempFile = File(stagingDir, ".${file.name}.${UUID.randomUUID()}.tmp")
         try {
             tempFile.outputStream().buffered().use { output ->
-                json.encodeToStream(serializer, entity, output)
+                write(output)
             }
+            validate(tempFile)
             checkActive()
             SaveSlotRestoreJournal.captureEntityChange(file)
             checkActive()
@@ -356,7 +369,7 @@ class JsonFileStorage(private val context: Context) {
                 Files.move(tempFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
             // Commit the repository view before storage observers can cancel this job.
-            onPublished?.invoke(entity)
+            publish()
         } finally {
             tempFile.delete()
         }
@@ -407,6 +420,59 @@ class JsonFileStorage(private val context: Context) {
                 checkActive = { caller.ensureActive() }, onPublished = onPublished)
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value + (id to planned)
+        }
+    }
+
+    /** Narrow migration rewrite: publish only if the latest typed row still matches.
+     * The transformer owns the raw representation; validate before journal/move/cache publication. */
+    internal suspend fun <T : Any> rewriteEntityIfUnchanged(
+        entityType: String, id: String, expected: T, planned: T, serializer: KSerializer<T>,
+        checkAdmission: () -> Unit, onPublished: ((T) -> Unit)? = null,
+        rewrite: (Reader, Writer) -> Unit
+    ): Boolean = mutateEntities(entityType, changedIds = { setOf(id) }) {
+        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+            checkAdmission()
+            val directory = entityDir(entityType).canonicalFile
+            val file = entityFile(entityType, id)
+            require(id.isNotBlank() && file.name == "$id.json" && file.canonicalFile.parentFile == directory) {
+                "非法实体存储 ID：$id"
+            }
+            if (Files.notExists(file.toPath())) {
+                val flow = getCacheFlow<T>(entityType)
+                flow.value = flow.value - id
+                return@withContext false
+            }
+            val current = decodeStoredJson(file, serializer)
+            if (current != expected) {
+                val flow = getCacheFlow<T>(entityType)
+                flow.value = flow.value + (id to current)
+                return@withContext false
+            }
+            checkAdmission()
+            // Once admitted, a raw migration finishes in the protected section even if
+            // its caller is cancelled. Publish the validated DTO only after the move.
+            var validated: T? = null
+            writeJsonFileAtomically(file, write = { output ->
+                openSerializedInput(file).use { input ->
+                    val decoder = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+                    java.io.InputStreamReader(input, decoder).buffered().use { reader ->
+                        java.io.OutputStreamWriter(output, Charsets.UTF_8).buffered().also { writer ->
+                            rewrite(reader, writer)
+                            writer.flush()
+                        }
+                    }
+                }
+            }, validate = { staged ->
+                val decoded = decodeStoredJson(staged, serializer)
+                check(decoded == planned) {
+                    "迁移改动超出预期，原文件已保留"
+                }
+                validated = decoded
+            }, publish = { onPublished?.invoke(checkNotNull(validated)) })
+            val flow = getCacheFlow<T>(entityType)
+            flow.value = flow.value + (id to planned)
+            true
         }
     }
 

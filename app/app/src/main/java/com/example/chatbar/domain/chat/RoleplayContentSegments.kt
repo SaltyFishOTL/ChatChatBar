@@ -84,7 +84,7 @@ private fun parseRoleplayTextSegments(content: String, visible: VisibleRoleplayT
             if (segment.kind == RoleplaySegmentKind.STATUS || isLongDashWrappedSegment(segment, visible)) {
                 listOf(segment)
             } else {
-                splitRoleplayMarkers(segment, visible, visible.literalCode)
+                splitRoleplayMarkers(content, segment, visible)
             }
         }
         .filter { it.rawText.isNotBlank() || it.displayText.isNotBlank() }
@@ -745,18 +745,20 @@ private fun isLongDashWrappedSegment(segment: RoleplayTextSegment, visible: Visi
 }
 
 private fun splitRoleplayMarkers(
+    content: String,
     segment: RoleplayTextSegment,
     visible: VisibleRoleplayText,
-    literalCode: List<IntRange>,
 ): List<RoleplayTextSegment> {
+    val literalCode = visible.literalCode
     val start = segmentVisibleStart(segment, visible)
     val end = segmentVisibleEnd(segment, visible)
     val segments = mutableListOf<RoleplayTextSegment>()
     var cursor = start
     while (cursor < end) {
         val nextDialogue = findNextDialogueOpen(visible.text, cursor, end, literalCode)
-        val nextThought = findNextThoughtOpen(visible.text, cursor, end, literalCode)
-        val next = listOf(nextDialogue, nextThought).filter { it >= 0 }.minOrNull() ?: -1
+        val thoughtSearchEnd = if (nextDialogue >= 0) nextDialogue else end
+        val nextThought = findNextThoughtOpen(content, visible, cursor, thoughtSearchEnd)
+        val next = if (nextThought >= 0) nextThought else nextDialogue
         if (next < 0) {
             addTextSegment(segments, visible, RoleplaySegmentKind.NARRATION, cursor, end)
             break
@@ -908,11 +910,18 @@ private fun findDialogueClose(
     return if (parenthesisClose < end) parenthesisClose + 1 else bracketClose + 1
 }
 
-private fun findNextThoughtOpen(text: String, start: Int, end: Int, literalCode: List<IntRange>): Int {
-    var index = start
-    while (index < end) {
-        if (isThoughtBracketOpen(text[index]) && literalCode.none { index in it }) return index
-        index++
+private fun findNextThoughtOpen(content: String, visible: VisibleRoleplayText, start: Int, end: Int): Int {
+    for (index in start until end) {
+        val char = visible.text[index]
+        if (!isThoughtBracketOpen(char) || visible.literalCode.any { index in it }) continue
+        if (char == '『') return index
+
+        // 「 和 ｢ 也用于普通引用，必须直接标注角色名，不能沿用上一段的角色。
+        val prefix = findRoleplaySpeakerPrefix(content, visible.rawIndexes[index], visible.rawIndexes[start])
+            ?: continue
+        if (prefix.speakerName.isNullOrBlank()) continue
+        val marker = visible.rawIndexes.binarySearch(prefix.start)
+        if (marker >= 0 && visible.literalCode.none { marker in it }) return index
     }
     return -1
 }

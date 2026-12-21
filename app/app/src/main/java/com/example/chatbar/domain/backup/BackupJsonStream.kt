@@ -28,6 +28,7 @@ internal class BackupJsonStream(
     private val observeObject: (List<String>, Boolean) -> Unit = { _, _ -> },
     private val observeString: (List<String>) -> Writer? = { null },
     private val observeValue: (List<String>) -> Writer? = { null },
+    private val captureFieldAt: (List<String>) -> Boolean = { true },
     private val mapPath: (String, List<String>) -> String
 ) {
     private var look = input.read()
@@ -62,6 +63,11 @@ internal class BackupJsonStream(
         writeTake()
     }
 
+    // These names designate inline media only as root collections. Nested map
+    // keys and polymorphic extension fields remain ordinary DTO input.
+    private fun isInlineMediaMap(path: List<String>): Boolean =
+        path.size == 1 && (path[0] == "imageResources" || path[0] == "audioResources")
+
     private fun value(field: String?, depth: Int) {
         require(depth <= 128) { "JSON 嵌套过深" }
         whitespace()
@@ -73,8 +79,8 @@ internal class BackupJsonStream(
                 whitespace()
                 val keys = hashSetOf<String>()
                 val destination = output
-                val suppress = validationSkeleton && depth == 1 &&
-                    (field == "imageResources" || field == "audioResources")
+                val inlineMediaMap = isInlineMediaMap(objectPath)
+                val suppress = validationSkeleton && inlineMediaMap
                 if (suppress) output = discardWriter
                 if (look != '}'.code) while (true) {
                     whitespace()
@@ -86,7 +92,8 @@ internal class BackupJsonStream(
                     whitespace()
                     expect(':')
                     if (field != null) ancestors.add(field)
-                    val resourceRecord = if (resourceKey && validationSkeleton) java.io.StringWriter() else null
+                    // Only declared root media maps own inline archive records.
+                    val resourceRecord = if (!suppressEffects && inlineMediaMap && validationSkeleton) java.io.StringWriter() else null
                     val currentOutput = output
                     if (resourceRecord != null) output = resourceRecord
                     val valueObserver = if (suppressEffects) null else observeValue(ancestors + key)
@@ -138,7 +145,7 @@ internal class BackupJsonStream(
                 val suppress = validationSkeleton && depth == 1 &&
                     field in setOf("messages", "vectorChunks", "voiceMessages", "turns")
                 if (look != ']'.code) while (true) {
-                    val record = if (suppress) java.io.StringWriter() else null
+                    val record = if (suppress && !suppressEffects) java.io.StringWriter() else null
                     if (record != null) output = record
                     value(field, depth + 1)
                     if (record != null) {
@@ -156,17 +163,17 @@ internal class BackupJsonStream(
                 val resource = !suppressEffects && field != null && BackupDataRegistry.isResourceField(field, ancestors)
                 val modal = !suppressEffects && editorDraft && depth == 1 && field == "openModalState"
                 val identity = !suppressEffects && field == "id" && depth == 1
-                val captureField = !suppressEffects && field in capturedFields
+                val captureField = !suppressEffects && field != null && field in capturedFields && captureFieldAt(ancestors + field)
                 val mapped = !suppressEffects && field in mappedFields
-                val strip = validationSkeleton && (field == "encodedVibe" ||
-                    (field == "data" && ancestors.any { it == "imageResources" || it == "audioResources" }))
+                val inlineMediaData = field == "data" && ancestors.size == 2 &&
+                    isInlineMediaMap(ancestors.subList(0, 1))
+                val strip = validationSkeleton && (field == "encodedVibe" || inlineMediaData)
                 val destination = output
                 val bounded = if (validationSkeleton && !strip && !resource && !identity) BoundedStringWriter() else null
                 if (strip) output = discardWriter else if (bounded != null) output = bounded
                 val text = string(capture = resource || identity || captureField || mapped || modal, observePrefix = !suppressEffects && field == "encodedVibe",
                     observer = if (suppressEffects) null else observeString(ancestors + listOfNotNull(field)),
-                    base64 = validationSkeleton && field == "data" &&
-                        ancestors.any { it == "imageResources" || it == "audioResources" })
+                    base64 = !suppressEffects && validationSkeleton && inlineMediaData)
                 output = destination
                 if (identity) observeId(text)
                 if (captureField) observeField(ancestors + field!!, text)
