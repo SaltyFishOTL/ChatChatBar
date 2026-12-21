@@ -53,7 +53,7 @@ class PresetDependencyIdentityBoundaryTest {
         ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
             for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json", "versions-card.json", "twins.json", "swapped.json")) {
                 zip.putNextEntry(ZipEntry("assets/source-review/$name"))
-                requireNotNull(javaClass.getResourceAsStream("/pr27/source-review/$name")).use { it.copyTo(zip) }
+                zip.write(presetFixtureJson(name).toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
             }
         }

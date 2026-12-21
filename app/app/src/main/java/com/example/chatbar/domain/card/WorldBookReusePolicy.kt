@@ -86,10 +86,12 @@ object WorldBookReusePolicy {
         // Local-edit compatibility depends on the original stored set, never
         // on a set reduced by another selection or enlarged by materialization.
         if (allMatches.size == 1 && requests.size == 1) return available.singleOrNull()
-        val version = source.sourcePresetVersion ?: return null
+        val version = source.sourcePresetVersion
         val sameVersion = requests.filter { it.sourcePresetVersion == version }
         val stored = allMatches.filter { it.sourcePresetVersion == version }
-        if (sameVersion.size == 1) return available.singleOrNull { it.sourcePresetVersion == version }
+        // With competing declarations, absence of a version is not enough
+        // to claim a local row. Require a unique unversioned payload below.
+        if (version != null && sameVersion.size == 1) return available.singleOrNull { it.sourcePresetVersion == version }
 
         // Import regenerates ids and timestamps and may rename a colliding title.
         // Match only one-to-one payloads in the original groups, before removing

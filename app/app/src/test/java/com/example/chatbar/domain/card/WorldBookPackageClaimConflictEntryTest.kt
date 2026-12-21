@@ -45,6 +45,10 @@ class WorldBookPackageClaimConflictEntryTest {
             .apply { isAccessible = true }.invoke(app, RuntimeEnvironment.getApplication())
         val instance = ChatBarApp::class.java.getDeclaredField("instance").apply { isAccessible = true }
         previousApp = instance.get(null); instance.set(null, app)
+        reopen()
+    }
+
+    private fun reopen() {
         storage = JsonFileStorage(app)
         cards = CharacterRepository(storage); books = WorldBookRepository(storage)
         val formats = FormatCardRepository(storage)
@@ -101,6 +105,15 @@ class WorldBookPackageClaimConflictEntryTest {
                 assertEquals("shared", specific.id); assertEquals("LOCAL_EDIT", specific.entries.single().content)
                 assertEquals(1, specific.sourcePresetVersion); assertEquals(2, books.getAll().size)
                 assertEquals(setOf("PACK_A", "LOCAL_EDIT"), com.example.chatbar.domain.worldbook.WorldBookEngine().evaluateAll(selected, emptyList()).map { it.entry.content }.toSet())
+
+                val bytes = record("world_books", unknown.id).readBytes()
+                reopen()
+                val again = transfers.importNew(transfers.decode(storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)))
+                val reloaded = CharacterRepository(JsonFileStorage(app)).getById(again.id, requireReadable = true)!!
+                assertEquals(2, books.getAll().size)
+                assertEquals(cold.worldBookIds, reloaded.worldBookIds)
+                assertArrayEquals(bytes, record("world_books", unknown.id).readBytes())
+                before.forEach { (file, original) -> assertArrayEquals(file.name, original, file.readBytes()) }
             } else {
                 assertEquals(setOf("PACK_A", "PACK_B"), selected.map { it.entries.single().content }.toSet())
                 assertFalse("shared" in cold.worldBookIds)

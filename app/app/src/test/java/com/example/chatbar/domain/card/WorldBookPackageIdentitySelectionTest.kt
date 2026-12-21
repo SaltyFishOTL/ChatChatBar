@@ -43,4 +43,17 @@ class WorldBookPackageIdentitySelectionTest {
         assertEquals(listOf(null, b), WorldBookReusePolicy.reusablePackagedDependencies(
             listOf(remote, other), listOf(a.copy(description = "edited"), b)))
     }
+
+    @Test fun unversionedFallbackNeedsUniqueContentInTheUnversionedGroup() {
+        val unknown = book("shared", null).copy(description = "A")
+        val specific = book("shared", 1).copy(description = "B")
+        val local = specific.copy(description = "local edit")
+        val copy = unknown.copy(id = "saved")
+        fun resolve(vararg others: WorldBook) = WorldBookReusePolicy.reusablePackagedDependencies(
+            listOf(unknown, specific), listOf(local, *others))
+        assertEquals(listOf(copy, local), resolve(copy))
+        assertEquals(listOf(null, local), resolve(copy.copy(sourcePresetVersion = 2)))
+        assertEquals(listOf(null, local), resolve(copy.copy(description = "edited")))
+        assertEquals(listOf(null, local), resolve(copy, copy.copy(id = "duplicate")))
+    }
 }
