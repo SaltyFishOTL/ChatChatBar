@@ -45,7 +45,11 @@ fun ChatSearchDialog(
     CbDialog(onDismissRequest = onDismiss, title = if (sessionId == null) "搜索会话与消息" else "搜索此会话",
         dismiss = { CbButton(text = "关闭", onClick = onDismiss) }) {
         CbInput(query, { query = it }, placeholder = "输入要查找的文字", modifier = Modifier.fillMaxWidth())
-        CbText("搜索已保存的当前正文，不含其他备选、思考和独立存档。", color = ChatBarTheme.colors.mutedForeground)
+        CbText(
+            if (sessionId == null) "搜索会话名称、角色卡名称与人物名、玩家设定、部分会话设置和当前正文。资料结果打开会话，正文结果定位消息。"
+            else "搜索已保存的当前正文，不含其他备选、思考和独立存档。",
+            color = ChatBarTheme.colors.mutedForeground
+        )
         when {
             query.isBlank() -> CbText("输入关键词开始查找")
             busy -> CbText("正在查找…")
