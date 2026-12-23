@@ -13,6 +13,7 @@ import com.example.chatbar.domain.worldbook.WorldBookEngine
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.serialization.json.*
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -51,6 +52,11 @@ class PresetDependencyIdentityBoundaryTest {
         val runtime = RuntimeEnvironment.getApplication()
         fixtureArchive = File.createTempFile("preset-source-fixture-", ".zip", runtime.cacheDir)
         ZipOutputStream(fixtureArchive.outputStream()).use { zip ->
+            val twins = Json.parseToJsonElement(presetFixtureJson("twins.json")).jsonObject
+            val single = JsonArray(twins.getValue("worldBooks").jsonArray.take(1))
+            zip.putNextEntry(ZipEntry("assets/source-review/single.json"))
+            zip.write(JsonObject(twins + ("worldBooks" to single)).toString().toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
             for (name in listOf("card.json", "world.json", "other.json", "same-name-other.json", "same-id-other.json", "collision-card.json", "blank-card.json", "versions-card.json", "twins.json", "swapped.json")) {
                 zip.putNextEntry(ZipEntry("assets/source-review/$name"))
                 zip.write(presetFixtureJson(name).toByteArray(Charsets.UTF_8))
@@ -193,6 +199,21 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(1, books.getAll().size)
         assertArrayEquals(original, record("world_books", selected.id).readBytes())
     }
+    @Test fun singleAfterTwinsKeepsOriginalBindingAcrossColdImports(): Unit = runBlocking {
+        val twins = character.copy(file = "source-review/twins.json")
+        val first = coldSelected(service.importEntryAsNew(twins), 2)
+        val target = first.single { it.entries.single().content == "explicit two" }
+        assertNotEquals("explicit-2", target.id)
+        val originals = first.associate { it.id to record("world_books", it.id).readBytes() }
+        repeat(2) {
+            reopen()
+            val selected = coldSelected(service.importEntryAsNew(character.copy(file = "source-review/single.json")), 1)
+            assertEquals(2, books.getAll().size)
+            assertEquals(target.id, selected.single().id)
+            originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+        }
+    }
+
     private suspend fun checkTwins(reverse: Boolean) {
         fun preset(swapped: Boolean) = character.copy(
             file = if (swapped) "source-review/swapped.json" else "source-review/twins.json",

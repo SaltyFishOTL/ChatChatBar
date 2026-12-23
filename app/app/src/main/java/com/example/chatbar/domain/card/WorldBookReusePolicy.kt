@@ -91,7 +91,10 @@ object WorldBookReusePolicy {
         val stored = allMatches.filter { it.sourcePresetVersion == version }
         // With competing declarations, absence of a version is not enough
         // to claim a local row. Require a unique unversioned payload below.
-        if (version != null && sameVersion.size == 1) return available.singleOrNull { it.sourcePresetVersion == version }
+        if (version != null && sameVersion.size == 1) {
+            // A single requested book may still have multiple local siblings.
+            available.singleOrNull { it.sourcePresetVersion == version }?.let { return it }
+        }
 
         // Import regenerates ids and timestamps and may rename a colliding title.
         // Match only one-to-one payloads in the original groups, before removing
