@@ -3,6 +3,8 @@ package com.example.chatbar.data.repository
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.WorldBook
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class WorldBookRepository(private val storage: JsonFileStorage) {
 
@@ -14,12 +16,16 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
     val worldBooks: Flow<List<WorldBook>> = projection.values
     val refreshWarning: Flow<String?> = projection.refreshWarning
 
-    private var initialized = false
+    private val initializationMutex = Mutex()
+    @Volatile private var initialized = false
 
     suspend fun initialize() {
         if (initialized) return
-        refreshCache()
-        initialized = true
+        initializationMutex.withLock {
+            if (initialized) return
+            refreshCache()
+            initialized = true
+        }
     }
 
     private suspend fun refreshCache() {

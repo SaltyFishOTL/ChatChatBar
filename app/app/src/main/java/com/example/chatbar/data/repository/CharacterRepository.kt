@@ -9,6 +9,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 角色卡片仓库
@@ -24,13 +26,17 @@ class CharacterRepository(private val storage: JsonFileStorage) {
     val refreshWarning: Flow<String?> = projection.refreshWarning
     internal val cachedCharacters: List<CharacterCard> get() = projection.current
 
-    private var initialized = false
+    private val initializationMutex = Mutex()
+    @Volatile private var initialized = false
 
     /** 初始化 - 从磁盘加载全部角色卡 */
     suspend fun initialize() {
         if (initialized) return
-        refreshCache()
-        initialized = true
+        initializationMutex.withLock {
+            if (initialized) return
+            refreshCache()
+            initialized = true
+        }
     }
 
     private suspend fun refreshCache() {

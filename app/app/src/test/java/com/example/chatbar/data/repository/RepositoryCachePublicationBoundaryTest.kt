@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
@@ -132,6 +133,51 @@ class RepositoryCachePublicationBoundaryTest {
         assertArrayEquals(otherBook,f.file("world_books","other").readBytes())
         assertArrayEquals(otherCard,f.file("character_cards","other").readBytes())
     }
+
+    private suspend fun checkConcurrentFirstRead(cards: Boolean) = coroutineScope {
+        val f = Fixture()
+        val type = if (cards) "character_cards" else "world_books"
+        if (cards) f.storage.saveEntity(type, "c", f.card, CharacterCard.serializer())
+        else f.storage.saveEntity(type, "w", f.book, WorldBook.serializer())
+        val broken = f.file(type, "broken")
+        broken.writeText("{ invalid synthetic record }")
+        val original = broken.readBytes()
+        val directoryReads = AtomicInteger()
+        val storage = JsonFileStorage(object : ContextWrapper(null) {
+            override fun getFilesDir(): File {
+                directoryReads.incrementAndGet()
+                return f.root
+            }
+        })
+        val characters = CharacterRepository(storage)
+        val books = WorldBookRepository(storage)
+        // Both callers enter before runBlocking can resume the first IO read.
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            if (cards) characters.initialize() else books.initialize()
+        }
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            if (cards) characters.getAll().map { it.id } else books.getAll().map { it.id }
+        }
+        first.await()
+        assertEquals(listOf(if (cards) "c" else "w"), second.await())
+        assertEquals(1, directoryReads.get())
+        assertArrayEquals(original, broken.readBytes())
+
+        // A post-commit refresh must still report the unreadable neighbour.
+        if (cards) {
+            characters.save(f.card.copy(name = "Updated"))
+            assertNotNull(characters.refreshWarning.first())
+            assertEquals("Updated", characters.getAll().single().name)
+        } else {
+            books.save(f.book.copy(name = "Updated"))
+            assertNotNull(books.refreshWarning.first())
+            assertEquals("Updated", books.getAll().single().name)
+        }
+        assertArrayEquals(original, broken.readBytes())
+    }
+
+    @Test fun concurrentFirstCardReadsShareOneLoad(): Unit = runBlocking { checkConcurrentFirstRead(true) }
+    @Test fun concurrentFirstBookReadsShareOneLoad(): Unit = runBlocking { checkConcurrentFirstRead(false) }
 
     @Test fun initialTolerantLoadingStillKeepsHealthyRowsBesideInvalidOnes():Unit=runBlocking {
         val f=Fixture();f.storage.saveEntity("world_books","w",f.book,WorldBook.serializer())
