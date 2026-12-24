@@ -430,6 +430,7 @@ class JsonFileStorage(private val context: Context) {
     internal suspend fun <T : Any> rewriteEntityIfUnchanged(
         entityType: String, id: String, expected: T, planned: T, serializer: KSerializer<T>,
         checkAdmission: () -> Unit, onPublished: ((T) -> Unit)? = null,
+        onStale: ((T?) -> Unit)? = null,
         rewrite: (Reader, Writer) -> Unit
     ): Boolean = mutateEntities(entityType, changedIds = { setOf(id) }) {
         withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
@@ -441,12 +442,14 @@ class JsonFileStorage(private val context: Context) {
             }
             if (Files.notExists(file.toPath())) {
                 val flow = getCacheFlow<T>(entityType)
+                onStale?.invoke(null)
                 flow.value = flow.value - id
                 return@withContext false
             }
             val current = decodeStoredJson(file, serializer)
             if (current != expected) {
                 val flow = getCacheFlow<T>(entityType)
+                onStale?.invoke(current)
                 flow.value = flow.value + (id to current)
                 return@withContext false
             }

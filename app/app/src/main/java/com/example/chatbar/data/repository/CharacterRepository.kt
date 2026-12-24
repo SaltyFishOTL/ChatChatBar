@@ -72,12 +72,21 @@ class CharacterRepository(private val storage: JsonFileStorage) {
         val changed = withContext(NonCancellable) {
             storage.rewriteEntityIfUnchanged(ENTITY_TYPE, expected.id, expected, planned,
                 CharacterCard.serializer(), checkAdmission = { caller.ensureActive() },
-                onPublished = projection::published) { input, output ->
+                onPublished = projection::published,
+                // Publish only the row observed under the storage lock. A skipped
+                // rewrite must not trigger a strict reread of unrelated cards.
+                onStale = { current ->
+                    if (current == null) projection.removed(expected.id)
+                    else {
+                        check(current.id == expected.id) { "角色卡记录归属不匹配" }
+                        projection.published(current)
+                    }
+                }) { input, output ->
                 CharacterSpeakerRawRepresentation.copy(input, output, expected, planned)
             }
         }
         caller.ensureActive()
-        if (changed) refreshAfterCommit() else refreshCache()
+        if (changed) refreshAfterCommit()
         return changed
     }
 

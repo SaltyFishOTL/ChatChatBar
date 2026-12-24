@@ -45,6 +45,37 @@ class SpeakerMigrationIsolationTest {
         fun state() = File(root, "entities/character_speaker_migration_state.json")
     }
     private fun fixture() = Fixture(temp.newFolder())
+    private suspend fun checkStaleMigration(delete: Boolean) {
+        val f = fixture()
+        val bad = f.put("bad", "{broken")
+        val broken = bad.readBytes()
+        val target = f.put("target", raw("target", 30))
+        f.put("next", raw("next", 10))
+        f.repository.initialize()
+        assertEquals(listOf("target", "next"), f.repository.getAll().map { it.id })
+        val latest = raw("target", 40).replace("Synthetic", "Edited")
+        if (delete) assertTrue(target.delete()) else target.writeText(latest)
+
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertTrue(f.state().isFile)
+        val visible = f.repository.getAll()
+        assertEquals(listOf("Alice", "Alice (2)"),
+            visible.single { it.id == "next" }.characters.map { it.name })
+        if (delete) {
+            assertEquals(listOf("next"), visible.map { it.id })
+            assertFalse(target.exists())
+        } else {
+            assertEquals("Edited", visible.single { it.id == "target" }.name)
+            assertArrayEquals(latest.toByteArray(), target.readBytes())
+        }
+        WorldBookMigration(f.storage, f.repository, WorldBookRepository(f.storage)).run()
+        assertTrue(File(f.root, "entities/world_book_migration_state.json").isFile)
+        assertArrayEquals(broken, bad.readBytes())
+    }
+
+    @Test fun staleMigrationUpdatedWithBadNeighbor(): Unit = runBlocking { checkStaleMigration(false) }
+    @Test fun staleMigrationDeletedWithBadNeighbor(): Unit = runBlocking { checkStaleMigration(true) }
+
     @Test fun resumedDeletionBeforeFirstReadAllowsHealthyRowsAndLaterMigrations(): Unit = runBlocking {
         val f = fixture()
         val bad = f.put("bad", "{broken")
