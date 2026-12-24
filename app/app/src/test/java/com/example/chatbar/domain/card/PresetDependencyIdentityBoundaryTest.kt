@@ -199,6 +199,27 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(1, books.getAll().size)
         assertArrayEquals(original, record("world_books", selected.id).readBytes())
     }
+    @Test fun localCopyKeepsAmbiguousLegacyBinding(): Unit = runBlocking {
+        val a = WorldBook("a", "Lore", description = "original A")
+        val b = WorldBook("b", "lore", description = "original B")
+        books.save(a)
+        books.save(b)
+        val card = CharacterCard.create("Synthetic", greeting = "Hello").copy(worldBookIds = listOf(a.id))
+        cards.save(card)
+        val originals = listOf(a, b).associate { it.id to record("world_books", it.id).readBytes() }
+        val copies = List(2) { transfers.duplicate(card.id).id }
+        reopen()
+        assertEquals(2, books.getAll().size)
+        copies.forEach { assertEquals(a.id, coldSelected(it, 1).single().id) }
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+        books.save(a.copy(description = "edited A"))
+        copies.forEach { assertEquals("edited A", coldSelected(it, 1).single().description) }
+
+        val external = transfers.importNew(transfers.decode(transfers.exportJson(card.id)))
+        assertFalse(coldSelected(external.id, 1).single().id in setOf(a.id, b.id))
+        assertEquals(3, books.getAll().size)
+    }
+
     @Test fun singleAfterTwinsKeepsOriginalBindingAcrossColdImports(): Unit = runBlocking {
         val twins = character.copy(file = "source-review/twins.json")
         val first = coldSelected(service.importEntryAsNew(twins), 2)

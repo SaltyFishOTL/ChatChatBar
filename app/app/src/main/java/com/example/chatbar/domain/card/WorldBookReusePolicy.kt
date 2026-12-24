@@ -37,12 +37,20 @@ object WorldBookReusePolicy {
     // declared identity/source matches are protected from weaker name matching.
     internal fun reusablePackagedDependencies(
         sources: List<WorldBook>,
-        existing: List<WorldBook>
+        existing: List<WorldBook>,
+        localBindings: Map<String, WorldBook> = emptyMap()
     ): List<WorldBook?> {
         val original = existing.toList()
         val selected = arrayOfNulls<WorldBook>(sources.size)
-        val proposed = sources.map { declaredIdentity(it, original) }
         val taken = mutableSetOf<String>()
+        // Only duplicate() can supply the very object read from a bound local file.
+        // An embedded or imported descriptor with the same ID is not sufficient.
+        sources.forEachIndexed { index, book ->
+            if (book.declaredKey() == null && localBindings[book.id] === book && taken.add(book.id)) {
+                selected[index] = book
+            }
+        }
+        val proposed = sources.map { declaredIdentity(it, original) }
         proposed.indices.filter { proposed[it] != null }.groupBy { proposed[it]!!.id }
             .forEach { (id, claimants) ->
                 // Even a contested identity is unavailable to weaker fallback.
