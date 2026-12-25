@@ -29,7 +29,11 @@ class WorldBookMigration(
                     sourcePresetKey = if (inheritsParentSource) card.sourcePresetKey else embedded.sourcePresetKey,
                     sourcePresetVersion = if (inheritsParentSource) card.sourcePresetVersion else embedded.sourcePresetVersion
                 )
-                ids += persistEmbedded(source, card.id, preserveSource = !embedded.sourcePresetKey.isNullOrBlank())
+                ids += persistEmbedded(
+                    source, card.id,
+                    preserveSource = !embedded.sourcePresetKey.isNullOrBlank(),
+                    explicitlyBound = embedded.id in card.worldBookIds
+                )
             }
             val normalizedIds = ids.filter { it.isNotBlank() }.distinct()
             if (normalizedIds != card.worldBookIds || card.characterBook != null || card.boundWorldBookId != null) {
@@ -51,7 +55,9 @@ class WorldBookMigration(
         )
     }
 
-    private suspend fun persistEmbedded(book: WorldBook, cardId: String, preserveSource: Boolean): String {
+    private suspend fun persistEmbedded(
+        book: WorldBook, cardId: String, preserveSource: Boolean, explicitlyBound: Boolean
+    ): String {
         if (book.id.isNotBlank()) {
             val existing = worldBookRepository.getById(book.id, requireReadable = true)
             if (existing == null) {
@@ -59,6 +65,11 @@ class WorldBookMigration(
                 return book.id
             }
             if (existing.sameLegacyContent(book, preserveSource)) return book.id
+            // The explicitly bound original owns its entry IDs. Only compare this
+            // exact book, never a retry copy or another book with similar content.
+            if (explicitlyBound && existing.sourcePresetVersion == book.sourcePresetVersion &&
+                WorldBookReusePolicy.packagedDependencies(listOf(existing), book).size == 1
+            ) return book.id
         }
 
         // A retry after saving the separate book must reuse the same ID and entry IDs.

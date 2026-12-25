@@ -46,6 +46,71 @@ class WorldBookSourcePreservationTest {
         }
     }
 
+    private suspend fun checkEntryIds(
+        key: String = "K", version: Int? = 2, body: String = "Original", explicit: Boolean = true
+    ) {
+        val f = Fixture(childKey = "K", childVersion = 2)
+        val embedded = f.embedded.copy(entries = listOf(WorldBookEntry("inline", content = "Original", constant = true)))
+        val local = embedded.copy(sourcePresetKey = key, sourcePresetVersion = version,
+            entries = listOf(embedded.entries.single().copy(id = "local", content = body)))
+        val card = f.originalCard.copy(characterBook = embedded,
+            worldBookIds = if (explicit) listOf(local.id) else emptyList(),
+            boundWorldBookId = if (explicit) null else embedded.id)
+        f.books.save(local)
+        val original = f.bookFile().readBytes()
+        val persisted = f.books.getById(local.id, requireReadable = true)!!
+        fun cold() = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        suspend fun bindings(): List<WorldBook> {
+            val disk = cold()
+            val migrated = CharacterRepository(disk).getById(card.id, requireReadable = true)!!
+            assertNull(migrated.characterBook)
+            assertNull(migrated.boundWorldBookId)
+            val books = WorldBookRepository(disk)
+            return migrated.worldBookIds.map { books.getById(it, requireReadable = true)!! }
+        }
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        fun prompt(books: List<WorldBook>) = engine.buildWorldBookPrompt(
+            engine.evaluateAll(books.distinctBy { it.id }, emptyList()), "Synthetic", "Player")
+        val equivalent = explicit && key == "K" && version == 2 && body == "Original"
+        val prompts = mutableListOf<String>()
+        val snapshots = List(3) { round ->
+            // First migration, retry from the old card, then a normalized cold start.
+            if (round < 2) CharacterRepository(cold()).save(card)
+            val disk = cold()
+            WorldBookMigration(disk, CharacterRepository(disk), WorldBookRepository(disk)).run()
+            assertArrayEquals(original, f.bookFile().readBytes())
+            val selected = bindings()
+            prompts += prompt(selected)
+            val stored = WorldBookRepository(cold())
+            stored.initialize()
+            selected to stored.getAll().size
+        }
+        val (first, count) = snapshots.first()
+        assertTrue(snapshots.all { it == snapshots.first() })
+        if (equivalent) {
+            WorldBookRepository(cold()).save(local.copy(entries = listOf(local.entries.single().copy(content = "Edited"))))
+            prompts += prompt(bindings())
+            assertEquals(listOf("Original", "Original", "Original", "Edited"), prompts)
+            assertEquals(listOf(persisted), first)
+            assertEquals(1, count)
+        } else {
+            assertEquals(2, count)
+            assertEquals(if (explicit) 2 else 1, first.size)
+            if (explicit) assertEquals(persisted, first.first())
+            assertNotEquals(local.id, first.last().id)
+            assertEquals("K", first.last().sourcePresetKey)
+            assertEquals(2, first.last().sourcePresetVersion)
+            assertEquals("Original", first.last().entries.single().content)
+        }
+    }
+
+    @Test fun entryIdsOnlyInjectOnce(): Unit = runBlocking { checkEntryIds() }
+    @Test fun entryIdsDifferentSource(): Unit = runBlocking { checkEntryIds(key = "other") }
+    @Test fun entryIdsDifferentVersion(): Unit = runBlocking { checkEntryIds(version = 1) }
+    @Test fun entryIdsMissingVersion(): Unit = runBlocking { checkEntryIds(version = null) }
+    @Test fun entryIdsDifferentBody(): Unit = runBlocking { checkEntryIds(body = "Different") }
+    @Test fun entryIdsLegacyBindingOnly(): Unit = runBlocking { checkEntryIds(explicit = false) }
+
     private suspend fun checkExplicitBinding(
         standaloneVersion: Int?, embeddedVersion: Int?, legacy: String? = null, standalone: Boolean = true
     ) {
