@@ -19,10 +19,12 @@ mkdir -p -- "$destination"
 temporary=""
 trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
 
-# Both URLs are official Maven Central endpoints. Do not follow redirects to
-# other hosts; verify every restored or newly downloaded JAR against its pin.
+# Whitelist Maven Central's two URLs and the documented Google Cloud mirror:
+# https://docs.cloud.google.com/docs/buildpacks/java
+# Do not follow redirects. Verify every restored/new JAR against its Central pin.
 repositories=(
   "https://repo.maven.apache.org/maven2"
+  "https://maven-central.storage-download.googleapis.com/maven2"
   "https://repo1.maven.org/maven2"
 )
 
@@ -45,18 +47,52 @@ while read -r sdk version expected_sha512; do
   downloaded=false
   for repository in "${repositories[@]}"; do
     url="$repository/org/robolectric/android-all-instrumented/$version/$name"
-    echo "Robolectric API $sdk: fetching $url"
-    if curl --fail --silent --show-error --proto '=https' \
-        --connect-timeout 15 --max-time 240 --retry 4 --retry-connrefused \
-        --retry-max-time 360 --output "$temporary" "$url" &&
-        verify "$temporary" "$expected_sha512"; then
-      mv -f -- "$temporary" "$path"
-      temporary=""
-      downloaded=true
-      echo "Robolectric API $sdk: SHA-512 verified $name"
+    for integrity_attempt in 1 2; do
+      : > "$temporary"
+      echo "Robolectric API $sdk: fetching $url (integrity attempt $integrity_attempt)"
+      transfer_ok=false
+      # Log transport status independently from integrity, including successful
+      # HTTP requests that return a redirect, a partial response or corrupt bytes.
+      if response="$(curl --fail --silent --show-error --proto '=https' \
+          --connect-timeout 15 --max-time 240 --retry 3 --retry-connrefused \
+          --retry-max-time 360 --output "$temporary" \
+          --write-out '%{http_code} %{size_download}' "$url")"; then
+        transfer_ok=true
+      else
+        curl_status=$?
+        echo "Robolectric API $sdk: curl exit $curl_status" >&2
+      fi
+      actual="$(sha512sum -- "$temporary")"
+      actual="${actual%% *}"
+      bytes="$(wc -c < "$temporary")"
+      echo "Robolectric API $sdk: HTTP/status bytes=$response; persisted bytes=$bytes"
+      echo "Robolectric API $sdk: expected SHA-512 $expected_sha512"
+      echo "Robolectric API $sdk: actual   SHA-512 $actual"
+
+      if [[ "$transfer_ok" == true && "${response%% *}" == 200 && "$actual" == "$expected_sha512" ]]; then
+        mv -f -- "$temporary" "$path"
+        temporary=""
+        downloaded=true
+        echo "Robolectric API $sdk: SHA-512 verified $name"
+        break 2
+      fi
+
+      if [[ "$transfer_ok" == true && "${response%% *}" == 200 ]]; then
+        # A checksum disagreement remains a hard failure. Query this exact
+        # artifact's published digest only for diagnosis; never replace the pin.
+        published="$(curl --fail --silent --show-error --proto '=https' \
+          --max-filesize 4096 --connect-timeout 10 --max-time 20 "$url.sha512" || true)"
+        if [[ "$published" =~ ^[[:xdigit:]]{128}$ ]]; then
+          echo "Robolectric API $sdk: endpoint published SHA-512 $published"
+        fi
+        if [[ "$integrity_attempt" == 1 ]]; then
+          sleep 4
+          continue
+        fi
+      fi
       break
-    fi
-    echo "Robolectric API $sdk: download or integrity check failed, trying next official endpoint." >&2
+    done
+    echo "Robolectric API $sdk: download or integrity check failed, trying next whitelisted endpoint." >&2
   done
   if [[ "$downloaded" != true ]]; then
     echo "Robolectric API $sdk: could not obtain the verified SDK; no unit tests were skipped." >&2
