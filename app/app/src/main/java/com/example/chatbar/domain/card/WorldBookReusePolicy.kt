@@ -59,9 +59,12 @@ object WorldBookReusePolicy {
                 val owner = (if (specific.isNotEmpty()) specific else claimants).singleOrNull()
                 if (owner != null) selected[owner] = proposed[owner]
             }
+        // Only proven identity bindings can narrow a payload tie. Contested IDs
+        // and earlier fallbacks must not break ties by declaration order.
+        val boundIds = selected.mapNotNullTo(mutableSetOf()) { it?.id }
         sources.forEachIndexed { index, source ->
             if (selected[index] == null && source.declaredKey() != null) {
-                selected[index] = declaredFallback(source, original, sources, taken)
+                selected[index] = declaredFallback(source, original, sources, taken, boundIds)
                 selected[index]?.let { taken += it.id }
             }
         }
@@ -85,7 +88,8 @@ object WorldBookReusePolicy {
         source: WorldBook,
         original: List<WorldBook>,
         requested: List<WorldBook>,
-        taken: Set<String>
+        taken: Set<String>,
+        boundIds: Set<String>
     ): WorldBook? {
         val key = source.declaredKey() ?: return null
         val allMatches = original.filter { it.declaredKey() == key }
@@ -105,11 +109,10 @@ object WorldBookReusePolicy {
         }
 
         // Import regenerates ids and timestamps and may rename a colliding title.
-        // Match only one-to-one payloads in the original groups, before removing
-        // claimed rows. Identical content or local edits must not be guessed.
+        // Keep request-side uniqueness, even when one request already has a binding.
         val payload = source.importPayload()
         if (sameVersion.count { it.importPayload() == payload } != 1) return null
-        return stored.singleOrNull { it.importPayload() == payload }?.takeUnless { it.id in taken }
+        return stored.singleOrNull { it.id !in boundIds && it.importPayload() == payload }?.takeUnless { it.id in taken }
     }
 
     private fun WorldBook.importPayload() = copy(

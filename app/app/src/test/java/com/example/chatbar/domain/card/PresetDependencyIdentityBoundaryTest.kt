@@ -199,6 +199,22 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(1, books.getAll().size)
         assertArrayEquals(original, record("world_books", selected.id).readBytes())
     }
+    @Test fun claimedSiblingStillAmbiguousWithTwoFreeCopies(): Unit = runBlocking {
+        val a = WorldBook("a", "Lore", sourcePresetKey = "K", sourcePresetVersion = 2,
+            entries = listOf(WorldBookEntry(id = "entry", content = "A", constant = true)))
+        val originals = listOf(a, a.copy(id = "one"), a.copy(id = "two"))
+        originals.forEach { books.save(it) }
+        val pkg = service.characterPackage(character).copy(
+            worldBooks = listOf(a.copy(sourcePresetVersion = null), a.copy(id = "remote")))
+        val raw = storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)
+        reopen()
+        val imported = transfers.importNew(transfers.decode(raw))
+        val (base, explicit) = coldSelected(imported.id, 2)
+        assertEquals(a.id, base.id)
+        assertFalse(originals.any { it.id == explicit.id })
+        assertEquals(4, books.getAll().size)
+    }
+
     private suspend fun checkClaimedSibling(content: String, reverse: Boolean) {
         fun book(id: String, body: String) = WorldBook(id, "Lore", sourcePresetKey = "K",
             sourcePresetVersion = 2, entries = listOf(WorldBookEntry(id = "entry-$id", content = body, constant = true)))
@@ -227,6 +243,19 @@ class PresetDependencyIdentityBoundaryTest {
             assertEquals(3, books.getAll().size)
         }
         originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+        val repeats = List(2) {
+            reopen()
+            val copy = transfers.importNew(transfers.decode(raw))
+            val loaded = coldSelected(copy.id, 2)
+            val (base, versioned) = if (reverse) loaded.reversed() else loaded
+            assertEquals(a.id, base.id)
+            assertEquals(content, versioned.entries.single().content)
+            assertEquals("K", versioned.sourcePresetKey)
+            assertEquals(2, versioned.sourcePresetVersion)
+            originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+            books.getAll().size to versioned.id
+        }
+        assertEquals(List(2) { (if (content == "B") 2 else 3) to explicit.id }, repeats)
     }
 
     @Test fun claimedSiblingSamePayload(): Unit = runBlocking { checkClaimedSibling("A", false) }
