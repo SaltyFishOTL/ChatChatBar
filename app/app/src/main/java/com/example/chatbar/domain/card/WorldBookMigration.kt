@@ -19,7 +19,9 @@ class WorldBookMigration(
         characterRepository.getAll().forEach { card ->
             val ids = mutableListOf<String>()
             ids += card.worldBookIds
-            card.boundWorldBookId?.takeIf { it.isNotBlank() }?.let { ids += it }
+            // Explicit IDs keep pointing to standalone books. A legacy binding to
+            // the embedded book is represented by the persisted ID appended below.
+            card.boundWorldBookId?.takeIf { it.isNotBlank() && it != card.characterBook?.id }?.let { ids += it }
             card.characterBook?.let { embedded ->
                 val inheritsParentSource = embedded.sourcePresetKey.isNullOrBlank() && card.sourcePresetKey != null
                 val source = embedded.copy(
@@ -27,12 +29,7 @@ class WorldBookMigration(
                     sourcePresetKey = if (inheritsParentSource) card.sourcePresetKey else embedded.sourcePresetKey,
                     sourcePresetVersion = if (inheritsParentSource) card.sourcePresetVersion else embedded.sourcePresetVersion
                 )
-                val migratedId = persistEmbedded(source, card.id, preserveSource = !embedded.sourcePresetKey.isNullOrBlank())
-                // Legacy bound IDs pointing at the embedded book follow its new identity.
-                if (migratedId != embedded.id) {
-                    ids.replaceAll { if (it == embedded.id) migratedId else it }
-                }
-                ids += migratedId
+                ids += persistEmbedded(source, card.id, preserveSource = !embedded.sourcePresetKey.isNullOrBlank())
             }
             val normalizedIds = ids.filter { it.isNotBlank() }.distinct()
             if (normalizedIds != card.worldBookIds || card.characterBook != null || card.boundWorldBookId != null) {

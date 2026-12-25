@@ -46,6 +46,67 @@ class WorldBookSourcePreservationTest {
         }
     }
 
+    private suspend fun checkExplicitBinding(
+        standaloneVersion: Int?, embeddedVersion: Int?, legacy: String? = null, standalone: Boolean = true
+    ) {
+        val f = Fixture(childKey = "K", childVersion = embeddedVersion)
+        val id = f.embedded.id
+        val original = if (standalone) f.standalone("K", standaloneVersion) else null
+        val card = f.originalCard.copy(worldBookIds = listOf(id), boundWorldBookId = legacy)
+        f.cards.save(card)
+        fun cold() = JsonFileStorage(object : ContextWrapper(null) { override fun getFilesDir() = f.root })
+        suspend fun migrateCold() {
+            val disk = cold()
+            WorldBookMigration(disk, CharacterRepository(disk), WorldBookRepository(disk)).run()
+        }
+        suspend fun readBindings(): List<WorldBook> {
+            val disk = cold()
+            val current = CharacterRepository(disk).getById(card.id, requireReadable = true)!!
+            assertNull(current.characterBook)
+            assertNull(current.boundWorldBookId)
+            val books = WorldBookRepository(disk)
+            return current.worldBookIds.map { books.getById(it, requireReadable = true)!! }
+        }
+
+        migrateCold()
+        val first = readBindings()
+        val split = standalone && standaloneVersion != embeddedVersion
+        if (original != null) assertArrayEquals(original, f.bookFile().readBytes())
+        assertEquals(id, first.first().id)
+        assertEquals(if (split) 2 else 1, first.size)
+        if (standalone) assertEquals(standaloneVersion, first.first().sourcePresetVersion)
+        assertEquals("K", first.last().sourcePresetKey)
+        assertEquals(embeddedVersion, first.last().sourcePresetVersion)
+        assertEquals(f.embedded.entries.single().content, first.last().entries.single().content)
+
+        // Retry with the original card after book publication, then run on the normalized card.
+        CharacterRepository(cold()).save(card)
+        repeat(2) {
+            migrateCold()
+            assertEquals(first, readBindings())
+            val books = WorldBookRepository(cold())
+            books.initialize()
+            assertEquals(first.size, books.getAll().size)
+            if (original != null) assertArrayEquals(original, f.bookFile().readBytes())
+        }
+        if (split) {
+            val book = first.first()
+            WorldBookRepository(cold()).save(book.copy(entries = listOf(book.entries.single().copy(content = "edited"))))
+            val edited = readBindings()
+            assertEquals("edited", edited.first().entries.single().content)
+            assertEquals(first.last(), edited.last())
+        }
+    }
+
+    @Test fun explicitOnlyKeepsStandalone(): Unit = runBlocking { checkExplicitBinding(1, 2) }
+    @Test fun explicitAndLegacyKeepBoth(): Unit = runBlocking { checkExplicitBinding(1, 2, "legacy") }
+    @Test fun explicitUnversionedStandalone(): Unit = runBlocking { checkExplicitBinding(null, 2) }
+    @Test fun explicitUnversionedEmbedded(): Unit = runBlocking { checkExplicitBinding(1, null) }
+    @Test fun explicitSameVersionReuses(): Unit = runBlocking { checkExplicitBinding(2, 2) }
+    @Test fun explicitMissingStandaloneUsesEmbedded(): Unit = runBlocking {
+        checkExplicitBinding(null, 2, standalone = false)
+    }
+
     @Test fun explicitEmbeddedSourceWinsOverParent(): Unit = runBlocking {
         val f = Fixture(); f.seed(); f.migrate()
         assertEquals("child-world-source", f.result().sourcePresetKey)
