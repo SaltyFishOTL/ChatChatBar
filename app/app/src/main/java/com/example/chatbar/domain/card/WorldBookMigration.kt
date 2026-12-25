@@ -32,7 +32,7 @@ class WorldBookMigration(
                 ids += persistEmbedded(
                     source, card.id,
                     preserveSource = !embedded.sourcePresetKey.isNullOrBlank(),
-                    explicitlyBound = embedded.id in card.worldBookIds
+                    explicitDeclaration = embedded.takeIf { it.id in card.worldBookIds }
                 )
             }
             val normalizedIds = ids.filter { it.isNotBlank() }.distinct()
@@ -56,7 +56,7 @@ class WorldBookMigration(
     }
 
     private suspend fun persistEmbedded(
-        book: WorldBook, cardId: String, preserveSource: Boolean, explicitlyBound: Boolean
+        book: WorldBook, cardId: String, preserveSource: Boolean, explicitDeclaration: WorldBook?
     ): String {
         if (book.id.isNotBlank()) {
             val existing = worldBookRepository.getById(book.id, requireReadable = true)
@@ -67,8 +67,9 @@ class WorldBookMigration(
             if (existing.sameLegacyContent(book, preserveSource)) return book.id
             // The explicitly bound original owns its entry IDs. Only compare this
             // exact book, never a retry copy or another book with similar content.
-            if (explicitlyBound && existing.sourcePresetVersion == book.sourcePresetVersion &&
-                WorldBookReusePolicy.packagedDependencies(listOf(existing), book).size == 1
+            // Compare the declaration before inheriting the parent card's source.
+            if (explicitDeclaration != null && existing.sourcePresetVersion == explicitDeclaration.sourcePresetVersion &&
+                WorldBookReusePolicy.packagedDependencies(listOf(existing), explicitDeclaration).size == 1
             ) return book.id
         }
 

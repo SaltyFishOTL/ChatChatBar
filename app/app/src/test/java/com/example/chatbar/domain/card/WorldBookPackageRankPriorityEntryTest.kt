@@ -57,6 +57,108 @@ class WorldBookPackageRankPriorityEntryTest {
         ChatBarApp::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, previousApp)
     }
     private fun record(type: String, id: String) = File(app.filesDir, "entities/$type/$id.json")
+    private suspend fun checkReservedNames(reverse: Boolean, previousCopy: Boolean = false) {
+        fun book(id: String, name: String, body: String, key: String? = null) = WorldBook(
+            id, name, sourcePresetKey = key, sourcePresetVersion = if (key == null) null else 1,
+            entries = listOf(WorldBookEntry("entry-$id", content = body, constant = true)))
+        books.save(book("b", "b", "LOCAL_K", "K"))
+        val original = record("world_books", "b").readBytes()
+        val a = book("a", "b", "PACK_A")
+        val c = book("c", "b (2)", "PACK_C")
+        val k = book("remote", "remote", "PACK_K", "K")
+        fun encode(items: List<WorldBook>) = storage.json.encodeToString(CharacterCardPackage.serializer(),
+            CharacterCardPackage(card = PackagedCharacterCard(name = "Synthetic", greeting = "Hello"), worldBooks = items))
+        if (previousCopy) {
+            val earlier = transfers.importNew(transfers.decode(encode(listOf(a, k))))
+            assertEquals("b (2)", books.getById(earlier.worldBookIds.first())!!.name)
+        }
+        val requested = if (reverse) listOf(k, c, a) else listOf(a, c, k)
+        val raw = encode(requested)
+        val rounds = List(3) {
+            val disk = JsonFileStorage(app)
+            val repo = WorldBookRepository(disk)
+            val service = CharacterCardTransferService(app, CharacterRepository(disk), repo,
+                FormatCardRepository(disk), RagRepository(disk), disk.json)
+            val imported = service.importNew(service.decode(raw))
+            val cold = JsonFileStorage(app)
+            val card = CharacterRepository(cold).getById(imported.id, requireReadable = true)!!
+            val stored = WorldBookRepository(cold)
+            val selected = card.worldBookIds.map { stored.getById(it, requireReadable = true)!! }
+            assertEquals("b", selected[requested.indexOf(k)].id)
+            assertArrayEquals(original, record("world_books", "b").readBytes())
+            selected to stored.getAll().size
+        }
+        val expected = requested.map { if (it == k) "LOCAL_K" else it.entries.single().content }
+        assertEquals(List(3) { expected }, rounds.map { (items, _) -> items.map { it.entries.single().content } })
+        val first = rounds.first().first
+        if (!previousCopy) {
+            assertEquals("b (2)", first[requested.indexOf(c)].name)
+            assertEquals("b (3)", first[requested.indexOf(a)].name)
+            assertEquals(3, rounds.first().second)
+        }
+        assertTrue(rounds.all { it == rounds.first() })
+    }
+
+    @Test fun reservedNamesForward(): Unit = runBlocking { checkReservedNames(false) }
+    @Test fun reservedNamesReverse(): Unit = runBlocking { checkReservedNames(true) }
+    @Test fun reservedNamesWithEarlierCopy(): Unit = runBlocking { checkReservedNames(false, true) }
+    @Test fun reservedNamesWithEarlierCopyReverse(): Unit = runBlocking { checkReservedNames(true, true) }
+
+    @Test fun reservedNamesRejectAmbiguousSuffixes(): Unit = runBlocking {
+        val local = WorldBook("b", "b", sourcePresetKey = "K")
+        val a = WorldBook("a", "b", entries = listOf(WorldBookEntry("entry", content = "PACK_A", constant = true)))
+        books.save(local)
+        books.save(a.copy(id = "one", name = "b (2)"))
+        books.save(a.copy(id = "two", name = "b (3)"))
+        val pkg = CharacterCardPackage(card = PackagedCharacterCard(name = "Synthetic", greeting = "Hello"),
+            worldBooks = listOf(a, local))
+        val raw = storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)
+        val imported = transfers.importNew(transfers.decode(raw))
+        val cold = JsonFileStorage(app)
+        val ids = CharacterRepository(cold).getById(imported.id, requireReadable = true)!!.worldBookIds
+        assertEquals("b", ids.last())
+        assertFalse(ids.first() in setOf("one", "two", "b"))
+        assertEquals("PACK_A", WorldBookRepository(cold).getById(ids.first())!!.entries.single().content)
+    }
+
+    private suspend fun checkReplayMatrix(sameName: Boolean, occupied: Boolean) {
+        fun book(id: String, name: String, text: String) = WorldBook(id, name,
+            entries = listOf(WorldBookEntry(id, content = text, constant = true)))
+        val a = book("a", "Lore", "A")
+        val c = book("c", if (sameName) " LORE " else " LORE (2) ", "C")
+        val k = book("local", "Lore", "K").copy(sourcePresetKey = "K")
+        if (occupied) books.save(k)
+        val items = if (occupied) listOf(a, c, k) else listOf(a, c)
+        var bytes = emptyMap<File, ByteArray>()
+        val identities = listOf(items, items.reversed(), items).map { order ->
+            val disk = JsonFileStorage(app)
+            val repo = WorldBookRepository(disk)
+            val service = CharacterCardTransferService(app, CharacterRepository(disk), repo,
+                FormatCardRepository(disk), RagRepository(disk), disk.json)
+            val pkg = CharacterCardPackage(card = PackagedCharacterCard(name = "Synthetic", greeting = "Hello"),
+                worldBooks = order)
+            val imported = service.importNew(service.decode(storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)))
+            val cold = JsonFileStorage(app)
+            val card = CharacterRepository(cold).getById(imported.id, requireReadable = true)!!
+            val stored = WorldBookRepository(cold)
+            val selected = card.worldBookIds.map { stored.getById(it, requireReadable = true)!! }
+            assertEquals(order.map { it.entries.single().content }, selected.map { it.entries.single().content })
+            if (bytes.isEmpty()) bytes = selected.associate { book ->
+                val file = record("world_books", book.id)
+                file to file.readBytes()
+            }
+            bytes.forEach { (file, value) -> assertArrayEquals(value, file.readBytes()) }
+            selected.associate { it.entries.single().content to it.id } to stored.getAll().size
+        }
+        assertEquals(List(3) { items.size }, identities.map { it.second })
+        assertEquals(List(3) { identities.first() }, identities)
+    }
+
+    @Test fun matrixSameNames(): Unit = runBlocking { checkReplayMatrix(true, false) }
+    @Test fun matrixSameNamesOccupied(): Unit = runBlocking { checkReplayMatrix(true, true) }
+    @Test fun matrixSuffix(): Unit = runBlocking { checkReplayMatrix(false, false) }
+    @Test fun matrixSuffixOccupied(): Unit = runBlocking { checkReplayMatrix(false, true) }
+
     private suspend fun checkRank(reverse: Boolean, uniqueVersion: Boolean) {
         fun book(id: String, name: String, version: Int?, content: String, key: String? = "K") = WorldBook(id, name,
             sourcePresetKey = key, sourcePresetVersion = version,

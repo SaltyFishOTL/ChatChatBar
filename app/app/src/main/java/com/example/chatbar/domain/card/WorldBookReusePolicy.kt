@@ -127,8 +127,32 @@ object WorldBookReusePolicy {
         taken: Set<String>
     ): WorldBook? {
         val name = source.name.takeIf { it.isNotBlank() } ?: return null
-        if (requested.count { it.declaredKey() == null && NamePolicy.isSame(it.name, name) } != 1) return null
-        return original.singleOrNull { it.id !in taken && NamePolicy.isSame(it.name, name) }
+        val sameName = requested.filter { it.declaredKey() == null && NamePolicy.isSame(it.name, name) }
+        val local = original.singleOrNull { NamePolicy.isSame(it.name, name) } ?: return null
+        // An older import may have assigned this name to another dependency's copy.
+        val possibleCopy = requested.any { other ->
+            isCopyName(other.name, name) && original.any { NamePolicy.isSame(it.name, other.name) }
+        }
+        if (sameName.size == 1 && local.id !in taken && !possibleCopy) return local
+
+        // A contested name or suffix alone is not identity. Require one matching
+        // declaration and one matching book, independent of import order.
+        val payload = source.importPayload()
+        if (sameName.count { it.importPayload() == payload } != 1) return null
+        return original.singleOrNull { candidate ->
+            val eligible = candidate.id == local.id || (isCopyName(name, candidate.name) &&
+                requested.none { NamePolicy.isSame(it.name, candidate.name) })
+            eligible && candidate.importPayload() == payload
+        }?.takeUnless { it.id in taken }
+    }
+
+    private fun isCopyName(base: String, candidate: String): Boolean {
+        val name = NamePolicy.normalize(candidate)
+        val prefix = NamePolicy.normalize(base) + " ("
+        if (!name.startsWith(prefix, ignoreCase = true) || !name.endsWith(")")) return false
+        val suffix = name.substring(prefix.length, name.lastIndex)
+        val index = suffix.toIntOrNull() ?: return false
+        return index >= 2 && suffix == index.toString()
     }
 
     private fun WorldBook.declaredKey(): String? = sourcePresetKey?.takeIf { it.isNotBlank() }

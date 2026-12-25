@@ -47,11 +47,14 @@ class WorldBookSourcePreservationTest {
     }
 
     private suspend fun checkEntryIds(
-        key: String = "K", version: Int? = 2, body: String = "Original", explicit: Boolean = true
+        key: String = "K", version: Int? = 2, body: String = "Original", explicit: Boolean = true,
+        inherit: Boolean = false
     ) {
-        val f = Fixture(childKey = "K", childVersion = 2)
+        val f = if (inherit) Fixture(childKey = null, childVersion = null, parentKey = "P", parentVersion = 3)
+            else Fixture(childKey = "K", childVersion = 2)
         val embedded = f.embedded.copy(entries = listOf(WorldBookEntry("inline", content = "Original", constant = true)))
-        val local = embedded.copy(sourcePresetKey = key, sourcePresetVersion = version,
+        val local = embedded.copy(sourcePresetKey = if (inherit) null else key,
+            sourcePresetVersion = if (inherit) null else version,
             entries = listOf(embedded.entries.single().copy(id = "local", content = body)))
         val card = f.originalCard.copy(characterBook = embedded,
             worldBookIds = if (explicit) listOf(local.id) else emptyList(),
@@ -104,6 +107,7 @@ class WorldBookSourcePreservationTest {
         }
     }
 
+    @Test fun entryIdsBeforeParentInheritance(): Unit = runBlocking { checkEntryIds(inherit = true) }
     @Test fun entryIdsOnlyInjectOnce(): Unit = runBlocking { checkEntryIds() }
     @Test fun entryIdsDifferentSource(): Unit = runBlocking { checkEntryIds(key = "other") }
     @Test fun entryIdsDifferentVersion(): Unit = runBlocking { checkEntryIds(version = 1) }

@@ -238,6 +238,8 @@ class CharacterCardTransferService(
             val existingWorldBooks = worldBookRepository.getAll()
             val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
             val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(packageData.worldBooks, card.characterBook)
+            // Generated copy names must not take a later declaration's original name.
+            val reservedNames = requestedWorldBooks.map { it.name.ifBlank { "$name 世界书" } }
             val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
                 requestedWorldBooks, existingWorldBooks, localBindings
             )
@@ -248,7 +250,8 @@ class CharacterCardTransferService(
                     presetKey = presetKey,
                     presetVersion = presetVersion,
                     now = now,
-                    existingNames = worldBookNames
+                    existingNames = worldBookNames,
+                    reservedNames = reservedNames
                 ).also {
                     worldBookRepository.save(it)
                     worldBookNames += it.name
@@ -329,12 +332,13 @@ class CharacterCardTransferService(
         presetKey: String?,
         presetVersion: Int?,
         now: Long,
-        existingNames: List<String>
+        existingNames: List<String>,
+        reservedNames: List<String>
     ): WorldBook {
         val fallbackName = "$cardName 世界书"
         val requested = source.name.ifBlank { fallbackName }
         val worldBookName = if (existingNames.any { NamePolicy.isSame(it, requested) }) {
-            NamePolicy.nextCopyName(requested, existingNames)
+            NamePolicy.nextCopyName(requested, existingNames + reservedNames)
         } else {
             NamePolicy.normalize(requested)
         }
