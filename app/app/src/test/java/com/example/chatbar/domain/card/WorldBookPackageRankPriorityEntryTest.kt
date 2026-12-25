@@ -159,6 +159,67 @@ class WorldBookPackageRankPriorityEntryTest {
     @Test fun matrixSuffix(): Unit = runBlocking { checkReplayMatrix(false, false) }
     @Test fun matrixSuffixOccupied(): Unit = runBlocking { checkReplayMatrix(false, true) }
 
+    private suspend fun checkNameReplay(marker: String?, reverse: Boolean, rename: Boolean) {
+        fun book(id: String, name: String, body: String, key: String?) = WorldBook(id, name,
+            sourcePresetKey = key, sourcePresetVersion = if (key == "K") 1 else null,
+            entries = listOf(WorldBookEntry(id, content = body, constant = true)))
+        val k = book("remote", "remote", "REMOTE", "K")
+        val a = book("a", "b", "A", marker)
+        val c = book("c", "b (2)", "C", marker)
+        books.save(book("k", "b", "LOCAL", "K"))
+        fun file(id: String) = record("world_books", id)
+        val originalK = file("k").readBytes()
+        fun encode(items: List<WorldBook>) = storage.json.encodeToString(CharacterCardPackage.serializer(),
+            CharacterCardPackage(card = PackagedCharacterCard(name = "Synthetic", greeting = "Hello"), worldBooks = items))
+        suspend fun coldImport(raw: String): Pair<List<WorldBook>, Int> {
+            val disk = JsonFileStorage(app)
+            val transfer = CharacterCardTransferService(app, CharacterRepository(disk), WorldBookRepository(disk),
+                FormatCardRepository(disk), RagRepository(disk), disk.json)
+            val id = transfer.importNew(transfer.decode(raw)).id
+            val cold = JsonFileStorage(app)
+            val ids = CharacterRepository(cold).getById(id, requireReadable = true)!!.worldBookIds
+            val stored = WorldBookRepository(cold)
+            return ids.map { stored.getById(it, requireReadable = true)!! } to stored.getAll().size
+        }
+        val previous = if (rename) coldImport(encode(listOf(a, k))).first.first() else null
+        if (previous != null) assertEquals("b (2)", previous.name)
+        val items = if (rename) listOf(a, c, k) else listOf(a, k)
+        val order = if (reverse) items.reversed() else items
+        val raw = encode(order)
+        val first = coldImport(raw)
+        assertArrayEquals(originalK, file("k").readBytes())
+        val originals = (first.first + listOfNotNull(previous)).filterNot { it.id == "k" }
+            .associate { it.id to file(it.id).readBytes() }
+        val local = first.first[order.indexOf(k)]
+        assertEquals("k", local.id)
+        if (rename) WorldBookRepository(JsonFileStorage(app)).save(local.copy(name = "z"))
+        val afterEdit = file("k").readBytes()
+        val rounds = listOf(first, coldImport(raw), coldImport(raw))
+        val expected = order.map { if (it == k) "LOCAL" else it.entries.single().content }
+        rounds.forEach { (selected, _) ->
+            assertEquals("k", selected[order.indexOf(k)].id)
+            assertEquals(expected, selected.map { it.entries.single().content })
+        }
+        assertEquals(List(3) { first.second }, rounds.map { it.second })
+        assertEquals(List(3) { first.first.map { it.id } }, rounds.map { it.first.map { b -> b.id } })
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, file(id).readBytes()) }
+        assertArrayEquals(afterEdit, file("k").readBytes())
+        assertEquals(if (rename) "z" else "b", rounds.last().first[order.indexOf(k)].name)
+    }
+
+    @Test fun replayRenameNullForward(): Unit = runBlocking { checkNameReplay(null, false, true) }
+    @Test fun replayRenameNullReverse(): Unit = runBlocking { checkNameReplay(null, true, true) }
+    @Test fun replayRenameEmptyForward(): Unit = runBlocking { checkNameReplay("", false, true) }
+    @Test fun replayRenameEmptyReverse(): Unit = runBlocking { checkNameReplay("", true, true) }
+    @Test fun replayRenameSpaceForward(): Unit = runBlocking { checkNameReplay(" ", false, true) }
+    @Test fun replayRenameSpaceReverse(): Unit = runBlocking { checkNameReplay(" ", true, true) }
+    @Test fun replayOccupiedNullForward(): Unit = runBlocking { checkNameReplay(null, false, false) }
+    @Test fun replayOccupiedNullReverse(): Unit = runBlocking { checkNameReplay(null, true, false) }
+    @Test fun replayOccupiedEmptyForward(): Unit = runBlocking { checkNameReplay("", false, false) }
+    @Test fun replayOccupiedEmptyReverse(): Unit = runBlocking { checkNameReplay("", true, false) }
+    @Test fun replayOccupiedSpaceForward(): Unit = runBlocking { checkNameReplay(" ", false, false) }
+    @Test fun replayOccupiedSpaceReverse(): Unit = runBlocking { checkNameReplay(" ", true, false) }
+
     private suspend fun checkRank(reverse: Boolean, uniqueVersion: Boolean) {
         fun book(id: String, name: String, version: Int?, content: String, key: String? = "K") = WorldBook(id, name,
             sourcePresetKey = key, sourcePresetVersion = version,

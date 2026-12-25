@@ -128,22 +128,31 @@ object WorldBookReusePolicy {
     ): WorldBook? {
         val name = source.name.takeIf { it.isNotBlank() } ?: return null
         val sameName = requested.filter { it.declaredKey() == null && NamePolicy.isSame(it.name, name) }
-        val local = original.singleOrNull { NamePolicy.isSame(it.name, name) } ?: return null
-        // An older import may have assigned this name to another dependency's copy.
-        val possibleCopy = requested.any { other ->
-            isCopyName(other.name, name) && original.any { NamePolicy.isSame(it.name, other.name) }
-        }
-        if (sameName.size == 1 && local.id !in taken && !possibleCopy) return local
+        val exact = original.filter { NamePolicy.isSame(it.name, name) }
+        if (exact.size > 1) return null
+        val local = exact.singleOrNull()
+        // A package sibling may have generated this suffix even if the book
+        // occupying its base name has since been renamed.
+        val possibleCopy = requested.any { isCopyName(it.name, name) }
+        if (local != null && sameName.size == 1 && local.id !in taken && !possibleCopy) return local
 
         // A contested name or suffix alone is not identity. Require one matching
         // declaration and one matching book, independent of import order.
-        val payload = source.importPayload()
-        if (sameName.count { it.importPayload() == payload } != 1) return null
+        val payload = source.namePayload()
+        if (sameName.count { it.namePayload() == payload } != 1) return null
         return original.singleOrNull { candidate ->
-            val eligible = candidate.id == local.id || (isCopyName(name, candidate.name) &&
+            val eligible = candidate.id == local?.id || (isCopyName(name, candidate.name) &&
                 requested.none { NamePolicy.isSame(it.name, candidate.name) })
-            eligible && candidate.importPayload() == payload
+            eligible && candidate.namePayload() == payload
         }?.takeUnless { it.id in taken }
+    }
+
+    // Match the unkeyed representation written on import. A version is only
+    // meaningful with a declared source. Keep keyed candidates distinct.
+    private fun WorldBook.namePayload(): WorldBook {
+        val payload = importPayload()
+        return if (declaredKey() == null) payload.copy(sourcePresetKey = null, sourcePresetVersion = null)
+        else payload
     }
 
     private fun isCopyName(base: String, candidate: String): Boolean {
