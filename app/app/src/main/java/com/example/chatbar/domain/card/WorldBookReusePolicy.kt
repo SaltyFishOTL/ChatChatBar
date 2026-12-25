@@ -3,13 +3,130 @@ package com.example.chatbar.domain.card
 import com.example.chatbar.data.local.entity.WorldBook
 
 object WorldBookReusePolicy {
-    fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? {
-        val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-        if (sourcePresetKey != null) {
-            existing.firstOrNull { it.sourcePresetKey == sourcePresetKey }?.let { return it }
+    // Only catalog supplements are unique by source. Explicit books are
+    // compared by payload later, alongside any legacy inline declaration.
+    internal fun supplementDependencies(explicit: List<WorldBook>, catalog: List<WorldBook>): List<WorldBook> {
+        fun identity(book: WorldBook): Pair<Boolean, String> {
+            val key = book.declaredKey()
+            return (key != null) to (key ?: book.id)
+        }
+        val seen = explicit.mapTo(mutableSetOf(), ::identity)
+        return explicit + catalog.filter { seen.add(identity(it)) }
+    }
+
+    // Explicit and legacy inline declarations use the same payload equivalence.
+    // A shared source key alone cannot prove that one declaration replaces another.
+    internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> =
+        (books + listOfNotNull(embedded)).distinctBy { source ->
+            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
+            // Import rebuilds these fields. Preserve book identity, declared
+            // source/version and every other authored payload difference.
+            source.copy(
+                name = NamePolicy.normalize(source.name),
+                entries = source.entries.map { it.copy(id = "") },
+                sourcePresetKey = key,
+                sourcePresetVersion = source.sourcePresetVersion.takeIf { key != null },
+                createdAt = 0, updatedAt = 0
+            )
         }
 
-        val sourceName = source.name.takeIf { it.isNotBlank() } ?: return null
-        return existing.firstOrNull { NamePolicy.isSame(it.name, sourceName) }
+    fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
+        reusablePackagedDependencies(listOf(source), existing.toList()).single()
+
+    // Choose all existing bindings before materializing new books. Stronger
+    // declared identity/source matches are protected from weaker name matching.
+    internal fun reusablePackagedDependencies(
+        sources: List<WorldBook>,
+        existing: List<WorldBook>,
+        localBindings: Map<String, WorldBook> = emptyMap()
+    ): List<WorldBook?> {
+        val original = existing.toList()
+        val selected = arrayOfNulls<WorldBook>(sources.size)
+        val taken = mutableSetOf<String>()
+        // Only duplicate() can supply the very object read from a bound local file.
+        // An embedded or imported descriptor with the same ID is not sufficient.
+        sources.forEachIndexed { index, book ->
+            if (book.declaredKey() == null && localBindings[book.id] === book && taken.add(book.id)) {
+                selected[index] = book
+            }
+        }
+        val proposed = sources.map { declaredIdentity(it, original) }
+        proposed.indices.filter { proposed[it] != null }.groupBy { proposed[it]!!.id }
+            .forEach { (id, claimants) ->
+                // Even a contested identity is unavailable to weaker fallback.
+                taken += id
+                val specific = claimants.filter { sources[it].sourcePresetVersion != null }
+                val owner = (if (specific.isNotEmpty()) specific else claimants).singleOrNull()
+                if (owner != null) selected[owner] = proposed[owner]
+            }
+        sources.forEachIndexed { index, source ->
+            if (selected[index] == null && source.declaredKey() != null) {
+                selected[index] = declaredFallback(source, original, sources, taken)
+                selected[index]?.let { taken += it.id }
+            }
+        }
+        sources.forEachIndexed { index, source ->
+            if (selected[index] == null && source.declaredKey() == null) {
+                selected[index] = nameFallback(source, original, sources, taken)
+                selected[index]?.let { taken += it.id }
+            }
+        }
+        return selected.toList()
     }
+
+    private fun declaredIdentity(source: WorldBook, original: List<WorldBook>): WorldBook? {
+        val key = source.declaredKey() ?: return null
+        return original.singleOrNull { it.id == source.id && it.declaredKey() == key &&
+            (source.sourcePresetVersion == null || it.sourcePresetVersion == source.sourcePresetVersion)
+        }
+    }
+
+    private fun declaredFallback(
+        source: WorldBook,
+        original: List<WorldBook>,
+        requested: List<WorldBook>,
+        taken: Set<String>
+    ): WorldBook? {
+        val key = source.declaredKey() ?: return null
+        val allMatches = original.filter { it.declaredKey() == key }
+        val requests = requested.filter { it.declaredKey() == key }
+        val available = allMatches.filterNot { it.id in taken }
+        // Local-edit compatibility depends on the original stored set, never
+        // on a set reduced by another selection or enlarged by materialization.
+        if (allMatches.size == 1 && requests.size == 1) return available.singleOrNull()
+        val version = source.sourcePresetVersion
+        val sameVersion = requests.filter { it.sourcePresetVersion == version }
+        val stored = allMatches.filter { it.sourcePresetVersion == version }
+        // With competing declarations, absence of a version is not enough
+        // to claim a local row. Require a unique unversioned payload below.
+        if (version != null && sameVersion.size == 1) {
+            // A single requested book may still have multiple local siblings.
+            available.singleOrNull { it.sourcePresetVersion == version }?.let { return it }
+        }
+
+        // Import regenerates ids and timestamps and may rename a colliding title.
+        // Match only one-to-one payloads in the original groups, before removing
+        // claimed rows. Identical content or local edits must not be guessed.
+        val payload = source.importPayload()
+        if (sameVersion.count { it.importPayload() == payload } != 1) return null
+        return stored.singleOrNull { it.importPayload() == payload }?.takeUnless { it.id in taken }
+    }
+
+    private fun WorldBook.importPayload() = copy(
+        id = "", name = "", entries = entries.map { it.copy(id = "") },
+        createdAt = 0, updatedAt = 0
+    )
+
+    private fun nameFallback(
+        source: WorldBook,
+        original: List<WorldBook>,
+        requested: List<WorldBook>,
+        taken: Set<String>
+    ): WorldBook? {
+        val name = source.name.takeIf { it.isNotBlank() } ?: return null
+        if (requested.count { it.declaredKey() == null && NamePolicy.isSame(it.name, name) } != 1) return null
+        return original.singleOrNull { it.id !in taken && NamePolicy.isSame(it.name, name) }
+    }
+
+    private fun WorldBook.declaredKey(): String? = sourcePresetKey?.takeIf { it.isNotBlank() }
 }

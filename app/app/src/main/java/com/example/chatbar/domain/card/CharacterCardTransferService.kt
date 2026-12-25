@@ -62,7 +62,9 @@ class CharacterCardTransferService(
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val source = repository.getById(id) ?: error("角色卡不存在")
             val name = NamePolicy.nextCopyName(source.name, repository.getAll().map { it.name })
-            saveNew(materialize(packageCard(source), UUID.randomUUID().toString(), name))
+            val bindings = mutableMapOf<String, WorldBook>()
+            val packaged = packageCard(source) { bindings[it.id] = it }
+            saveNew(materialize(packaged, UUID.randomUUID().toString(), name, localBindings = bindings))
         }
     }
 
@@ -115,7 +117,7 @@ class CharacterCardTransferService(
         app.deletionCoordinator.deleteCharacter(id)
     }
 
-    private suspend fun packageCard(card: CharacterCard): CharacterCardPackage {
+    private suspend fun packageCard(card: CharacterCard, onBound: (WorldBook) -> Unit = {}): CharacterCardPackage {
         val exportableCharacters = card.characters.filterNot(CharacterPlaceholderPolicy::isEmpty)
         require(exportableCharacters.all { it.name.isNotBlank() }) { "人物名称不能为空" }
         val documents = card.customDocuments.map { doc ->
@@ -202,7 +204,9 @@ class CharacterCardTransferService(
                 ).also { it.validateForImport() }
             },
             worldBooks = (
-                card.worldBookIds.mapNotNull { worldBookRepository.getById(it) } +
+                card.worldBookIds.mapNotNull { id ->
+                    worldBookRepository.getById(id)?.also { if (it.id == id) onBound(it) }
+                } +
                     listOfNotNull(card.characterBook)
                 ).distinctBy { it.id }
         )
@@ -214,7 +218,8 @@ class CharacterCardTransferService(
         name: String,
         presetKey: String? = null,
         presetVersion: Int? = null,
-        createdAt: Long = System.currentTimeMillis()
+        createdAt: Long = System.currentTimeMillis(),
+        localBindings: Map<String, WorldBook> = emptyMap()
     ): CharacterCard {
         val now = System.currentTimeMillis()
         val createdFiles = mutableListOf<File>()
@@ -230,23 +235,25 @@ class CharacterCardTransferService(
                 DocumentInfo.create(packaged.fileName, file.absolutePath, packaged.fileType).copy(id = docId, addedAt = now)
             }
             val card = packageData.card
-            val availableWorldBooks = worldBookRepository.getAll().toMutableList()
-            val importedWorldBooks = (packageData.worldBooks + listOfNotNull(card.characterBook))
-                .distinctBy { it.id }
-                .map { source ->
-                    WorldBookReusePolicy.findReusable(source, availableWorldBooks)
-                        ?: createImportedWorldBook(
-                            source = source,
-                            cardName = name,
-                            presetKey = presetKey,
-                            presetVersion = presetVersion,
-                            now = now,
-                            existingNames = availableWorldBooks.map { it.name }
-                        ).also {
-                            worldBookRepository.save(it)
-                            availableWorldBooks += it
-                        }
+            val existingWorldBooks = worldBookRepository.getAll()
+            val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
+            val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(packageData.worldBooks, card.characterBook)
+            val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
+                requestedWorldBooks, existingWorldBooks, localBindings
+            )
+            val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
+                reusedWorldBooks[index] ?: createImportedWorldBook(
+                    source = source,
+                    cardName = name,
+                    presetKey = presetKey,
+                    presetVersion = presetVersion,
+                    now = now,
+                    existingNames = worldBookNames
+                ).also {
+                    worldBookRepository.save(it)
+                    worldBookNames += it.name
                 }
+            }
             return CharacterCard(
                 id = id,
                 name = NamePolicy.normalize(name),
