@@ -199,6 +199,43 @@ class PresetDependencyIdentityBoundaryTest {
         assertEquals(1, books.getAll().size)
         assertArrayEquals(original, record("world_books", selected.id).readBytes())
     }
+    private suspend fun checkClaimedSibling(content: String, reverse: Boolean) {
+        fun book(id: String, body: String) = WorldBook(id, "Lore", sourcePresetKey = "K",
+            sourcePresetVersion = 2, entries = listOf(WorldBookEntry(id = "entry-$id", content = body, constant = true)))
+        val a = book("a", "A")
+        val b = book("b", "B")
+        books.save(a)
+        books.save(b)
+        val originals = listOf(a, b).associate { it.id to record("world_books", it.id).readBytes() }
+        val declarations = listOf(a.copy(sourcePresetVersion = null), book("remote", content))
+        val pkg = service.characterPackage(character).copy(
+            worldBooks = if (reverse) declarations.reversed() else declarations)
+        val raw = storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)
+        reopen()
+        val imported = transfers.importNew(transfers.decode(raw))
+        val selected = coldSelected(imported.id, 2)
+        val (unversioned, explicit) = if (reverse) selected.reversed() else selected
+        assertEquals(a.id, unversioned.id)
+        assertEquals(content, explicit.entries.single().content)
+        assertEquals("K", explicit.sourcePresetKey)
+        assertEquals(2, explicit.sourcePresetVersion)
+        if (content == "B") {
+            assertEquals(b.id, explicit.id)
+            assertEquals(2, books.getAll().size)
+        } else {
+            assertFalse(explicit.id in originals)
+            assertEquals(3, books.getAll().size)
+        }
+        originals.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun claimedSiblingSamePayload(): Unit = runBlocking { checkClaimedSibling("A", false) }
+    @Test fun claimedSiblingSamePayloadReversed(): Unit = runBlocking { checkClaimedSibling("A", true) }
+    @Test fun claimedSiblingNewPayload(): Unit = runBlocking { checkClaimedSibling("C", false) }
+    @Test fun claimedSiblingNewPayloadReversed(): Unit = runBlocking { checkClaimedSibling("C", true) }
+    @Test fun claimedSiblingAvailablePayload(): Unit = runBlocking { checkClaimedSibling("B", false) }
+    @Test fun claimedSiblingAvailablePayloadReversed(): Unit = runBlocking { checkClaimedSibling("B", true) }
+
     @Test fun localCopyKeepsAmbiguousLegacyBinding(): Unit = runBlocking {
         val a = WorldBook("a", "Lore", description = "original A")
         val b = WorldBook("b", "lore", description = "original B")

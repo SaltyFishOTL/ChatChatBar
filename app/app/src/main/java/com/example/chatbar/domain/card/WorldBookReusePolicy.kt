@@ -101,7 +101,7 @@ object WorldBookReusePolicy {
         // to claim a local row. Require a unique unversioned payload below.
         if (version != null && sameVersion.size == 1) {
             // A single requested book may still have multiple local siblings.
-            available.singleOrNull { it.sourcePresetVersion == version }?.let { return it }
+            stored.singleOrNull()?.takeUnless { it.id in taken }?.let { return it }
         }
 
         // Import regenerates ids and timestamps and may rename a colliding title.
