@@ -129,6 +129,19 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     }
 }
 
+// CI prefetches and verifies the precise Robolectric framework JARs. Keep local
+// developer builds unchanged when this directory is not supplied.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    providers.environmentVariable("CHATBAR_ROBOLECTRIC_SDK_DIR").orNull?.let { sdkDir ->
+        systemProperty("robolectric.dependency.dir", sdkDir)
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.usePreinstrumentedJars", "true")
+        inputs.dir(sdkDir).withPropertyName("robolectricInstrumentedSdks")
+            .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+        testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
 dependencies {
   coreLibraryDesugaring(libs.desugar.jdk.libs)
   val composeBom = platform(libs.androidx.compose.bom)
