@@ -11,6 +11,8 @@ import java.io.FileDescriptor
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import com.example.chatbar.data.repository.WorldBookRepository
 import kotlinx.serialization.json.*
 import org.junit.*
 import org.junit.Assert.*
@@ -43,6 +45,94 @@ class SpeakerMigrationIsolationTest {
         fun state() = File(root, "entities/character_speaker_migration_state.json")
     }
     private fun fixture() = Fixture(temp.newFolder())
+    private suspend fun checkStaleMigration(delete: Boolean) {
+        val f = fixture()
+        val bad = f.put("bad", "{broken")
+        val broken = bad.readBytes()
+        val target = f.put("target", raw("target", 30))
+        f.put("next", raw("next", 10))
+        f.repository.initialize()
+        assertEquals(listOf("target", "next"), f.repository.getAll().map { it.id })
+        val latest = raw("target", 40).replace("Synthetic", "Edited")
+        if (delete) assertTrue(target.delete()) else target.writeText(latest)
+
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertTrue(f.state().isFile)
+        val visible = f.repository.getAll()
+        assertEquals(listOf("Alice", "Alice (2)"),
+            visible.single { it.id == "next" }.characters.map { it.name })
+        if (delete) {
+            assertEquals(listOf("next"), visible.map { it.id })
+            assertFalse(target.exists())
+        } else {
+            assertEquals("Edited", visible.single { it.id == "target" }.name)
+            assertArrayEquals(latest.toByteArray(), target.readBytes())
+        }
+        WorldBookMigration(f.storage, f.repository, WorldBookRepository(f.storage)).run()
+        assertTrue(File(f.root, "entities/world_book_migration_state.json").isFile)
+        assertArrayEquals(broken, bad.readBytes())
+    }
+
+    @Test fun staleMigrationUpdatedWithBadNeighbor(): Unit = runBlocking { checkStaleMigration(false) }
+    @Test fun staleMigrationDeletedWithBadNeighbor(): Unit = runBlocking { checkStaleMigration(true) }
+
+    @Test fun resumedDeletionBeforeFirstReadAllowsHealthyRowsAndLaterMigrations(): Unit = runBlocking {
+        val f = fixture()
+        val bad = f.put("bad", "{broken")
+        val broken = bad.readBytes()
+        val healthy = f.put("healthy", raw("healthy", 30))
+        val target = f.put("gone", raw("gone", 10))
+        assertTrue(f.repository.deleteWhen("gone") { it.id == "gone" })
+        assertFalse(target.exists())
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertEquals("healthy", f.repository.getAll().single().id)
+        assertEquals(listOf("Alice", "Alice (2)"), f.repository.characters.first().single().characters.map { it.name })
+        assertTrue(healthy.isFile)
+        assertTrue(f.state().isFile)
+        WorldBookMigration(f.storage, f.repository, WorldBookRepository(f.storage)).run()
+        assertTrue(File(f.root, "entities/world_book_migration_state.json").isFile)
+        assertFalse(target.exists())
+        assertArrayEquals(broken, bad.readBytes())
+    }
+
+    @Test fun committedNamesSurviveUnreadableNeighborAndStartupContinues(): Unit = runBlocking {
+        val f = fixture()
+        val original = raw("healthy", 30)
+        val good = f.put("healthy", original)
+        val bad = f.put("bad", "{broken")
+        val broken = bad.readBytes()
+        CharacterSpeakerMigration(f.storage, f.repository).run()
+        assertEquals(original.replace("\"id\":\"b\",\"name\":\"Alice\"", "\"id\":\"b\",\"name\":\"Alice (2)\""), good.readText())
+        assertArrayEquals(broken, bad.readBytes())
+        val row = f.repository.characters.first().single()
+        assertEquals(listOf("Alice", "Alice (2)"), row.characters.map { it.name })
+        assertEquals(row, CharacterRepository(JsonFileStorage(f.context)).getById("healthy", requireReadable = true))
+        assertEquals(1, json.parseToJsonElement(f.state().readText()).jsonObject.getValue("migratedCards").jsonPrimitive.int)
+        assertTrue(f.repository.refreshWarning.first()?.contains("角色卡变更已保存") == true)
+        WorldBookMigration(f.storage, f.repository, WorldBookRepository(f.storage)).run()
+        assertTrue(File(f.root, "entities/world_book_migration_state.json").isFile)
+        assertArrayEquals(broken, bad.readBytes())
+        assertEquals(row, f.repository.getAll().single())
+        bad.writeText(raw("bad", 20))
+        f.repository.save(f.repository.getById("bad", requireReadable = true)!!)
+        assertNull(f.repository.refreshWarning.first())
+        assertEquals(setOf("healthy", "bad"), f.repository.characters.first().map { it.id }.toSet())
+    }
+
+    @Test fun unreadableCurrentCardDoesNotPublishAMigrationOrRefreshWarning(): Unit = runBlocking {
+        val f = fixture()
+        val good = f.put("healthy", raw("healthy", 30))
+        f.repository.initialize()
+        val before = f.repository.characters.first()
+        good.writeText("{unreadable")
+        val failure = runCatching { CharacterSpeakerMigration(f.storage, f.repository).run() }.exceptionOrNull()
+        assertTrue(failure is IOException || failure is kotlinx.serialization.SerializationException)
+        assertEquals("{unreadable", good.readText())
+        assertEquals(before, f.repository.characters.first())
+        assertNull(f.repository.refreshWarning.first())
+        assertFalse(f.state().exists())
+    }
+
     private suspend fun verifyIsolation(f: Fixture, refused: String) {
         val first = raw("before", 30)
         val last = raw("after", 10)

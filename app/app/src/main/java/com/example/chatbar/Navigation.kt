@@ -2,6 +2,8 @@ package com.example.chatbar
 
 import android.app.Activity
 import android.widget.Toast
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.background
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
@@ -14,6 +16,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +57,8 @@ import com.example.chatbar.ui.worldbook.WorldBookEditScreen
 import com.example.chatbar.ui.tutorial.TutorialScreen
 import com.example.chatbar.ui.shared.SharedImportHost
 import com.example.chatbar.ui.kit.swipeToAdjacentTab
+import com.example.chatbar.ui.kit.ChatBarTheme
+import com.example.chatbar.ui.kit.CbText
 import com.example.chatbar.utils.diagnostics.CrashReportManager
 import kotlinx.coroutines.launch
 
@@ -89,6 +99,7 @@ fun MainNavigation(
     var lastHomeBackPressAt by remember { mutableLongStateOf(0L) }
     val sharedImportCoordinator = ChatBarApp.instance.sharedImportCoordinator
     val sharedManageViewModel: com.example.chatbar.ui.manage.ManageViewModel = viewModel()
+    val repositoryRefreshWarnings by sharedManageViewModel.repositoryRefreshWarnings.collectAsState()
     val sharedImportQueue by sharedImportCoordinator.queueState.collectAsState()
     val sharedImageRequest = sharedImportQueue.active?.let { sharedImportCoordinator.currentImageRequest() }
     var sharedImportFocus by remember { mutableStateOf<SharedImportFocus?>(null) }
@@ -206,7 +217,17 @@ fun MainNavigation(
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.weight(1f).then(rootSwipeModifier)) {
+        if (repositoryRefreshWarnings.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().background(ChatBarTheme.colors.background)
+                .statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                repositoryRefreshWarnings.forEach { warning ->
+                    CbText(warning, color = ChatBarTheme.colors.warning, style = ChatBarTheme.typography.caption)
+                }
+            }
+        }
+        Box(modifier = Modifier.weight(1f).then(rootSwipeModifier).then(
+            if (repositoryRefreshWarnings.isNotEmpty()) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier
+        )) {
             NavDisplay(
                 backStack = backStack,
                 onBack = ::popBackStack,
