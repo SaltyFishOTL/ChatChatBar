@@ -1,5 +1,9 @@
 package com.example.chatbar.domain.chat
 
+import com.example.chatbar.data.local.entity.AppSettings
+import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.data.local.entity.CharacterEditMode
+import com.example.chatbar.data.local.entity.PlayerSetting
 import com.example.chatbar.data.local.entity.ChatMessage
 import com.example.chatbar.data.local.entity.ChatSession
 import com.example.chatbar.data.local.entity.MessageRole
@@ -36,15 +40,14 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
             val hits = TreeSet(order)
             var total = 0
             fun add(hit: ChatSearchHit) { total++; hits.add(hit); if (hits.size > limit) hits.pollLast() }
+            val metadata = if (sessionId == null) SessionMetadataSearch(storage, needle) else null
             suspend fun acceptSession(session: ChatSession) {
                 currentCoroutineContext().ensureActive()
                 if (sessionId == null || session.id == sessionId) {
                     val title = session.displayTitleOverride?.takeIf { it.isNotBlank() } ?: session.title
                     sessions[session.id] = Session(session.id, title)
-                    // Preserve the existing title + display-title matching behavior outside a chat.
-                    if (sessionId == null && (session.title.contains(needle, true) ||
-                            session.displayTitleOverride?.contains(needle, true) == true)) {
-                        add(ChatSearchHit(session.id, null, title, "会话名称", null, session.updatedAt))
+                    metadata?.match(session)?.let { label ->
+                        add(ChatSearchHit(session.id, null, title, label, null, session.updatedAt))
                     }
                 }
             }
@@ -93,5 +96,61 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
         if (start > 0 && text[start].isLowSurrogate() && text[start - 1].isHighSurrogate()) start--
         if (end < text.length && end > 0 && text[end - 1].isHighSurrogate() && text[end].isLowSurrogate()) end++
         return (if (start > 0) "…" else "") + text.substring(start, end) + if (end < text.length) "…" else ""
+    }
+}
+
+/** Per-query allowlist. Only the matching label is shown, never the underlying setting. */
+private class SessionMetadataSearch(private val storage: JsonFileStorage, private val needle: String) {
+    private var cardIds: Set<String>? = null
+    private val matches = mutableMapOf<String, Boolean>()
+    private var player: PlayerSetting? = null
+    private var outlineVisible: Boolean? = null
+
+    private fun String?.matchesText() = this?.contains(needle, ignoreCase = true) == true
+
+    suspend fun match(session: ChatSession): String? {
+        if (session.title.matchesText() || session.displayTitleOverride.matchesText()) return "会话名称"
+        if (session.playerName.isNullOrBlank() || session.playerSetting.isNullOrBlank()) {
+            if (player == null) player = try {
+                storage.loadSingleton("player_setting", PlayerSetting.serializer()) ?: PlayerSetting()
+            } catch (_: JsonFileStorage.SingletonReadException) {
+                PlayerSetting()
+            }
+        }
+        val name = session.playerName?.takeIf { it.isNotBlank() } ?: player?.playerName
+        val persona = session.playerSetting?.takeIf { it.isNotBlank() } ?: player?.globalPersona
+        return when {
+            name.matchesText() -> "玩家名称"
+            persona.matchesText() -> "玩家设定"
+            session.supplementarySetting.matchesText() -> "补充设定"
+            session.replyLanguage.matchesText() -> "回复语言"
+            session.voiceLanguage.matchesText() -> "语音语言"
+            session.storyOutlineCoreTone.matchesText() && showOutline() -> "剧情大纲基调"
+            matchesCard(session.characterCardId) -> "角色卡"
+            else -> null
+        }
+    }
+
+    private suspend fun showOutline(): Boolean = outlineVisible ?: try {
+        storage.loadSingleton("app_settings", AppSettings.serializer())?.storyOutlineEnabled ?: true
+    } catch (_: JsonFileStorage.SingletonReadException) {
+        false
+    }.also { outlineVisible = it }
+
+    private suspend fun matchesCard(id: String): Boolean {
+        matches[id]?.let { return it }
+        val ids = cardIds ?: try {
+            storage.listEntityIdsUncached("character_cards").toHashSet()
+        } catch (_: java.io.IOException) {
+            emptySet<String>()
+        }.also { cardIds = it }
+        if (id !in ids) return false
+        val card = storage.loadEntity("character_cards", id, CharacterCard.serializer())
+        val found = card != null && card.id == id && (
+            card.name.matchesText() || card.effectiveBotName.matchesText() ||
+                (card.editMode == CharacterEditMode.STRUCTURED && card.characters.any { it.name.matchesText() })
+            )
+        matches[id] = found
+        return found
     }
 }
