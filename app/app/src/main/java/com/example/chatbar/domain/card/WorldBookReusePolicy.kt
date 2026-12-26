@@ -92,7 +92,9 @@ object WorldBookReusePolicy {
 
     // Only rows which compete for a generated title in the same effective
     // source and version may invalidate one another's replay.
-    private data class Collision(val rows: List<Int>, val bound: List<WorldBook>)
+    private data class Collision(
+        val rows: List<Int>, val bound: List<WorldBook>, val held: Map<Int, WorldBook>
+    )
 
     private fun WorldBook.origin() = declaredKey()?.let { it to sourcePresetVersion }
 
@@ -113,14 +115,20 @@ object WorldBookReusePolicy {
         if (family.none { rows[it].name.isBlank() } || family.none { rows[it].name.isNotBlank() }) {
             return emptyList()
         }
-        return family.groupBy { rows[it].origin() }.map { (origin, indices) ->
+        // Only a settled identity on this card carries its stored version.
+        // An omitted version on any other declaration remains unspecified.
+        val owned = family.mapNotNull { i ->
+            anchors[i]?.takeIf { it.id in card.ids }?.let { i to it }
+        }.toMap()
+        return family.groupBy { (owned[it] ?: rows[it]).origin() }.map { (origin, indices) ->
             val titles = indices.map { rows[it].name.ifBlank { card.defaultName } }
-            val fixed = indices.mapNotNull { anchors[it]?.id }.toSet()
+            val held = indices.mapNotNull { i -> owned[i]?.let { i to it } }.toMap()
+            val fixed = held.values.mapTo(mutableSetOf()) { it.id }
             val bound = stored.filter { book ->
                 book.id in card.ids && book.origin() == origin &&
                     (book.id in fixed || titles.any { fits(it, book.name) })
             }
-            Collision(indices, bound)
+            Collision(indices, bound, held)
         }
     }
 
@@ -137,7 +145,7 @@ object WorldBookReusePolicy {
         for (index in group.rows) {
             val anchor = anchors[index]
             if (anchor != null) {
-                if (group.bound.none { it.id == anchor.id }) return null
+                if (index !in group.held) return null
                 result[index] = anchor
                 continue
             }
@@ -217,8 +225,13 @@ object WorldBookReusePolicy {
             // A collision in the new package does not prove that the old card
             // owned both sides. Require two verified, distinct bindings on this
             // one card before pooling any replay proposals across preset copies.
-            val members = verified.flatMap { it.entries }
-            val (blank, named) = members.partition { effective[it.key].name.isBlank() }
+            // A weak group can be incomplete without invalidating an already
+            // selected member. Neither a contested ID nor later fallback counts.
+            val members = buildMap<Int, WorldBook> {
+                groups.forEach { putAll(it.held) }
+                verified.forEach { putAll(it) }
+            }
+            val (blank, named) = members.entries.partition { effective[it.key].name.isBlank() }
             if (blank.any { a -> named.any { b -> a.value.id != b.value.id } }) verified else emptyList()
         }
         val replay = plans.groupBy { it.keys }.values.mapNotNull { it.distinct().singleOrNull() }

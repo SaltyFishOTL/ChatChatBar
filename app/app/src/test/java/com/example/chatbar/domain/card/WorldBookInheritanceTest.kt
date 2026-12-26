@@ -205,6 +205,126 @@ class WorldBookInheritanceTest {
         }
     }
 
+    @Test fun anchorMissingVersion() = runBlocking { checkAnchorReplay(null) }
+    @Test fun anchorMissingVersionReverse() = runBlocking { checkAnchorReplay(null, reverse = true) }
+    @Test fun anchorExplicitVersion() = runBlocking { checkAnchorReplay(4) }
+    @Test fun anchorExplicitVersionReverse() = runBlocking { checkAnchorReplay(4, reverse = true) }
+    @Test fun anchorSameGroupMissingVersion() = runBlocking { checkAnchorReplay(null, sameGroup = true) }
+    @Test fun anchorLocalEdit() = runBlocking { checkAnchorReplay(null, edited = true) }
+    @Test fun anchorOtherVersionInLibrary() = runBlocking { checkAnchorReplay(null, anotherVersion = true) }
+    @Test fun anchorWithNewSibling() = runBlocking { checkAnchorReplay(null, addSibling = true) }
+    @Test fun anchorOnBlankSide() = runBlocking { checkAnchorReplay(null, onBlank = true) }
+
+    private suspend fun checkAnchorReplay(
+        incomingVersion: Int?, reverse: Boolean = false, sameGroup: Boolean = false,
+        edited: Boolean = false, anotherVersion: Boolean = false,
+        addSibling: Boolean = false, onBlank: Boolean = false
+    ) {
+        val title = "Demo 世界书"
+        val key = if (sameGroup) "P" else "Q"
+        val version = if (sameGroup) 3 else 4
+        val local = book("q", if (onBlank) "$title (2)" else title, if (onBlank) "X" else "Y", key, version)
+        books.save(local)
+        if (anotherVersion) books.save(book("r", "$title (3)", "Y", "Q", 5))
+        val original = WorldBookRepository(JsonFileStorage(app)).getAll()
+        val bytes = original.associate { it.id to record("world_books", it.id).readBytes() }.toMutableMap()
+        val fixed = original.single { it.id == "q" }
+        val anchor = book("q", if (onBlank) "" else title, if (onBlank) "X" else "Y", key, incomingVersion)
+        val other = if (onBlank) book("b", title, "Y") else book("a", "", "X")
+        val input = if (reverse || onBlank) listOf(anchor, other) else listOf(other, anchor)
+        val (id, first) = load(input)
+        val generated = first[input.indexOf(other)]
+        assertFalse(generated.id in bytes)
+        assertEquals(other.entries.single().content, generated.entries.single().content)
+        assertEquals("P", generated.sourcePresetKey)
+        assertEquals(3, generated.sourcePresetVersion)
+        bytes[generated.id] = record("world_books", generated.id).readBytes()
+        assertSplitReplay(input.map { if (it == anchor) fixed else generated }, first, bytes)
+        val prior = mutableMapOf(id to record("character_cards", id).readBytes())
+        val expected = mutableMapOf(anchor to fixed, other to generated)
+        if (edited) {
+            books.save(fixed.copy(name = "Local", entries = listOf(fixed.entries.single().copy(content = "Local Y"))))
+            val saved = WorldBookRepository(JsonFileStorage(app)).getById("q", requireReadable = true)!!
+            assertEquals("Local Y", saved.entries.single().content)
+            assertEquals(fixed.entries.single().id, saved.entries.single().id)
+            expected[anchor] = saved
+            bytes["q"] = record("world_books", "q").readBytes()
+        }
+        val sibling = book("new", "$title (3)", "Z", "Q", 4)
+        val rows = if (addSibling) input + sibling else input
+        for (order in listOf(rows, rows.reversed(), rows)) {
+            val (created, replay) = load(order)
+            assertFalse(created in prior)
+            prior.forEach { (old, data) -> assertArrayEquals(data, record("character_cards", old).readBytes()) }
+            prior[created] = record("character_cards", created).readBytes()
+            if (addSibling && sibling !in expected) {
+                val added = replay[order.indexOf(sibling)]
+                assertFalse(added.id in bytes)
+                assertEquals("Z", added.entries.single().content)
+                assertEquals("Q", added.sourcePresetKey)
+                assertEquals(4, added.sourcePresetVersion)
+                expected[sibling] = added
+                bytes[added.id] = record("world_books", added.id).readBytes()
+            }
+            assertSplitReplay(order.map { expected.getValue(it) }, replay, bytes)
+        }
+    }
+
+    @Test fun anchorDifferentVersion() = runBlocking { checkNoWitness(WitnessGap.DIFFERENT_VERSION) }
+    @Test fun anchorDifferentVersionReverse() = runBlocking { checkNoWitness(WitnessGap.DIFFERENT_VERSION, true) }
+    @Test fun anchorOnlyWeakVersion() = runBlocking { checkNoWitness(WitnessGap.SINGLE_VERSION_FALLBACK) }
+    @Test fun anchorOnlyWeakSource() = runBlocking { checkNoWitness(WitnessGap.OTHER_ID) }
+    @Test fun anchorNotOnOldCard() = runBlocking { checkNoWitness(WitnessGap.OFF_CARD) }
+    @Test fun anchorContested() = runBlocking { checkNoWitness(WitnessGap.CONTESTED) }
+    @Test fun anchorContestedReverse() = runBlocking { checkNoWitness(WitnessGap.CONTESTED, true) }
+
+    private enum class WitnessGap { DIFFERENT_VERSION, SINGLE_VERSION_FALLBACK, OTHER_ID, OFF_CARD, CONTESTED }
+
+    private suspend fun checkNoWitness(gap: WitnessGap, reverse: Boolean = false) {
+        val title = "Demo 世界书"
+        books.save(book("u", "$title (2)", "X", "P", 3))
+        books.save(book("q", title, "Y", "Q", 4))
+        if (gap == WitnessGap.DIFFERENT_VERSION) books.save(book("r", "$title (3)", "Y", "Q", 5))
+        val ids = if (gap == WitnessGap.OFF_CARD) listOf("u") else listOf("u", "q")
+        cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1, worldBookIds = ids,
+            sourcePresetKey = "P", sourcePresetVersion = 3))
+        val old = record("character_cards", "old").readBytes()
+        val original = WorldBookRepository(JsonFileStorage(app)).getAll().associateBy { it.id }
+        val bytes = original.keys.associateWith { record("world_books", it).readBytes() }.toMutableMap()
+        val version = when (gap) {
+            WitnessGap.DIFFERENT_VERSION, WitnessGap.SINGLE_VERSION_FALLBACK -> 5
+            else -> null
+        }
+        val other = book("a", "", "X")
+        val named = book(if (gap == WitnessGap.OTHER_ID) "remote" else "q", title, "Y", "Q", version)
+        val rows = listOf(other, named) + if (gap == WitnessGap.CONTESTED)
+            listOf(book("q", "$title (3)", "Z", "Q")) else emptyList()
+        val input = if (reverse) rows.reversed() else rows
+        val (id, result) = load(input)
+        assertNotEquals("old", id)
+        assertArrayEquals(old, record("character_cards", "old").readBytes())
+        assertEquals(input.size, result.distinctBy { it.id }.size)
+        val generated = result[input.indexOf(other)]
+        assertFalse("An unrelated ID authorized reuse of the blank row", generated.id in original)
+        assertEquals("P", generated.sourcePresetKey)
+        assertEquals(3, generated.sourcePresetVersion)
+        if (gap == WitnessGap.CONTESTED) {
+            assertTrue(result.none { it.id in original })
+        } else {
+            // The single-source fallback can still reuse q, but it cannot
+            // establish ownership of u. With a v5 alternative it must use r.
+            val owner = if (gap == WitnessGap.DIFFERENT_VERSION) "r" else "q"
+            assertEquals(original.getValue(owner), result[input.indexOf(named)])
+        }
+        assertEquals(input.map { it.entries.single().content }, result.map { it.entries.single().content })
+        result.filterNot { it.id in original }.forEach { bytes[it.id] = record("world_books", it.id).readBytes() }
+        val disk = JsonFileStorage(app)
+        val saved = CharacterRepository(disk).getById(id, requireReadable = true)!!
+        val library = WorldBookRepository(disk)
+        assertEquals(result.map { it.id }, saved.worldBookIds)
+        assertSplitReplay(saved.worldBookIds.map { library.getById(it, requireReadable = true)!! }, result, bytes)
+    }
+
     @Test fun splitSinglePriorCard() = runBlocking { checkSinglePrior() }
     @Test fun splitSinglePriorCardReverse() = runBlocking { checkSinglePrior(reverse = true) }
     @Test fun splitSinglePriorUnrelatedTitle() = runBlocking { checkSinglePrior(title = "Elsewhere") }
