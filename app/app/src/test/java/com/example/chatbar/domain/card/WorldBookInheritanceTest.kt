@@ -79,6 +79,53 @@ class WorldBookInheritanceTest {
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
     }
 
+    @Test fun originalNumberedTitlesSurviveReorderAndEditedOverwrite(): Unit = runBlocking {
+        val rows = listOf("Lore", "Lore (2)", "Lore (2) (3)").mapIndexed { index, title ->
+            book("source-$index", title, "Same", "P", 3)
+        }
+        val (id, first) = load(rows)
+        assertEquals(rows.map { it.name }, first.map { it.name })
+        assertEquals(3, first.distinctBy { it.id }.size)
+        assertEquals(first.reversed(), load(rows.reversed()).second)
+        val edited = first.mapIndexed { index, row ->
+            if (index == 1) row.copy(entries = listOf(row.entries.single().copy(content = "Edited"))) else row
+        }
+        books.save(edited[1])
+        val saved = WorldBookRepository(JsonFileStorage(app)).getById(edited[1].id, requireReadable = true)!!
+        assertEquals(edited[1].copy(updatedAt = saved.updatedAt), saved)
+        val expected = listOf(first[0], saved, first[2])
+        val bytes = edited.associate { it.id to record("world_books", it.id).readBytes() }
+        repeat(2) {
+            assertEquals(expected, load(rows, previous = id).second)
+            assertEquals(expected.reversed(), load(rows.reversed()).second)
+        }
+        bytes.forEach { (key, original) -> assertArrayEquals(original, record("world_books", key).readBytes()) }
+        assertEquals(3, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+    }
+
+    @Test fun foldingInlineTitleKeepsOnlyTheBoundLocalObject(): Unit = runBlocking {
+        val x = book("x", "", "X")
+        val inline = x.copy(name = "Demo 世界书", entries = listOf(x.entries.single().copy(id = "inline")))
+        books.save(x)
+        val saved = WorldBookRepository(JsonFileStorage(app)).getById(x.id, requireReadable = true)!!
+        assertEquals(x.copy(updatedAt = saved.updatedAt), saved)
+        cards.save(CharacterCard("card", "Demo", createdAt = 1, updatedAt = 1,
+            worldBookIds = listOf(x.id), characterBook = inline))
+        val bytes = record("world_books", x.id).readBytes()
+        repeat(2) {
+            val disk = JsonFileStorage(app)
+            val copy = CharacterCardTransferService(app, CharacterRepository(disk), WorldBookRepository(disk),
+                FormatCardRepository(disk), RagRepository(disk), disk.json).duplicate("card")
+            val cold = JsonFileStorage(app)
+            assertEquals(listOf(x.id), CharacterRepository(cold).getById(copy.id, requireReadable = true)!!.worldBookIds)
+            assertEquals(listOf(saved), WorldBookRepository(cold).getAll())
+        }
+        // A decoded external descriptor has no authority over the local blank title.
+        val imported = load(listOf(x), inline, parent = null).second.single()
+        assertNotEquals(x.id, imported.id)
+        assertArrayEquals(bytes, record("world_books", x.id).readBytes())
+    }
+
     @Test fun unrelatedNamesDoNotDisturbExistingOwners(): Unit = runBlocking {
         val a = book("a", "Beta", "Shared", "P", 3)
         val b = book("b", "Lore (2)", "Shared", "P", 3)

@@ -40,7 +40,8 @@ object WorldBookReusePolicy {
     // in the first position. Never infer a shared book ID from title or text.
     internal fun packagedDependencies(
         books: List<WorldBook>, embedded: WorldBook?, presetKey: String? = null,
-        presetVersion: Int? = null, fallbackName: String = ""
+        presetVersion: Int? = null, fallbackName: String = "",
+        localBindings: Map<String, WorldBook> = emptyMap()
     ): List<WorldBook> {
         val positions = mutableMapOf<WorldBook, Int>()
         val result = mutableListOf<WorldBook>()
@@ -58,6 +59,9 @@ object WorldBookReusePolicy {
                 // Keep the independent facts provided by either alias. A generated
                 // display name must not replace a real title on the next import.
                 val first = result[index]
+                // duplicate() records the actual bound object before the inline alias.
+                // Filling its blank title with copy() would discard that witness.
+                if (localBindings[first.id] === first) continue
                 val owner = if (first.declaredKey() == null && raw.declaredKey() != null) raw else first
                 val title = first.name.ifBlank { raw.name }
                 result[index] = if (owner.name == title) owner else owner.copy(name = title)
@@ -136,12 +140,36 @@ object WorldBookReusePolicy {
             fun compatible(other: WorldBook) = row.sameOrigin(other) &&
                 (allowEdit || other.importPayload() == payload)
             fun matches(other: WorldBook) = NamePolicy.isSame(other.name, row.name) && compatible(other)
-            if (effective.count(::matches) != 1 ||
-                effective.any { isCopyName(it.name, row.name) && compatible(it) }
-            ) return null
+            if (effective.count(::matches) != 1) return null
             return original.singleOrNull(::matches)
         }
-        reserve { i -> titleOwner(effective[i], allowEdit = false) }
+
+        // Resolve base titles before their possible copies. A declaration that
+        // already owns its distinct original cannot also explain a suffix.
+        // Keep both uniqueness checks over the full, unfiltered sets.
+        val titleOrder = effective.indices.sortedBy { NamePolicy.normalize(effective[it].name).length }
+        fun reserveTitles(allowEdit: Boolean) {
+            val owners = arrayOfNulls<WorldBook>(sources.size)
+            for (i in titleOrder) {
+                val row = effective[i]
+                val match = titleOwner(row, allowEdit) ?: continue
+                if (selected[i] != null) {
+                    if (selected[i]?.id == match.id) owners[i] = match
+                    continue
+                }
+                if (match.id in taken) continue
+                if (allowEdit && match.id !in previousBookIds && match.id !in priorPresetBookIds) continue
+                val contested = effective.indices.any { j ->
+                    val base = effective[j]
+                    row.sameOrigin(base) && isCopyName(base.name, row.name) &&
+                        (allowEdit || base.importPayload() == row.importPayload()) &&
+                        (owners[j] == null || owners[j]?.id == match.id)
+                }
+                if (!contested) owners[i] = match
+            }
+            reserve { owners[it] }
+        }
+        reserveTitles(allowEdit = false)
         // Reserve proven inherited matches before any single-source/local-edit shortcut.
         // Inheritance alone supplies neither a book ID nor permission to ignore payload.
         reserve { i ->
@@ -152,11 +180,7 @@ object WorldBookReusePolicy {
         // Prior bindings corroborate a unique title in the same origin group.
         // Resolve edits before a sibling can claim them by content alone.
         if (previousBookIds.isNotEmpty() || priorPresetBookIds.isNotEmpty()) {
-            reserve { i ->
-                titleOwner(effective[i], allowEdit = true)?.takeIf {
-                    it.id in previousBookIds || it.id in priorPresetBookIds
-                }
-            }
+            reserveTitles(allowEdit = true)
         }
         reserve { i ->
             if (sources[i].declaredKey() == null) null

@@ -253,7 +253,7 @@ class CharacterCardTransferService(
             val packageTitle = "${card.name} 世界书"
             val fallbackName = "$name 世界书"
             val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(
-                packageData.worldBooks, card.characterBook, presetKey, presetVersion, packageTitle
+                packageData.worldBooks, card.characterBook, presetKey, presetVersion, packageTitle, localBindings
             )
             // Generated copy names must not take a later declaration's original name.
             val reservedNames = requestedWorldBooks.map { it.name.ifBlank { fallbackName } }
