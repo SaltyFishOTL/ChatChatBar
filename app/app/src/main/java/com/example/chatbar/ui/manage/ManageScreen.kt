@@ -104,6 +104,7 @@ import com.example.chatbar.domain.card.CharacterCardPngExportOptions
 import com.example.chatbar.domain.card.CharacterCardPngRenderer
 import com.example.chatbar.domain.card.SharedImportFocus
 import com.example.chatbar.domain.card.SharedImportSection
+import com.example.chatbar.domain.card.WorldBookBindingConflict
 import com.example.chatbar.domain.card.FormatCardPackage
 import com.example.chatbar.domain.card.WorldBookPackage
 import com.example.chatbar.domain.community.CommunityItem
@@ -665,7 +666,16 @@ fun ManageScreen(
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!readOnlyConflict) {
-                    CbButton("覆盖现有卡", { scope.launch { viewModel.overwriteCharacter(existing!!.id, data); pendingCharacterImport = null } }, variant = ButtonVariant.Destructive)
+                    CbButton("覆盖现有卡", {
+                        scope.launch {
+                            try {
+                                viewModel.overwriteCharacter(existing!!.id, data)
+                                pendingCharacterImport = null
+                            } catch (conflict: WorldBookBindingConflict) {
+                                message = conflict.message
+                            }
+                        }
+                    }, variant = ButtonVariant.Destructive)
                 }
                 CbButton("创建新卡", { scope.launch { viewModel.importCharacterAsNew(data); pendingCharacterImport = null } })
             }
