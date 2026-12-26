@@ -205,6 +205,90 @@ class WorldBookInheritanceTest {
         }
     }
 
+    @Test fun splitOriginOverwrite() = runBlocking { checkSplitOverwrite(extraCopy = false) }
+    @Test fun splitOriginOverwriteWithCopy() = runBlocking { checkSplitOverwrite(extraCopy = true) }
+    @Test fun splitOriginOverwriteWithCopyReverse() = runBlocking { checkSplitOverwrite(true, reverse = true) }
+
+    private suspend fun checkSplitOverwrite(extraCopy: Boolean, reverse: Boolean = false) {
+        val title = "Demo 世界书"
+        books.save(book("u", title, "X", "P", 3))
+        books.save(book("v", "$title (2)", "Y"))
+        cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1, worldBookIds = listOf("u", "v")))
+        val before = WorldBookRepository(JsonFileStorage(app))
+        val pair = listOf("u", "v").map { before.getById(it, requireReadable = true)!! }
+        val bytes = pair.associate { it.id to record("world_books", it.id).readBytes() }.toMutableMap()
+        if (extraCopy) {
+            // Import through the library, retaining the source but getting a new ID.
+            val transfer = WorldBookTransferService(books, storage.json)
+            val other = transfer.importNew(transfer.decode(transfer.exportJson("u")))
+            assertFalse(other.id in bytes)
+            assertEquals("P", other.sourcePresetKey)
+            assertEquals(3, other.sourcePresetVersion)
+            assertEquals("X", other.entries.single().content)
+            assertNotEquals(pair.first().entries.single().id, other.entries.single().id)
+            bytes[other.id] = record("world_books", other.id).readBytes()
+        }
+        val rows = listOf(book("a", "", "X", "P", 3), book("b", title, "Y"))
+        repeat(3) { round ->
+            val order = if (reverse != (round == 1)) listOf(1, 0) else listOf(0, 1)
+            val (id, actual) = load(order.map { rows[it] }, previous = "old", parent = null)
+            assertEquals("old", id)
+            assertSplitReplay(order.map { pair[it] }, actual, bytes)
+        }
+    }
+
+    @Test fun splitPresetReplay() = runBlocking { checkSplitPreset("Q", 4) }
+    @Test fun splitPresetReplayReverse() = runBlocking { checkSplitPreset("Q", 4, reverse = true) }
+    @Test fun splitPresetDifferentVersion() = runBlocking { checkSplitPreset("P", 4) }
+    @Test fun splitPresetSharedParent() = runBlocking { checkSplitPreset(null, null) }
+
+    private suspend fun checkSplitPreset(key: String?, version: Int?, reverse: Boolean = false) {
+        val rows = listOf(book("a", "", "X"), book("b", "Demo 世界书", "Y", key, version))
+        val input = if (reverse) rows.reversed() else rows
+        val (id, first) = load(input)
+        assertEquals(2, first.distinctBy { it.id }.size)
+        val pair = rows.map { first[input.indexOf(it)] }
+        assertEquals(listOf("X", "Y"), pair.map { it.entries.single().content })
+        assertEquals(listOf("P", key ?: "P"), pair.map { it.sourcePresetKey })
+        assertEquals(listOf(3, version ?: 3), pair.map { it.sourcePresetVersion })
+        val bytes = first.associate { it.id to record("world_books", it.id).readBytes() }
+        val priorCards = mutableMapOf(id to record("character_cards", id).readBytes())
+        for (order in listOf(input, input, input.reversed())) {
+            val (created, actual) = load(order)
+            assertFalse(created in priorCards)
+            priorCards.forEach { (old, data) -> assertArrayEquals(data, record("character_cards", old).readBytes()) }
+            priorCards[created] = record("character_cards", created).readBytes()
+            assertSplitReplay(order.map { pair[rows.indexOf(it)] }, actual, bytes)
+        }
+    }
+
+    private suspend fun assertSplitReplay(
+        expected: List<WorldBook>, actual: List<WorldBook>, bytes: Map<String, ByteArray>
+    ) {
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        val active = engine.evaluateAll(actual, emptyList())
+        val prompt = engine.buildWorldBookPrompt(active, "Demo", "Test")
+        val ids = WorldBookRepository(JsonFileStorage(app)).getAll().map { it.id }
+        bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+        assertEquals("Inventory $ids, prompt $prompt", expected.map { it.id }, actual.map { it.id })
+        assertEquals(bytes.size, ids.size)
+        assertEquals(bytes.keys, ids.toSet())
+        assertEquals(expected, actual)
+        assertEquals(expected.map { it.id }, active.map { it.sourceBookId })
+        assertEquals(expected.map { it.entries.single().id }, active.map { it.entry.id })
+        assertEquals(expected.joinToString("\n\n") { it.entries.single().content }, prompt)
+    }
+
+    @Test fun splitPresetCannotUseUnboundBlankLookalike(): Unit = runBlocking {
+        books.save(book("z", "Demo 世界书", "X", "P", 3))
+        val bytes = record("world_books", "z").readBytes()
+        val (_, actual) = load(listOf(book("a", "", "X"), book("b", "Demo 世界书", "Y", "Q", 4)))
+        assertEquals(listOf("X", "Y"), actual.map { it.entries.single().content })
+        assertTrue(actual.none { it.id == "z" })
+        assertEquals(3, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        assertArrayEquals(bytes, record("world_books", "z").readBytes())
+    }
+
     @Test fun replayBlankFirst() = runBlocking { checkTitleReplay() }
     @Test fun replayLiteralFirst() = runBlocking { checkTitleReplay(reverse = true) }
     @Test fun replayOldNames() = runBlocking { checkTitleReplay(legacy = true) }

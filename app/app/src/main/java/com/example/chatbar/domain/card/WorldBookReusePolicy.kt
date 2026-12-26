@@ -94,10 +94,13 @@ object WorldBookReusePolicy {
         rows: List<WorldBook>, stored: List<WorldBook>, card: Bindings, anchors: Array<WorldBook?>
     ): List<Collision> {
         val family = rows.indices.filter { rows[it].name.isBlank() || fits(card.defaultName, rows[it].name) }
-        return family.groupBy { rows[it].origin() }.mapNotNull { (origin, indices) ->
-            if (indices.none { rows[it].name.isBlank() } || indices.none { rows[it].name.isNotBlank() }) {
-                return@mapNotNull null
-            }
+        // Generated and literal titles compete across the card. Only after
+        // identifying that collision do we check ownership per source/version.
+        // A side with just one row can still have a unique prior binding.
+        if (family.none { rows[it].name.isBlank() } || family.none { rows[it].name.isNotBlank() }) {
+            return emptyList()
+        }
+        return family.groupBy { rows[it].origin() }.map { (origin, indices) ->
             val titles = indices.map { rows[it].name.ifBlank { card.defaultName } }
             val fixed = indices.mapNotNull { anchors[it]?.id }.toSet()
             val bound = stored.filter { book ->
