@@ -120,19 +120,6 @@ object WorldBookReusePolicy {
             }
         }
 
-        // An unnamed dependency can only reclaim this card's own generated binding.
-        reserve { i ->
-            val source = sources[i]
-            if (source.name.isNotBlank() || previousBookIds.isEmpty() || fallbackName.isBlank()) null
-            else {
-                val payload = effective[i].namePayload()
-                if (sources.indices.count { sources[it].name.isBlank() && effective[it].namePayload() == payload } != 1) null
-                else original.singleOrNull {
-                    it.id in previousBookIds && it.namePayload() == payload &&
-                        (NamePolicy.isSame(it.name, fallbackName) || isCopyName(fallbackName, it.name))
-                }
-            }
-        }
         // Titles live in a source/version group. A suffix is competing evidence
         // only if that sibling could have produced this row at materialization.
         fun WorldBook.sameOrigin(other: WorldBook) =
@@ -220,6 +207,24 @@ object WorldBookReusePolicy {
         reserveWeak { i ->
             if (sources[i].declaredKey() != null) null
             else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
+        }
+        // A generated title is weaker than a real title, even when the latter
+        // looks like a default or its numbered copy. Only a settled assignment
+        // can remove an alternative; contested and pending IDs do not prove one.
+        if (previousBookIds.isNotEmpty() && fallbackName.isNotBlank() && sources.any { it.name.isBlank() }) {
+            val assigned = selected.mapNotNullTo(mutableSetOf()) { it?.id }
+            reserveWeak { i ->
+                if (sources[i].name.isNotBlank()) return@reserveWeak null
+                val payload = effective[i].namePayload()
+                val claims = sources.indices.count {
+                    sources[it].name.isBlank() && effective[it].namePayload() == payload
+                }
+                if (claims != 1) return@reserveWeak null
+                original.singleOrNull {
+                    it.id in previousBookIds && it.id !in assigned && it.namePayload() == payload &&
+                        (NamePolicy.isSame(it.name, fallbackName) || isCopyName(fallbackName, it.name))
+                }
+            }
         }
         return selected.toList()
     }

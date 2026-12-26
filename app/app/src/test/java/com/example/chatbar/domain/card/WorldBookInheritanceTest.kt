@@ -72,11 +72,99 @@ class WorldBookInheritanceTest {
         )
         val decoded = service.decode(disk.json.encodeToString(CharacterCardPackage.serializer(), pkg))
         val card = if (previous == null) service.importNew(decoded, requestedName, parent, parent?.let { 3 })
-            else service.overwrite(previous, decoded, "P", 3)
+            else service.overwrite(previous, decoded, parent, parent?.let { 3 })
         val cold = JsonFileStorage(app)
         val ids = CharacterRepository(cold).getById(card.id, requireReadable = true)!!.worldBookIds
         val stored = WorldBookRepository(cold)
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
+    }
+
+    @Test fun generatedNameAfterEditedTitle() = runBlocking { checkGeneratedName() }
+    @Test fun generatedNameBeforeEditedTitle() = runBlocking { checkGeneratedName(reverse = true) }
+    @Test fun generatedNameInherited() = runBlocking { checkGeneratedName(inherited = true) }
+    @Test fun generatedNameWhitespace() = runBlocking { checkGeneratedName(blank = "  ", reverse = true) }
+    @Test fun generatedNameLiteralDefault() = runBlocking { checkGeneratedName(title = "Demo 世界书") }
+    @Test fun generatedNameWithoutEdit() = runBlocking { checkGeneratedName(edit = false) }
+    @Test fun generatedNameOtherSource() = runBlocking { checkGeneratedName(key = "Q") }
+    @Test fun generatedNameOtherVersion() = runBlocking { checkGeneratedName(version = 2) }
+    @Test fun generatedNameUnkeyed() = runBlocking { checkGeneratedName(inherited = true, parent = null) }
+
+    private suspend fun checkGeneratedName(
+        reverse: Boolean = false, inherited: Boolean = false, edit: Boolean = true,
+        blank: String = "", title: String = "Demo 世界书 (2)", parent: String? = "P",
+        key: String = "P", version: Int = 3
+    ) {
+        val named = if (inherited) book("named", title, "Y") else book("named", title, "Y", "P", 3)
+        val (id, initial) = load(listOf(named), parent = parent)
+        val seed = initial.single()
+        assertNotEquals(named.id, seed.id)
+        if (edit) books.save(seed.copy(entries = listOf(seed.entries.single().copy(content = "Edited Y"))))
+        val expected = WorldBookRepository(JsonFileStorage(app)).getById(seed.id, requireReadable = true)!!
+        val text = if (edit) "Edited Y" else "Y"
+        assertEquals(text, expected.entries.single().content)
+        assertEquals(seed.entries.single().id, expected.entries.single().id)
+        val original = record("world_books", seed.id).readBytes()
+        val added = if (inherited) book("added", blank, text) else book("added", blank, text, key, version)
+        val rows = if (reverse) listOf(added, named) else listOf(named, added)
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        suspend fun applyInOrder(order: List<WorldBook>): WorldBook {
+            val (card, actual) = load(order, previous = id, parent = parent)
+            assertEquals(id, card)
+            assertArrayEquals(original, record("world_books", seed.id).readBytes())
+            assertEquals(2, actual.distinctBy { it.id }.size)
+            assertEquals("Lost named binding in ${actual.map { it.id to it.name }}",
+                expected, actual[order.indexOf(named)])
+            val other = actual[order.indexOf(added)]
+            assertNotEquals(expected.id, other.id)
+            assertNotEquals(expected.entries.single().id, other.entries.single().id)
+            assertEquals(text, other.entries.single().content)
+            assertEquals(if (inherited) parent else key, other.sourcePresetKey)
+            assertEquals(if (inherited) parent?.let { 3 } else version, other.sourcePresetVersion)
+            assertEquals(2, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+            val active = engine.evaluateAll(actual, emptyList())
+            assertEquals(actual.map { it.id }, active.map { it.sourceBookId })
+            assertEquals(actual.map { it.entries.single().id }, active.map { it.entry.id })
+            assertEquals("$text\n\n$text", engine.buildWorldBookPrompt(active, "Demo", "Test"))
+            return other
+        }
+        val second = applyInOrder(rows)
+        val copyBytes = record("world_books", second.id).readBytes()
+        for (order in listOf(rows, rows.reversed())) {
+            assertEquals(second, applyInOrder(order))
+            assertArrayEquals(copyBytes, record("world_books", second.id).readBytes())
+        }
+    }
+
+    @Test fun generatedNameStrongIdStillWins(): Unit = runBlocking {
+        val named = book("named", "Demo 世界书 (2)", "Y", "P", 3)
+        val (id, first) = load(listOf(named))
+        val owner = first.single()
+        val bytes = record("world_books", owner.id).readBytes()
+        val exact = book(owner.id, "", "Changed", "P", 3)
+        val result = load(listOf(named, exact), previous = id).second
+        assertEquals(2, result.size)
+        assertEquals(owner, result.last())
+        assertNotEquals(owner.id, result.first().id)
+        assertArrayEquals(bytes, record("world_books", owner.id).readBytes())
+    }
+
+    @Test fun generatedNameAmbiguousTargetsStayUnclaimed(): Unit = runBlocking {
+        val (id, rows) = load(listOf(book("a", "Demo 世界书", "Y"), book("b", "Demo 世界书 (2)", "Y")))
+        val files = rows.associate { it.id to record("world_books", it.id).readBytes() }
+        assertEquals(2, files.size)
+        val added = load(listOf(book("c", "", "Y")), previous = id).second.single()
+        assertFalse(added.id in files)
+        files.forEach { (key, bytes) -> assertArrayEquals(bytes, record("world_books", key).readBytes()) }
+    }
+
+    @Test fun generatedNameAmbiguousClaimsStayUnassigned(): Unit = runBlocking {
+        val (id, rows) = load(listOf(book("a", "", "Y")))
+        val original = rows.single()
+        val bytes = record("world_books", original.id).readBytes()
+        val result = load(listOf(book("b", "", "Y"), book("c", " ", "Y")), previous = id).second
+        assertEquals(2, result.distinctBy { it.id }.size)
+        assertTrue(result.none { it.id == original.id })
+        assertArrayEquals(bytes, record("world_books", original.id).readBytes())
     }
 
     @Test fun pendingEditForward() = runBlocking { checkPendingEdit() }
