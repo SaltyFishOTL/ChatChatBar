@@ -100,7 +100,8 @@ class CharacterCardTransferService(
                 name = existing.name,
                 presetKey = presetKey,
                 presetVersion = presetVersion,
-                createdAt = existing.createdAt
+                createdAt = existing.createdAt,
+                previousBookIds = existing.worldBookIds.toSet()
             )
             try {
                 repository.save(replacement)
@@ -219,7 +220,8 @@ class CharacterCardTransferService(
         presetKey: String? = null,
         presetVersion: Int? = null,
         createdAt: Long = System.currentTimeMillis(),
-        localBindings: Map<String, WorldBook> = emptyMap()
+        localBindings: Map<String, WorldBook> = emptyMap(),
+        previousBookIds: Set<String> = emptySet()
     ): CharacterCard {
         val now = System.currentTimeMillis()
         val createdFiles = mutableListOf<File>()
@@ -237,11 +239,15 @@ class CharacterCardTransferService(
             val card = packageData.card
             val existingWorldBooks = worldBookRepository.getAll()
             val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
-            val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(packageData.worldBooks, card.characterBook)
+            val fallbackName = "$name 世界书"
+            val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(
+                packageData.worldBooks, card.characterBook, presetKey, presetVersion, fallbackName
+            )
             // Generated copy names must not take a later declaration's original name.
-            val reservedNames = requestedWorldBooks.map { it.name.ifBlank { "$name 世界书" } }
+            val reservedNames = requestedWorldBooks.map { it.name.ifBlank { fallbackName } }
             val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
-                requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion
+                requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion,
+                fallbackName, previousBookIds
             )
             val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
                 reusedWorldBooks[index] ?: createImportedWorldBook(

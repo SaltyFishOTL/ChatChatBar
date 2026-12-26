@@ -67,14 +67,8 @@ class WorldBookMigration(
             if (explicitDeclaration == null) {
                 if (existing.sameLegacyContent(book, preserveSource)) return book.id
             } else {
-                // Only the exact, explicitly bound ID can own the original entry IDs.
-                // Its file may still contain the raw source or already have inherited it.
-                fun matches(declaration: WorldBook) =
-                    existing.sourcePresetVersion == declaration.sourcePresetVersion &&
-                        WorldBookReusePolicy.packagedDependencies(listOf(existing), declaration).size == 1
-                if (matches(explicitDeclaration) ||
-                    (!preserveSource && !book.sourcePresetKey.isNullOrBlank() && matches(book))
-                ) return book.id
+                // Only this explicitly bound ID can be the raw or materialized declaration.
+                if (WorldBookReusePolicy.matchesMigration(existing, explicitDeclaration, book)) return book.id
             }
         }
 
@@ -90,7 +84,7 @@ class WorldBookMigration(
                 worldBookRepository.save(copy)
                 return id
             }
-            if (existing.sameLegacyContent(copy, preserveSource)) return id
+            if (existing.sameLegacyContent(copy, preserveSource = true)) return id
             attempt++
         }
     }

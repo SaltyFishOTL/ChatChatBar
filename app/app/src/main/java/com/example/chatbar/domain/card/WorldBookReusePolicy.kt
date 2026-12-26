@@ -14,21 +14,49 @@ object WorldBookReusePolicy {
         return explicit + catalog.filter { seen.add(identity(it)) }
     }
 
-    // Explicit and legacy inline declarations use the same payload equivalence.
-    // A shared source key alone cannot prove that one declaration replaces another.
-    internal fun packagedDependencies(books: List<WorldBook>, embedded: WorldBook?): List<WorldBook> =
-        (books + listOfNotNull(embedded)).distinctBy { source ->
-            val key = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-            // Import rebuilds these fields. Preserve book identity, declared
-            // source/version and every other authored payload difference.
-            source.copy(
-                name = NamePolicy.normalize(source.name),
-                entries = source.entries.map { it.copy(id = "") },
-                sourcePresetKey = key,
-                sourcePresetVersion = source.sourcePresetVersion.takeIf { key != null },
-                createdAt = 0, updatedAt = 0
-            )
+    private fun WorldBook.identity(): WorldBook {
+        val key = declaredKey()
+        return copy(
+            name = NamePolicy.normalize(name),
+            entries = entries.map { it.copy(id = "") },
+            sourcePresetKey = key,
+            sourcePresetVersion = sourcePresetVersion.takeIf { key != null },
+            createdAt = 0, updatedAt = 0
+        )
+    }
+
+    // An interrupted migration may already have filled the name, the source, or both.
+    internal fun matchesMigration(existing: WorldBook, raw: WorldBook, stored: WorldBook): Boolean {
+        if (existing.id.isBlank() || existing.id != raw.id) return false
+        val named = if (raw.name.isBlank() && existing.name.isBlank()) existing.copy(name = stored.name) else existing
+        val identity = named.identity()
+        return listOf(raw, stored).any { declaration ->
+            existing.sourcePresetVersion == declaration.sourcePresetVersion &&
+                identity == declaration.copy(name = declaration.name.ifBlank { stored.name }).identity()
         }
+    }
+
+    // Fold aliases before allocation, retaining the explicitly sourced representative
+    // in the first position. Never infer a shared book ID from title or text.
+    internal fun packagedDependencies(
+        books: List<WorldBook>, embedded: WorldBook?, presetKey: String? = null,
+        presetVersion: Int? = null, fallbackName: String = ""
+    ): List<WorldBook> {
+        val positions = mutableMapOf<WorldBook, Int>()
+        val result = mutableListOf<WorldBook>()
+        for (raw in books + listOfNotNull(embedded)) {
+            if (raw.id.isBlank()) {
+                result += raw
+                continue
+            }
+            val effective = importSource(raw, presetKey, presetVersion)
+            val identity = effective.copy(name = raw.name.ifBlank { fallbackName }).identity()
+            val index = positions.getOrPut(identity) { result.size }
+            if (index == result.size) result += raw
+            else if (result[index].declaredKey() == null && raw.declaredKey() != null) result[index] = raw
+        }
+        return result
+    }
 
     fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
         reusablePackagedDependencies(listOf(source), existing.toList()).single()
@@ -40,7 +68,9 @@ object WorldBookReusePolicy {
         existing: List<WorldBook>,
         localBindings: Map<String, WorldBook> = emptyMap(),
         presetKey: String? = null,
-        presetVersion: Int? = null
+        presetVersion: Int? = null,
+        fallbackName: String = "",
+        previousBookIds: Set<String> = emptySet()
     ): List<WorldBook?> {
         val original = existing.toList()
         val selected = arrayOfNulls<WorldBook>(sources.size)
@@ -61,20 +91,58 @@ object WorldBookReusePolicy {
                 val owner = (if (specific.isNotEmpty()) specific else claimants).singleOrNull()
                 if (owner != null) selected[owner] = proposed[owner]
             }
-        // Only proven identity bindings can narrow a payload tie. Contested IDs
-        // and earlier fallbacks must not break ties by declaration order.
+        val effective = sources.map { importSource(it, presetKey, presetVersion) }
         val boundIds = selected.mapNotNullTo(mutableSetOf()) { it?.id }
-        sources.forEachIndexed { index, source ->
-            if (selected[index] == null && source.declaredKey() != null) {
-                selected[index] = declaredFallback(source, original, sources, taken, boundIds)
-                selected[index]?.let { taken += it.id }
+        // Each pass sees a frozen set. Competing proposals never win by iteration order.
+        fun reserve(propose: (Int) -> WorldBook?) {
+            val claims = sources.indices.filter { selected[it] == null }
+                .mapNotNull { i -> propose(i)?.takeUnless { it.id in taken }?.let { i to it } }
+            claims.groupBy { it.second.id }.forEach { (id, group) ->
+                taken += id
+                group.singleOrNull()?.let { (index, book) -> selected[index] = book }
             }
         }
-        sources.forEachIndexed { index, source ->
-            if (selected[index] == null && source.declaredKey() == null) {
-                selected[index] = nameFallback(source, original, sources, taken, presetKey, presetVersion)
-                selected[index]?.let { taken += it.id }
+
+        // An unnamed dependency can only reclaim this card's own generated binding.
+        reserve { i ->
+            val source = sources[i]
+            if (source.name.isNotBlank() || previousBookIds.isEmpty() || fallbackName.isBlank()) null
+            else {
+                val payload = effective[i].namePayload()
+                if (sources.indices.count { sources[it].name.isBlank() && effective[it].namePayload() == payload } != 1) null
+                else original.singleOrNull {
+                    it.id in previousBookIds && it.namePayload() == payload &&
+                        (NamePolicy.isSame(it.name, fallbackName) || isCopyName(fallbackName, it.name))
+                }
             }
+        }
+        // A sibling with identical content can still be a different book. In a
+        // shared source/version group, reserve only a two-sided unique match
+        // including the original title. An apparent generated suffix is ambiguous.
+        reserve { i ->
+            val row = effective[i]
+            if (row.declaredKey() == null || row.name.isBlank() ||
+                sources.any { isCopyName(it.name, row.name) }
+            ) return@reserve null
+            val payload = row.importPayload()
+            fun matches(candidate: WorldBook) = NamePolicy.isSame(candidate.name, row.name) &&
+                candidate.importPayload() == payload
+            if (effective.count(::matches) == 1) original.singleOrNull(::matches) else null
+        }
+        // Reserve proven inherited matches before any single-source/local-edit shortcut.
+        // Inheritance alone supplies neither a book ID nor permission to ignore payload.
+        reserve { i ->
+            if (sources[i].declaredKey() != null || effective[i].declaredKey() == null) null
+            else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
+                ?.takeIf { it.namePayload() == effective[i].namePayload() }
+        }
+        reserve { i ->
+            if (sources[i].declaredKey() == null) null
+            else declaredFallback(sources[i], original, effective, taken, boundIds)
+        }
+        reserve { i ->
+            if (sources[i].declaredKey() != null) null
+            else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
         }
         return selected.toList()
     }
