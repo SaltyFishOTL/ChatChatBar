@@ -77,10 +77,19 @@ class CharacterCardTransferService(
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val normalizedPackage = packageData.withoutEmptyCharacterPlaceholders()
             normalizedPackage.validateForImport()
-            val uniqueName = if (repository.getAll().any { NamePolicy.isSame(it.name, requestedName) }) {
-                NamePolicy.nextCopyName(requestedName, repository.getAll().map { it.name })
+            val cards = repository.getAll()
+            val uniqueName = if (cards.any { NamePolicy.isSame(it.name, requestedName) }) {
+                NamePolicy.nextCopyName(requestedName, cards.map { it.name })
             } else NamePolicy.normalize(requestedName)
-            saveNew(materialize(normalizedPackage, UUID.randomUUID().toString(), uniqueName, presetKey, presetVersion))
+            // A prior binding can corroborate a local edit even when the import
+            // regenerated book IDs. A display title alone cannot establish it.
+            val priorPresetBookIds = if (presetKey.isNullOrBlank()) emptySet() else cards.asSequence()
+                .filter { it.sourcePresetKey == presetKey && it.sourcePresetVersion == presetVersion }
+                .flatMap { it.worldBookIds.asSequence() }.toSet()
+            saveNew(materialize(
+                normalizedPackage, UUID.randomUUID().toString(), uniqueName, presetKey, presetVersion,
+                priorPresetBookIds = priorPresetBookIds
+            ))
         }
     }
 
@@ -221,7 +230,8 @@ class CharacterCardTransferService(
         presetVersion: Int? = null,
         createdAt: Long = System.currentTimeMillis(),
         localBindings: Map<String, WorldBook> = emptyMap(),
-        previousBookIds: Set<String> = emptySet()
+        previousBookIds: Set<String> = emptySet(),
+        priorPresetBookIds: Set<String> = emptySet()
     ): CharacterCard {
         val now = System.currentTimeMillis()
         val createdFiles = mutableListOf<File>()
@@ -239,15 +249,17 @@ class CharacterCardTransferService(
             val card = packageData.card
             val existingWorldBooks = worldBookRepository.getAll()
             val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
+            // Package equivalence cannot depend on a local rename or copy number.
+            val packageTitle = "${card.name} 世界书"
             val fallbackName = "$name 世界书"
             val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(
-                packageData.worldBooks, card.characterBook, presetKey, presetVersion, fallbackName
+                packageData.worldBooks, card.characterBook, presetKey, presetVersion, packageTitle
             )
             // Generated copy names must not take a later declaration's original name.
             val reservedNames = requestedWorldBooks.map { it.name.ifBlank { fallbackName } }
             val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
                 requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion,
-                fallbackName, previousBookIds
+                fallbackName, previousBookIds, priorPresetBookIds
             )
             val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
                 reusedWorldBooks[index] ?: createImportedWorldBook(

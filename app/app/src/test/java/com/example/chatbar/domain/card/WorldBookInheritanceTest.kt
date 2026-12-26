@@ -60,7 +60,8 @@ class WorldBookInheritanceTest {
             entries = listOf(WorldBookEntry(id, constant = true, content = text)))
 
     private suspend fun load(
-        rows: List<WorldBook>, inline: WorldBook? = null, previous: String? = null
+        rows: List<WorldBook>, inline: WorldBook? = null, previous: String? = null,
+        requestedName: String = "Demo", parent: String? = "P"
     ): Pair<String, List<WorldBook>> {
         val disk = JsonFileStorage(app)
         val service = CharacterCardTransferService(app, CharacterRepository(disk), WorldBookRepository(disk),
@@ -70,12 +71,80 @@ class WorldBookInheritanceTest {
             worldBooks = rows
         )
         val decoded = service.decode(disk.json.encodeToString(CharacterCardPackage.serializer(), pkg))
-        val card = if (previous == null) service.importNew(decoded, presetKey = "P", presetVersion = 3)
+        val card = if (previous == null) service.importNew(decoded, requestedName, parent, parent?.let { 3 })
             else service.overwrite(previous, decoded, "P", 3)
         val cold = JsonFileStorage(app)
         val ids = CharacterRepository(cold).getById(card.id, requireReadable = true)!!.worldBookIds
         val stored = WorldBookRepository(cold)
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
+    }
+
+    @Test fun unrelatedNamesDoNotDisturbExistingOwners(): Unit = runBlocking {
+        val a = book("a", "Beta", "Shared", "P", 3)
+        val b = book("b", "Lore (2)", "Shared", "P", 3)
+        val first = load(listOf(a, b)).second
+        val original = first.associate { it.id to record("world_books", it.id).readBytes() }
+        for ((key, version, body) in listOf(
+            Triple("Q", 3, "Shared"), Triple("P", 9, "Shared"), Triple("P", 3, "Different")
+        )) {
+            val other = book("noise", "Lore", body, key, version)
+            val rows = listOf(a, b, other)
+            for (order in listOf(rows, rows.reversed(), listOf(b, other, a))) {
+                val result = load(order).second
+                assertEquals(first[0], result[order.indexOf(a)])
+                assertEquals(first[1], result[order.indexOf(b)])
+                assertEquals(3, result.distinctBy { it.id }.size)
+            }
+        }
+        original.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun aliasUsesOriginalCardNameBeforeLocalRenaming(): Unit = runBlocking {
+        val named = book("x", "Demo 世界书", "X")
+        val blank = named.copy(name = "", entries = listOf(named.entries.single().copy(id = "inline")))
+        val original = load(listOf(blank), named, parent = null).second.single()
+        val bytes = record("world_books", original.id).readBytes()
+        for (name in listOf("Demo", "Demo (2)", "Other")) {
+            assertEquals(original, load(listOf(named), blank, requestedName = name, parent = null).second.single())
+        }
+        assertArrayEquals(bytes, record("world_books", original.id).readBytes())
+        assertEquals(1, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+    }
+
+    @Test fun editedNameOwnerBeatsAnotherBooksContentOnlyClaim(): Unit = runBlocking {
+        checkEditedOwner("Edited")
+    }
+
+    @Test fun unrelatedTextCannotChangeEditedOwner(): Unit = runBlocking {
+        checkEditedOwner("Different")
+    }
+
+    @Test fun unrelatedPresetCannotVouchForAnEditedTitle(): Unit = runBlocking {
+        val a = book("a", "Alpha", "Original", "P", 3)
+        val b = book("b", "Beta", "Different", "P", 3)
+        val seed = load(listOf(a, b), parent = "Other").second
+        books.save(seed.first().copy(entries = listOf(seed.first().entries.single().copy(content = "Local"))))
+        val bytes = record("world_books", seed.first().id).readBytes()
+        val result = load(listOf(b, a)).second
+        assertEquals(seed.last(), result.first())
+        assertNotEquals(seed.first().id, result.last().id)
+        assertEquals("Original", result.last().entries.single().content)
+        assertArrayEquals(bytes, record("world_books", seed.first().id).readBytes())
+    }
+
+    private suspend fun checkEditedOwner(siblingText: String) {
+        val a = book("a", "Alpha", "Original", "P", 3)
+        val b = book("b", "Beta", siblingText, "P", 3)
+        val seed = load(listOf(a)).second.single()
+        books.save(seed.copy(entries = listOf(seed.entries.single().copy(content = "Edited"))))
+        val bytes = record("world_books", seed.id).readBytes()
+        val result = load(listOf(b, a)).second
+        assertEquals(seed.id, result.last().id)
+        assertNotEquals(seed.id, result.first().id)
+        assertEquals("Beta", result.first().name)
+        assertEquals(siblingText, result.first().entries.single().content)
+        assertEquals(result.reversed(), load(listOf(a, b)).second)
+        assertArrayEquals(bytes, record("world_books", seed.id).readBytes())
     }
 
     @Test fun materializedAliasKeepsOneBindingAcrossOverwrite(): Unit = runBlocking {
