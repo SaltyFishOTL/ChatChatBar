@@ -48,15 +48,16 @@ class WorldBookSourcePreservationTest {
 
     private suspend fun checkEntryIds(
         key: String = "K", version: Int? = 2, body: String = "Original", explicit: Boolean = true,
-        inherit: Boolean = false
+        inherit: Boolean = false, parentVersion: Int? = 3,
+        inheritedLocal: String? = null, localVersion: Int? = parentVersion, blank: Boolean = false, sameEntry: Boolean = false, otherId: Boolean = false
     ) {
-        val f = if (inherit) Fixture(childKey = null, childVersion = null, parentKey = "P", parentVersion = 3)
+        val f = if (inherit) Fixture(childKey = if (blank) " " else null, childVersion = null, parentKey = "P", parentVersion = parentVersion)
             else Fixture(childKey = "K", childVersion = 2)
         val embedded = f.embedded.copy(entries = listOf(WorldBookEntry("inline", content = "Original", constant = true)))
-        val local = embedded.copy(sourcePresetKey = if (inherit) null else key,
-            sourcePresetVersion = if (inherit) null else version,
-            entries = listOf(embedded.entries.single().copy(id = "local", content = body)))
-        val card = f.originalCard.copy(characterBook = embedded,
+        val local = embedded.copy(sourcePresetKey = if (inherit) inheritedLocal else key,
+            sourcePresetVersion = if (inherit) localVersion.takeIf { inheritedLocal != null } else version,
+            entries = listOf(embedded.entries.single().copy(id = if (sameEntry) "inline" else "local", content = body)))
+        val card = f.originalCard.copy(characterBook = if (otherId) embedded.copy(id = "other") else embedded,
             worldBookIds = if (explicit) listOf(local.id) else emptyList(),
             boundWorldBookId = if (explicit) null else embedded.id)
         f.books.save(local)
@@ -74,7 +75,8 @@ class WorldBookSourcePreservationTest {
         val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
         fun prompt(books: List<WorldBook>) = engine.buildWorldBookPrompt(
             engine.evaluateAll(books.distinctBy { it.id }, emptyList()), "Synthetic", "Player")
-        val equivalent = explicit && key == "K" && version == 2 && body == "Original"
+        val equivalent = explicit && !otherId && key == "K" && version == 2 && body == "Original" &&
+            (!inherit || inheritedLocal == null || (inheritedLocal == "P" && localVersion == parentVersion))
         val prompts = mutableListOf<String>()
         val snapshots = List(3) { round ->
             // First migration, retry from the old card, then a normalized cold start.
@@ -101,12 +103,25 @@ class WorldBookSourcePreservationTest {
             assertEquals(if (explicit) 2 else 1, first.size)
             if (explicit) assertEquals(persisted, first.first())
             assertNotEquals(local.id, first.last().id)
-            assertEquals("K", first.last().sourcePresetKey)
-            assertEquals(2, first.last().sourcePresetVersion)
+            assertEquals(if (inherit) "P" else "K", first.last().sourcePresetKey)
+            assertEquals(if (inherit) parentVersion else 2, first.last().sourcePresetVersion)
             assertEquals("Original", first.last().entries.single().content)
         }
     }
 
+    @Test fun inheritedDifferentBookId(): Unit = runBlocking {
+        checkEntryIds(inherit = true, inheritedLocal = "P", otherId = true)
+    }
+    @Test fun inheritedSameEntryDifferentSource(): Unit = runBlocking {
+        checkEntryIds(inherit = true, inheritedLocal = "Q", sameEntry = true)
+    }
+    @Test fun inheritedSource(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P") }
+    @Test fun inheritedNoVersion(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P", parentVersion = null) }
+    @Test fun inheritedBlank(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P", blank = true) }
+    @Test fun inheritedOtherSource(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "Q") }
+    @Test fun inheritedOtherVersion(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P", localVersion = 2) }
+    @Test fun inheritedOtherBody(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P", body = "Local") }
+    @Test fun inheritedLegacyOnly(): Unit = runBlocking { checkEntryIds(inherit = true, inheritedLocal = "P", explicit = false) }
     @Test fun entryIdsBeforeParentInheritance(): Unit = runBlocking { checkEntryIds(inherit = true) }
     @Test fun entryIdsOnlyInjectOnce(): Unit = runBlocking { checkEntryIds() }
     @Test fun entryIdsDifferentSource(): Unit = runBlocking { checkEntryIds(key = "other") }

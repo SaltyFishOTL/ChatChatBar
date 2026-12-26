@@ -38,7 +38,9 @@ object WorldBookReusePolicy {
     internal fun reusablePackagedDependencies(
         sources: List<WorldBook>,
         existing: List<WorldBook>,
-        localBindings: Map<String, WorldBook> = emptyMap()
+        localBindings: Map<String, WorldBook> = emptyMap(),
+        presetKey: String? = null,
+        presetVersion: Int? = null
     ): List<WorldBook?> {
         val original = existing.toList()
         val selected = arrayOfNulls<WorldBook>(sources.size)
@@ -70,7 +72,7 @@ object WorldBookReusePolicy {
         }
         sources.forEachIndexed { index, source ->
             if (selected[index] == null && source.declaredKey() == null) {
-                selected[index] = nameFallback(source, original, sources, taken)
+                selected[index] = nameFallback(source, original, sources, taken, presetKey, presetVersion)
                 selected[index]?.let { taken += it.id }
             }
         }
@@ -120,26 +122,39 @@ object WorldBookReusePolicy {
         createdAt = 0, updatedAt = 0
     )
 
+    // Match the pair written on import without promoting a name to an identity claim.
+    internal fun importSource(book: WorldBook, presetKey: String?, presetVersion: Int?): WorldBook =
+        if (book.declaredKey() != null) book else book.copy(
+            sourcePresetKey = presetKey?.takeIf { it.isNotBlank() },
+            sourcePresetVersion = presetVersion
+        )
+
     private fun nameFallback(
         source: WorldBook,
         original: List<WorldBook>,
         requested: List<WorldBook>,
-        taken: Set<String>
+        taken: Set<String>,
+        presetKey: String?,
+        presetVersion: Int?
     ): WorldBook? {
         val name = source.name.takeIf { it.isNotBlank() } ?: return null
         val sameName = requested.filter { it.declaredKey() == null && NamePolicy.isSame(it.name, name) }
+        val effective = importSource(source, presetKey, presetVersion)
         val exact = original.filter { NamePolicy.isSame(it.name, name) }
         if (exact.size > 1) return null
         val local = exact.singleOrNull()
         // A package sibling may have generated this suffix even if the book
         // occupying its base name has since been renamed.
         val possibleCopy = requested.any { isCopyName(it.name, name) }
-        if (local != null && sameName.size == 1 && local.id !in taken && !possibleCopy) return local
+        if (local != null && sameName.size == 1 && local.id !in taken && !possibleCopy &&
+            (effective.declaredKey() == null || (local.declaredKey() == effective.declaredKey() &&
+                local.sourcePresetVersion == effective.sourcePresetVersion))
+        ) return local
 
         // A contested name or suffix alone is not identity. Require one matching
         // declaration and one matching book, independent of import order.
-        val payload = source.namePayload()
-        if (sameName.count { it.namePayload() == payload } != 1) return null
+        val payload = effective.namePayload()
+        if (sameName.count { importSource(it, presetKey, presetVersion).namePayload() == payload } != 1) return null
         return original.singleOrNull { candidate ->
             val eligible = candidate.id == local?.id || (isCopyName(name, candidate.name) &&
                 requested.none { NamePolicy.isSame(it.name, candidate.name) })

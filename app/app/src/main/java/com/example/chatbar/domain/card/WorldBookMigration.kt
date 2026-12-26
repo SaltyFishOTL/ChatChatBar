@@ -64,13 +64,18 @@ class WorldBookMigration(
                 worldBookRepository.save(book)
                 return book.id
             }
-            if (existing.sameLegacyContent(book, preserveSource)) return book.id
-            // The explicitly bound original owns its entry IDs. Only compare this
-            // exact book, never a retry copy or another book with similar content.
-            // Compare the declaration before inheriting the parent card's source.
-            if (explicitDeclaration != null && existing.sourcePresetVersion == explicitDeclaration.sourcePresetVersion &&
-                WorldBookReusePolicy.packagedDependencies(listOf(existing), explicitDeclaration).size == 1
-            ) return book.id
+            if (explicitDeclaration == null) {
+                if (existing.sameLegacyContent(book, preserveSource)) return book.id
+            } else {
+                // Only the exact, explicitly bound ID can own the original entry IDs.
+                // Its file may still contain the raw source or already have inherited it.
+                fun matches(declaration: WorldBook) =
+                    existing.sourcePresetVersion == declaration.sourcePresetVersion &&
+                        WorldBookReusePolicy.packagedDependencies(listOf(existing), declaration).size == 1
+                if (matches(explicitDeclaration) ||
+                    (!preserveSource && !book.sourcePresetKey.isNullOrBlank() && matches(book))
+                ) return book.id
+            }
         }
 
         // A retry after saving the separate book must reuse the same ID and entry IDs.

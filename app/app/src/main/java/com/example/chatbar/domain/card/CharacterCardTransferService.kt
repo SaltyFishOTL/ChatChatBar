@@ -241,7 +241,7 @@ class CharacterCardTransferService(
             // Generated copy names must not take a later declaration's original name.
             val reservedNames = requestedWorldBooks.map { it.name.ifBlank { "$name 世界书" } }
             val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
-                requestedWorldBooks, existingWorldBooks, localBindings
+                requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion
             )
             val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
                 reusedWorldBooks[index] ?: createImportedWorldBook(
@@ -342,15 +342,10 @@ class CharacterCardTransferService(
         } else {
             NamePolicy.normalize(requested)
         }
-        val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-        val resolvedPresetKey = sourcePresetKey ?: presetKey?.takeIf { it.isNotBlank() }
-        val resolvedPresetVersion = if (sourcePresetKey != null) source.sourcePresetVersion else presetVersion
-        return source.copy(
+        return WorldBookReusePolicy.importSource(source, presetKey, presetVersion).copy(
             id = UUID.randomUUID().toString(),
             name = worldBookName,
             entries = source.entries.map { it.copy(id = UUID.randomUUID().toString()) },
-            sourcePresetKey = resolvedPresetKey,
-            sourcePresetVersion = resolvedPresetVersion,
             createdAt = now,
             updatedAt = now
         )

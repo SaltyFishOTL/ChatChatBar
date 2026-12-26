@@ -121,14 +121,21 @@ class WorldBookPackageRankPriorityEntryTest {
         assertEquals("PACK_A", WorldBookRepository(cold).getById(ids.first())!!.entries.single().content)
     }
 
-    private suspend fun checkReplayMatrix(sameName: Boolean, occupied: Boolean) {
-        fun book(id: String, name: String, text: String) = WorldBook(id, name,
+    private suspend fun checkReplayMatrix(
+        sameName: Boolean, occupied: Boolean,
+        parent: String? = null, version: Int? = null, marker: String? = null, reverse: Boolean = false,
+        neighborKey: String? = null, neighborVersion: Int? = 3
+    ) {
+        fun book(id: String, name: String, text: String) = WorldBook(id, name, sourcePresetKey = marker, sourcePresetVersion = version.takeIf { marker == "P" },
             entries = listOf(WorldBookEntry(id, content = text, constant = true)))
         val a = book("a", "Lore", "A")
         val c = book("c", if (sameName) " LORE " else " LORE (2) ", "C")
         val k = book("local", "Lore", "K").copy(sourcePresetKey = "K")
         if (occupied) books.save(k)
-        val items = if (occupied) listOf(a, c, k) else listOf(a, c)
+        val neighbor = neighborKey?.let { a.copy(id = "neighbor", sourcePresetKey = it, sourcePresetVersion = neighborVersion) }
+        neighbor?.let { books.save(it) }
+        val neighborBytes = neighbor?.let { record("world_books", it.id).readBytes() }
+        val items = (if (occupied) listOf(a, c, k) else listOf(a, c)).let { if (reverse) it.reversed() else it }
         var bytes = emptyMap<File, ByteArray>()
         val identities = listOf(items, items.reversed(), items).map { order ->
             val disk = JsonFileStorage(app)
@@ -137,12 +144,17 @@ class WorldBookPackageRankPriorityEntryTest {
                 FormatCardRepository(disk), RagRepository(disk), disk.json)
             val pkg = CharacterCardPackage(card = PackagedCharacterCard(name = "Synthetic", greeting = "Hello"),
                 worldBooks = order)
-            val imported = service.importNew(service.decode(storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)))
+            val imported = service.importNew(service.decode(storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)),
+                presetKey = parent, presetVersion = version)
             val cold = JsonFileStorage(app)
             val card = CharacterRepository(cold).getById(imported.id, requireReadable = true)!!
             val stored = WorldBookRepository(cold)
             val selected = card.worldBookIds.map { stored.getById(it, requireReadable = true)!! }
             assertEquals(order.map { it.entries.single().content }, selected.map { it.entries.single().content })
+            if (parent != null) selected.filter { it.id != "local" }.forEach {
+                assertEquals(parent, it.sourcePresetKey)
+                assertEquals(version, it.sourcePresetVersion)
+            }
             if (bytes.isEmpty()) bytes = selected.associate { book ->
                 val file = record("world_books", book.id)
                 file to file.readBytes()
@@ -150,10 +162,47 @@ class WorldBookPackageRankPriorityEntryTest {
             bytes.forEach { (file, value) -> assertArrayEquals(value, file.readBytes()) }
             selected.associate { it.entries.single().content to it.id } to stored.getAll().size
         }
-        assertEquals(List(3) { items.size }, identities.map { it.second })
+        if (neighbor != null) {
+            assertArrayEquals(neighborBytes, record("world_books", neighbor.id).readBytes())
+            assertFalse(neighbor.id in identities.first().first.values)
+        }
+        assertEquals(List(3) { items.size + if (neighbor != null) 1 else 0 }, identities.map { it.second })
         assertEquals(List(3) { identities.first() }, identities)
     }
 
+    @Test fun presetOtherSource(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, neighborKey = "Q")
+    }
+    @Test fun presetOtherVersion(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, reverse = true, neighborKey = "P", neighborVersion = 2)
+    }
+    @Test fun presetSameNameDifferentPayload(): Unit = runBlocking {
+        checkReplayMatrix(true, false, "P", 3)
+    }
+    @Test fun presetVersion(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, null, false)
+    }
+    @Test fun presetVersionReverse(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, null, true)
+    }
+    @Test fun presetUnversioned(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", null, null, false)
+    }
+    @Test fun presetUnversionedReverse(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", null, null, true)
+    }
+    @Test fun presetBlank(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, " ", false)
+    }
+    @Test fun presetBlankReverse(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, " ", true)
+    }
+    @Test fun presetExplicit(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, "P", false)
+    }
+    @Test fun presetExplicitReverse(): Unit = runBlocking {
+        checkReplayMatrix(false, false, "P", 3, "P", true)
+    }
     @Test fun matrixSameNames(): Unit = runBlocking { checkReplayMatrix(true, false) }
     @Test fun matrixSameNamesOccupied(): Unit = runBlocking { checkReplayMatrix(true, true) }
     @Test fun matrixSuffix(): Unit = runBlocking { checkReplayMatrix(false, false) }
