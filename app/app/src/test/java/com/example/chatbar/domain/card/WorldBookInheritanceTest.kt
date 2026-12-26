@@ -79,6 +79,119 @@ class WorldBookInheritanceTest {
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
     }
 
+    @Test fun assignedBaseSurvivesEditsAndAnInheritedSiblingInEitherOrder(): Unit = runBlocking {
+        val base = book("original", "Lore", "L", "P", 3)
+        val sibling = book("remote", "Lore (2)", "R")
+        books.save(base)
+        val rows = listOf(base, sibling)
+        val (card, first) = load(rows)
+        assertEquals(base.id, first.first().id)
+        val second = first.last()
+        assertEquals("P", second.sourcePresetKey)
+        assertEquals(3, second.sourcePresetVersion)
+        books.save(base.copy(name = "Renamed", entries = listOf(base.entries.single().copy(content = "Local L"))))
+        books.save(second.copy(entries = listOf(second.entries.single().copy(content = "Local R"))))
+        books.save(book("older", sibling.name, "R", "P", 2))
+        books.save(book("foreign", sibling.name, "R", "Q", 3))
+        val stored = WorldBookRepository(JsonFileStorage(app)).getAll()
+        val bytes = stored.associate { it.id to record("world_books", it.id).readBytes() }
+        val expected = first.map { row -> stored.single { it.id == row.id } }
+        assertEquals(listOf("Local L", "Local R"), expected.map { it.entries.single().content })
+        repeat(2) {
+            assertEquals(expected.reversed(), load(rows.reversed(), previous = card).second)
+            assertEquals(expected, load(rows).second)
+        }
+        assertEquals(4, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun settledBaseCannotBreakATieBetweenTwoIdenticalSuffixes(): Unit = runBlocking {
+        val base = book("base", "Lore", "L", "P", 3)
+        val suffix = book("remote", "Lore (2)", "L", "P", 3)
+        val stored = listOf(base.copy(name = "Custom"), suffix.copy(id = "a"), suffix.copy(id = "b"))
+        stored.forEach { books.save(it) }
+        val bytes = stored.associate { it.id to record("world_books", it.id).readBytes() }
+        val result = load(listOf(suffix, base)).second
+        assertEquals(2, result.size)
+        assertEquals(base.id, result.last().id)
+        assertFalse(result.first().id in bytes)
+        assertEquals(4, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun duplicateBindingsKeepFirstOrderBeforeAndAfterStartupMigration(): Unit = runBlocking {
+        val x = book("x", "", "X")
+        val alias = x.copy(name = "Demo 世界书", entries = listOf(x.entries.single().copy(id = "alias")))
+        val stored = listOf(x, book("y", alias.name, "Other"), book("z", "End", "Z"))
+        stored.forEach { books.save(it) }
+        cards.save(CharacterCard("card", "Demo", createdAt = 1, updatedAt = 1,
+            worldBookIds = listOf("x", "z", "x", "z"), characterBook = alias))
+        val bytes = stored.associate { it.id to record("world_books", it.id).readBytes() }
+        val original = record("character_cards", "card").readBytes()
+        repeat(3) { round ->
+            val disk = JsonFileStorage(app)
+            val repo = CharacterRepository(disk)
+            val library = WorldBookRepository(disk)
+            if (round > 0) {
+                WorldBookMigration(disk, repo, library).run()
+                val migrated = repo.getById("card", requireReadable = true)!!
+                assertEquals(listOf("x", "z"), migrated.worldBookIds)
+                assertNull(migrated.characterBook)
+            }
+            val copy = CharacterCardTransferService(app, repo, library, FormatCardRepository(disk),
+                RagRepository(disk), disk.json).duplicate("card")
+            val cold = JsonFileStorage(app)
+            val ids = CharacterRepository(cold).getById(copy.id, requireReadable = true)!!.worldBookIds
+            assertEquals(listOf("x", "z"), ids)
+            val saved = WorldBookRepository(cold)
+            val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+            val rows = ids.map { saved.getById(it, requireReadable = true)!! }
+            assertEquals("X\n\nZ", engine.buildWorldBookPrompt(engine.evaluateAll(rows, emptyList()), "Demo", "Test"))
+            assertEquals(3, saved.getAll().size)
+            bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+            if (round == 0) assertArrayEquals(original, record("character_cards", "card").readBytes())
+        }
+    }
+
+    @Test fun blankBindingDoesNotEraseDistinctInlineDeclarations(): Unit = runBlocking {
+        val original = book("x", "", "X", "P", 3)
+        books.save(original)
+        val before = record("world_books", original.id).readBytes()
+        val alias = original.copy(name = "Demo 世界书")
+        val variants = listOf(
+            alias.copy(name = "Custom"),
+            alias.copy(sourcePresetKey = "Q"),
+            alias.copy(sourcePresetVersion = 2),
+            alias.copy(entries = listOf(alias.entries.single().copy(content = "Different")))
+        )
+        variants.forEachIndexed { index, inline ->
+            cards.save(CharacterCard("card-$index", "Demo", createdAt = 1, updatedAt = 1,
+                worldBookIds = listOf("x", "x"), characterBook = inline))
+        }
+        val copies = mutableMapOf<Int, WorldBook>()
+        repeat(2) { round ->
+            val disk = JsonFileStorage(app)
+            WorldBookMigration(disk, CharacterRepository(disk), WorldBookRepository(disk)).run()
+            val cold = JsonFileStorage(app)
+            val repo = CharacterRepository(cold)
+            val library = WorldBookRepository(cold)
+            variants.forEachIndexed { index, inline ->
+                val card = repo.getById("card-$index", requireReadable = true)!!
+                assertEquals(2, card.worldBookIds.size)
+                assertEquals("x", card.worldBookIds.first())
+                val other = library.getById(card.worldBookIds.last(), requireReadable = true)!!
+                assertNotEquals("x", other.id)
+                assertEquals(inline.name, other.name)
+                assertEquals(inline.sourcePresetKey, other.sourcePresetKey)
+                assertEquals(inline.sourcePresetVersion, other.sourcePresetVersion)
+                assertEquals(inline.entries.single().content, other.entries.single().content)
+                if (round == 0) copies[index] = other else assertEquals(copies[index], other)
+            }
+            assertArrayEquals(before, record("world_books", original.id).readBytes())
+            assertEquals(1 + variants.size, library.getAll().size)
+        }
+    }
+
     @Test fun originalNumberedTitlesSurviveReorderAndEditedOverwrite(): Unit = runBlocking {
         val rows = listOf("Lore", "Lore (2)", "Lore (2) (3)").mapIndexed { index, title ->
             book("source-$index", title, "Same", "P", 3)

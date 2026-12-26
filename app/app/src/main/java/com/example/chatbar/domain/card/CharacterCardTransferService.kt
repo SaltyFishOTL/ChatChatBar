@@ -214,7 +214,9 @@ class CharacterCardTransferService(
                 ).also { it.validateForImport() }
             },
             worldBooks = (
-                card.worldBookIds.mapNotNull { id ->
+                // Read each binding once. The local witness and the retained
+                // package row must be the same object even for legacy repeats.
+                card.worldBookIds.distinct().mapNotNull { id ->
                     worldBookRepository.getById(id)?.also { if (it.id == id) onBound(it) }
                 } +
                     listOfNotNull(card.characterBook)

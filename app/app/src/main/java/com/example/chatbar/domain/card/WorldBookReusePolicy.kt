@@ -14,10 +14,10 @@ object WorldBookReusePolicy {
         return explicit + catalog.filter { seen.add(identity(it)) }
     }
 
-    private fun WorldBook.identity(): WorldBook {
+    private fun WorldBook.identity(fallbackName: String): WorldBook {
         val key = declaredKey()
         return copy(
-            name = NamePolicy.normalize(name),
+            name = NamePolicy.normalize(name.ifBlank { fallbackName }),
             entries = entries.map { it.copy(id = "") },
             sourcePresetKey = key,
             sourcePresetVersion = sourcePresetVersion.takeIf { key != null },
@@ -26,13 +26,15 @@ object WorldBookReusePolicy {
     }
 
     // An interrupted migration may already have filled the name, the source, or both.
-    internal fun matchesMigration(existing: WorldBook, raw: WorldBook, stored: WorldBook): Boolean {
+    internal fun matchesMigration(
+        existing: WorldBook, raw: WorldBook, stored: WorldBook, fallbackName: String
+    ): Boolean {
         if (existing.id.isBlank() || existing.id != raw.id) return false
-        val named = if (raw.name.isBlank() && existing.name.isBlank()) existing.copy(name = stored.name) else existing
-        val identity = named.identity()
+        // Compare both aliases with this card's default, never an arbitrary inline title.
+        val identity = existing.identity(fallbackName)
         return listOf(raw, stored).any { declaration ->
             existing.sourcePresetVersion == declaration.sourcePresetVersion &&
-                identity == declaration.copy(name = declaration.name.ifBlank { stored.name }).identity()
+                identity == declaration.identity(fallbackName)
         }
     }
 
@@ -51,7 +53,7 @@ object WorldBookReusePolicy {
                 continue
             }
             val effective = importSource(raw, presetKey, presetVersion)
-            val identity = effective.copy(name = raw.name.ifBlank { fallbackName }).identity()
+            val identity = effective.identity(fallbackName)
             val index = positions.getOrPut(identity) { result.size }
             if (index == result.size) {
                 result += raw
@@ -149,14 +151,13 @@ object WorldBookReusePolicy {
         // Keep both uniqueness checks over the full, unfiltered sets.
         val titleOrder = effective.indices.sortedBy { NamePolicy.normalize(effective[it].name).length }
         fun reserveTitles(allowEdit: Boolean) {
-            val owners = arrayOfNulls<WorldBook>(sources.size)
+            // A settled binding survives a local rename or edit. Carry only
+            // actual assignments, never the IDs blocked by contested claims.
+            val owners = selected.copyOf()
             for (i in titleOrder) {
+                if (owners[i] != null) continue
                 val row = effective[i]
                 val match = titleOwner(row, allowEdit) ?: continue
-                if (selected[i] != null) {
-                    if (selected[i]?.id == match.id) owners[i] = match
-                    continue
-                }
                 if (match.id in taken) continue
                 if (allowEdit && match.id !in previousBookIds && match.id !in priorPresetBookIds) continue
                 val contested = effective.indices.any { j ->

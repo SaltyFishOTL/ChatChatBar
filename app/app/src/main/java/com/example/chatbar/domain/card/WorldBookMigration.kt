@@ -24,13 +24,14 @@ class WorldBookMigration(
             card.boundWorldBookId?.takeIf { it.isNotBlank() && it != card.characterBook?.id }?.let { ids += it }
             card.characterBook?.let { embedded ->
                 val inheritsParentSource = embedded.sourcePresetKey.isNullOrBlank() && card.sourcePresetKey != null
+                val fallbackName = "${card.name} 世界书"
                 val source = embedded.copy(
-                    name = embedded.name.ifBlank { "${card.name} 世界书" },
+                    name = embedded.name.ifBlank { fallbackName },
                     sourcePresetKey = if (inheritsParentSource) card.sourcePresetKey else embedded.sourcePresetKey,
                     sourcePresetVersion = if (inheritsParentSource) card.sourcePresetVersion else embedded.sourcePresetVersion
                 )
                 ids += persistEmbedded(
-                    source, card.id,
+                    source, card.id, fallbackName,
                     preserveSource = !embedded.sourcePresetKey.isNullOrBlank(),
                     explicitDeclaration = embedded.takeIf { it.id in card.worldBookIds }
                 )
@@ -56,7 +57,8 @@ class WorldBookMigration(
     }
 
     private suspend fun persistEmbedded(
-        book: WorldBook, cardId: String, preserveSource: Boolean, explicitDeclaration: WorldBook?
+        book: WorldBook, cardId: String, fallbackName: String,
+        preserveSource: Boolean, explicitDeclaration: WorldBook?
     ): String {
         if (book.id.isNotBlank()) {
             val existing = worldBookRepository.getById(book.id, requireReadable = true)
@@ -68,7 +70,7 @@ class WorldBookMigration(
                 if (existing.sameLegacyContent(book, preserveSource)) return book.id
             } else {
                 // Only this explicitly bound ID can be the raw or materialized declaration.
-                if (WorldBookReusePolicy.matchesMigration(existing, explicitDeclaration, book)) return book.id
+                if (WorldBookReusePolicy.matchesMigration(existing, explicitDeclaration, book, fallbackName)) return book.id
             }
         }
 
