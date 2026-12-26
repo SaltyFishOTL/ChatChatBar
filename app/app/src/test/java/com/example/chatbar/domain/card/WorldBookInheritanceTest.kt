@@ -205,6 +205,87 @@ class WorldBookInheritanceTest {
         }
     }
 
+    @Test fun splitSinglePriorCard() = runBlocking { checkSinglePrior() }
+    @Test fun splitSinglePriorCardReverse() = runBlocking { checkSinglePrior(reverse = true) }
+    @Test fun splitSinglePriorUnrelatedTitle() = runBlocking { checkSinglePrior(title = "Elsewhere") }
+    @Test fun splitSinglePriorWrongOrigin() = runBlocking { checkSinglePrior(unrelated = true) }
+    @Test fun splitSeparatePriorCards() = runBlocking { checkSinglePrior(separate = true) }
+    @Test fun splitSinglePriorExplicitId() = runBlocking { checkSinglePrior(explicit = true) }
+
+    private suspend fun checkSinglePrior(
+        reverse: Boolean = false, title: String = "Demo 世界书", unrelated: Boolean = false,
+        separate: Boolean = false, explicit: Boolean = false
+    ) {
+        val default = "Demo 世界书"
+        val old = listOf(book("old", default, "X")) +
+            if (unrelated) listOf(book("other", "$default (2)", "Y", "R", 5)) else emptyList()
+        val (firstId, first) = load(old)
+        val u = first.first()
+        assertEquals(default, u.name)
+        assertEquals("P", u.sourcePresetKey)
+        assertEquals(3, u.sourcePresetVersion)
+        val priorCards = mutableMapOf(firstId to record("character_cards", firstId).readBytes())
+        val sibling = if (separate) {
+            val (id, pair) = load(listOf(book("other", default, "Y", "Q", 4)))
+            priorCards[id] = record("character_cards", id).readBytes()
+            pair.single()
+        } else null
+        val before = first + listOfNotNull(sibling)
+        val bytes = before.associate { it.id to record("world_books", it.id).readBytes() }.toMutableMap()
+        val blank = if (explicit) book(u.id, "", "X", "P", 3) else book("a", "", "X")
+        val named = book("b", title, "Y", "Q", 4)
+        val rows = if (reverse) listOf(named, blank) else listOf(blank, named)
+        val (newId, actual) = load(rows)
+        assertFalse(newId in priorCards)
+        val x = actual[rows.indexOf(blank)]
+        val y = actual[rows.indexOf(named)]
+        assertNotEquals(x.id, y.id)
+        assertEquals(listOf("X", "Y"), listOf(x, y).map { it.entries.single().content })
+        assertEquals(listOf("P", "Q"), listOf(x, y).map { it.sourcePresetKey })
+        assertEquals(listOf(3, 4), listOf(x, y).map { it.sourcePresetVersion })
+        if (explicit) assertEquals(u, x) else {
+            assertFalse("Shared a single old book by title", x.id in bytes)
+            assertNotEquals(u.entries.single().id, x.entries.single().id)
+        }
+        if (sibling != null) assertEquals(sibling, y) else assertFalse(y.id in bytes)
+        for (current in actual) {
+            if (current.id !in bytes) bytes[current.id] = record("world_books", current.id).readBytes()
+        }
+        assertEquals(if (explicit) 2 else if (unrelated) 4 else 3, bytes.size)
+        priorCards.forEach { (id, data) -> assertArrayEquals(data, record("character_cards", id).readBytes()) }
+        val expected = rows.map { if (it == blank) x else y }
+        assertEquals(rows.map { it.entries.single().content }, expected.map { it.entries.single().content })
+        assertSplitReplay(expected, actual, bytes)
+        if (title == default) {
+            // The successful new import now supplies both witnesses. Further
+            // numbered copies must reuse them without going back to the old card.
+            priorCards[newId] = record("character_cards", newId).readBytes()
+            for (order in listOf(rows.reversed(), rows)) {
+                val (id, replay) = load(order)
+                assertFalse(id in priorCards)
+                priorCards.forEach { (key, data) -> assertArrayEquals(data, record("character_cards", key).readBytes()) }
+                priorCards[id] = record("character_cards", id).readBytes()
+                assertSplitReplay(order.map { expected[rows.indexOf(it)] }, replay, bytes)
+            }
+        }
+    }
+
+    @Test fun splitPriorEditedAnchor(): Unit = runBlocking {
+        val blank = book("a", "", "X")
+        val named = book("b", "Demo 世界书", "Y", "Q", 4)
+        val (id, first) = load(listOf(blank, named))
+        val owner = first.last()
+        val original = record("character_cards", id).readBytes()
+        books.save(owner.copy(entries = listOf(owner.entries.single().copy(content = "Local Y"))))
+        val edited = WorldBookRepository(JsonFileStorage(app)).getById(owner.id, requireReadable = true)!!
+        assertEquals("Local Y", edited.entries.single().content)
+        val bytes = first.associate { it.id to record("world_books", it.id).readBytes() }
+        val (created, pair) = load(listOf(named.copy(id = owner.id), blank))
+        assertNotEquals(id, created)
+        assertArrayEquals(original, record("character_cards", id).readBytes())
+        assertSplitReplay(listOf(edited, first.first()), pair, bytes)
+    }
+
     @Test fun splitOriginOverwrite() = runBlocking { checkSplitOverwrite(extraCopy = false) }
     @Test fun splitOriginOverwriteWithCopy() = runBlocking { checkSplitOverwrite(extraCopy = true) }
     @Test fun splitOriginOverwriteWithCopyReverse() = runBlocking { checkSplitOverwrite(true, reverse = true) }

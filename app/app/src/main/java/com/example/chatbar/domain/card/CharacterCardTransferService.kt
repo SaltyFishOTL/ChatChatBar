@@ -86,7 +86,7 @@ class CharacterCardTransferService(
             // regenerated book IDs. A display title alone cannot establish it.
             val priorPresetBindings = if (presetKey.isNullOrBlank()) emptyList() else cards.asSequence()
                 .filter { it.sourcePresetKey == presetKey && it.sourcePresetVersion == presetVersion }
-                .map { WorldBookReusePolicy.Bindings("${it.name} 世界书", it.worldBookIds.toSet()) }
+                .map { WorldBookReusePolicy.presetBindings(it.name, normalizedPackage.card.name, it.worldBookIds.toSet()) }
                 .toList()
             saveNew(materialize(
                 normalizedPackage, UUID.randomUUID().toString(), uniqueName, presetKey, presetVersion,

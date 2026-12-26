@@ -79,7 +79,16 @@ object WorldBookReusePolicy {
     fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
         reusablePackagedDependencies(listOf(source), existing.toList()).single()
 
-    internal data class Bindings(val defaultName: String, val ids: Set<String>)
+    internal data class Bindings(
+        val defaultName: String, val ids: Set<String>, val packageDefault: String? = null
+    )
+
+    internal fun presetBindings(name: String, packageName: String, ids: Set<String>): Bindings {
+        // Renaming a card to "Demo (2)" changes the generated book's title,
+        // not the literal title in the package. The alias only selects rows.
+        val alias = if (isCopyName(packageName, name)) "$packageName 世界书" else null
+        return Bindings("$name 世界书", ids, alias)
+    }
 
     // Only rows which compete for a generated title in the same effective
     // source and version may invalidate one another's replay.
@@ -93,7 +102,11 @@ object WorldBookReusePolicy {
     private fun collisions(
         rows: List<WorldBook>, stored: List<WorldBook>, card: Bindings, anchors: Array<WorldBook?>
     ): List<Collision> {
-        val family = rows.indices.filter { rows[it].name.isBlank() || fits(card.defaultName, rows[it].name) }
+        val family = rows.indices.filter { i ->
+            val name = rows[i].name
+            name.isBlank() || fits(card.defaultName, name) ||
+                (card.packageDefault != null && fits(card.packageDefault, name))
+        }
         // Generated and literal titles compete across the card. Only after
         // identifying that collision do we check ownership per source/version.
         // A side with just one row can still have a unique prior binding.
@@ -194,13 +207,19 @@ object WorldBookReusePolicy {
         // Plan each source independently, but never piece together a collision
         // group from different cards. An unresolved strong claim stays reserved.
         val plans = priorGroups.flatMap { (card, groups) ->
-            groups.mapNotNull { group ->
+            val verified = groups.mapNotNull { group ->
                 replayGroup(effective, group, card.defaultName, anchors)?.takeIf { plan ->
                     plan.all { (i, book) ->
                         anchors[i]?.id == book.id || (proposed[i] == null && book.id !in taken)
                     }
                 }
             }
+            // A collision in the new package does not prove that the old card
+            // owned both sides. Require two verified, distinct bindings on this
+            // one card before pooling any replay proposals across preset copies.
+            val members = verified.flatMap { it.entries }
+            val (blank, named) = members.partition { effective[it.key].name.isBlank() }
+            if (blank.any { a -> named.any { b -> a.value.id != b.value.id } }) verified else emptyList()
         }
         val replay = plans.groupBy { it.keys }.values.mapNotNull { it.distinct().singleOrNull() }
         reserve { index -> replay.singleOrNull { index in it }?.get(index) }
