@@ -79,6 +79,105 @@ class WorldBookInheritanceTest {
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
     }
 
+    @Test fun replayBlankFirst() = runBlocking { checkTitleReplay() }
+    @Test fun replayLiteralFirst() = runBlocking { checkTitleReplay(reverse = true) }
+    @Test fun replayOldNames() = runBlocking { checkTitleReplay(legacy = true) }
+    @Test fun replayOldNamesReordered() = runBlocking { checkTitleReplay(legacy = true, reverse = true) }
+    @Test fun replayOldNamesAfterMigration() = runBlocking { checkTitleReplay(legacy = true, migrate = true) }
+    @Test fun replayOldInheritedPreset() = runBlocking { checkTitleReplay(legacy = true, preset = true) }
+    @Test fun replayOldOtherOrigin() = runBlocking { checkTitleReplay(legacy = true, key = "Q") }
+    @Test fun replayOldOtherVersion() = runBlocking { checkTitleReplay(legacy = true, version = 2) }
+    @Test fun replayOldMissingVersion() = runBlocking { checkTitleReplay(legacy = true, version = null) }
+    @Test fun replayOldUnkeyed() = runBlocking { checkTitleReplay(legacy = true, key = null, version = null) }
+    @Test fun replayNumberReserved() = runBlocking { checkTitleReplay(numbered = true) }
+    @Test fun replayEditedLiteral() = runBlocking { checkTitleReplay(edit = true, reverse = true) }
+    @Test fun replayOldEditedWithStrongId() = runBlocking { checkTitleReplay(legacy = true, edit = true) }
+
+    @Test fun replayStrongIdsOverrideAnOppositePayloadPlan(): Unit = runBlocking {
+        val left = book("u", "Demo 世界书", "X", "P", 3)
+        val right = book("v", "Demo 世界书 (2)", "Y", "P", 3)
+        books.save(left)
+        books.save(right)
+        cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1, worldBookIds = listOf("u", "v")))
+        val files = listOf("u", "v").associateWith { record("world_books", it).readBytes() }
+        val incoming = listOf(book("v", "", "X", "P", 3), book("u", "Demo 世界书", "Y", "P", 3))
+        for (order in listOf(incoming, incoming.reversed())) {
+            val result = load(order, previous = "old", parent = null).second
+            assertEquals(order.map { it.id }, result.map { it.id })
+            assertEquals(listOf("Y", "X"), incoming.map { result[order.indexOf(it)].entries.single().content })
+            files.forEach { (id, bytes) -> assertArrayEquals(bytes, record("world_books", id).readBytes()) }
+            assertEquals(2, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        }
+    }
+
+    private suspend fun checkTitleReplay(
+        reverse: Boolean = false, legacy: Boolean = false, migrate: Boolean = false,
+        preset: Boolean = false, key: String? = "P", version: Int? = 3,
+        numbered: Boolean = false, edit: Boolean = false
+    ) {
+        val title = "Demo 世界书"
+        val parent = if (preset) "P" else null
+        val a = if (preset || key == null) book("a", "", "X") else book("a", "", "X", "P", 3)
+        val b = if (preset) book("b", title, "Y") else book("b", title, "Y", key, version)
+        val rows = if (numbered) listOf(a, b, book("c", "$title (2)", "Z", "P", 3)) else listOf(a, b)
+        val input = if (reverse) rows.reversed() else rows
+        // Seed the layout produced by blank-first builds independently of the
+        // current importer. Local IDs and entry IDs are unrelated to the package.
+        val (cardId, first) = if (legacy) {
+            val old = listOf(
+                book("u", title, "X", if (key == null) null else "P", if (key == null) null else 3),
+                book("v", "$title (2)", "Y", key, version)
+            )
+            old.forEach { books.save(it) }
+            cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1,
+                sourcePresetKey = parent, sourcePresetVersion = parent?.let { 3 },
+                worldBookIds = if (migrate) listOf("u", "v", "u") else listOf("u", "v")))
+            if (migrate) {
+                val disk = JsonFileStorage(app)
+                WorldBookMigration(disk, CharacterRepository(disk), WorldBookRepository(disk)).run()
+                val cold = CharacterRepository(JsonFileStorage(app))
+                assertEquals(listOf("u", "v"), cold.getById("old", requireReadable = true)!!.worldBookIds)
+            }
+            "old" to old
+        } else {
+            val (id, imported) = load(input, parent = parent)
+            assertEquals(input.map { it.entries.single().content }, imported.map { it.entries.single().content })
+            id to rows.map { imported[input.indexOf(it)] }
+        }
+        assertEquals(rows.size, first.distinctBy { it.id }.size)
+        if (edit) {
+            val named = first[1]
+            books.save(named.copy(entries = listOf(named.entries.single().copy(content = "Local Y"))))
+        }
+
+        val cold = WorldBookRepository(JsonFileStorage(app))
+        val expected = first.map { cold.getById(it.id, requireReadable = true)!! }
+        assertEquals(if (edit) "Local Y" else "Y", expected[1].entries.single().content)
+        val files = expected.associate { it.id to record("world_books", it.id).readBytes() }
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        repeat(3) { round ->
+            val order = if (round == 1) input.reversed() else input
+            val packageRows = order.map { if (legacy && edit && it == b) b.copy(id = "v") else it }
+            val (id, actual) = load(packageRows, previous = if (preset) null else cardId, parent = parent)
+            if (preset) assertNotEquals(cardId, id) else assertEquals(cardId, id)
+            files.forEach { (key, bytes) -> assertArrayEquals(bytes, record("world_books", key).readBytes()) }
+            val planned = order.map { expected[rows.indexOf(it)] }
+            assertEquals("Bindings after replay $round", planned.map { it.id }, actual.map { it.id })
+            assertEquals(planned, actual)
+            assertEquals(rows.size, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+            val active = engine.evaluateAll(actual, emptyList())
+            assertEquals(planned.map { it.id }, active.map { it.sourceBookId })
+            assertEquals(planned.map { it.entries.single().id }, active.map { it.entry.id })
+            assertEquals(planned.joinToString("\n\n") { it.entries.single().content },
+                engine.buildWorldBookPrompt(active, "Demo", "Test"))
+        }
+        if (!legacy) {
+            assertEquals(title, first[1].name)
+            assertEquals(if (numbered) "$title (3)" else "$title (2)", first[0].name)
+            if (numbered) assertEquals("$title (2)", first[2].name)
+        }
+    }
+
     @Test fun generatedNameAfterEditedTitle() = runBlocking { checkGeneratedName() }
     @Test fun generatedNameBeforeEditedTitle() = runBlocking { checkGeneratedName(reverse = true) }
     @Test fun generatedNameInherited() = runBlocking { checkGeneratedName(inherited = true) }

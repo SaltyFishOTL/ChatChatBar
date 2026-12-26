@@ -75,6 +75,38 @@ object WorldBookReusePolicy {
     fun findReusable(source: WorldBook, existing: Iterable<WorldBook>): WorldBook? =
         reusablePackagedDependencies(listOf(source), existing.toList()).single()
 
+    internal data class Bindings(val defaultName: String, val ids: Set<String>)
+
+    // A previous import could give the default title to an unnamed book
+    // before encountering the literal title. Prove the entire collision
+    // group from one card before treating any display name as an edit.
+    private fun replayGroup(
+        rows: List<WorldBook>, stored: List<WorldBook>, card: Bindings
+    ): Map<Int, WorldBook>? {
+        fun fits(title: String, name: String) =
+            NamePolicy.isSame(title, name) || isCopyName(title, name)
+
+        val group = rows.indices.filter { rows[it].name.isBlank() || fits(card.defaultName, rows[it].name) }
+        if (group.none { rows[it].name.isNotBlank() }) return null
+        val titles = group.associateWith { rows[it].name.ifBlank { card.defaultName } }
+        val bound = stored.filter { book -> book.id in card.ids && titles.values.any { fits(it, book.name) } }
+        if (bound.size != group.size) return null
+
+        // Include the effective source/version and all non-generated entry
+        // fields. Never reduce either side by earlier allocations to break ties.
+        val byPayload = bound.groupBy { it.namePayload() }
+        val declarations = rows.groupingBy { it.namePayload() }.eachCount()
+        val result = mutableMapOf<Int, WorldBook>()
+        for ((index, title) in titles) {
+            val payload = rows[index].namePayload()
+            if (declarations[payload] != 1) return null
+            val match = byPayload[payload]?.singleOrNull() ?: return null
+            if (!fits(title, match.name)) return null
+            result[index] = match
+        }
+        return result
+    }
+
     // Choose all existing bindings before materializing new books. Stronger
     // declared identity/source matches are protected from weaker name matching.
     internal fun reusablePackagedDependencies(
@@ -85,7 +117,7 @@ object WorldBookReusePolicy {
         presetVersion: Int? = null,
         fallbackName: String = "",
         previousBookIds: Set<String> = emptySet(),
-        priorPresetBookIds: Set<String> = emptySet()
+        priorPresetBindings: List<Bindings> = emptyList()
     ): List<WorldBook?> {
         val original = existing.toList()
         val selected = arrayOfNulls<WorldBook>(sources.size)
@@ -117,6 +149,26 @@ object WorldBookReusePolicy {
             claims.groupBy { it.second.id }.forEach { (id, group) ->
                 taken += id
                 group.singleOrNull()?.let { (index, book) -> selected[index] = book }
+            }
+        }
+
+        val priorPresetBookIds = priorPresetBindings.flatMapTo(mutableSetOf()) { it.ids }
+        if (sources.any { it.name.isBlank() } && sources.any { it.name.isNotBlank() }) {
+            val cards = if (previousBookIds.isNotEmpty()) listOf(Bindings(fallbackName, previousBookIds))
+                else priorPresetBindings
+            // Several prior cards may corroborate the same assignment. Never
+            // stitch together partial matches from unrelated cards.
+            val plan = cards.distinct().mapNotNull { replayGroup(effective, original, it) }
+                .distinct().singleOrNull()
+            if (plan != null) {
+                val compatible = plan.all { (i, book) ->
+                    when {
+                        selected[i] != null -> selected[i]?.id == book.id
+                        proposed[i] != null -> false
+                        else -> book.id !in taken
+                    }
+                }
+                if (compatible) reserve { plan[it] }
             }
         }
 
