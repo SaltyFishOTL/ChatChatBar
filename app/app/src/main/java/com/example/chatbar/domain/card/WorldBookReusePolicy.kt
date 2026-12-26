@@ -93,11 +93,13 @@ object WorldBookReusePolicy {
         // Only duplicate() can supply the very object read from a bound local file.
         // An embedded or imported descriptor with the same ID is not sufficient.
         sources.forEachIndexed { index, book ->
-            if (book.declaredKey() == null && localBindings[book.id] === book && taken.add(book.id)) {
+            if (localBindings[book.id] === book && taken.add(book.id)) {
                 selected[index] = book
             }
         }
-        val proposed = sources.map { declaredIdentity(it, original) }
+        val proposed = sources.map { source ->
+            if (source.id in taken) null else declaredIdentity(source, original)
+        }
         proposed.indices.filter { proposed[it] != null }.groupBy { proposed[it]!!.id }
             .forEach { (id, claimants) ->
                 // Even a contested identity is unavailable to weaker fallback.
@@ -178,18 +180,42 @@ object WorldBookReusePolicy {
             else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
                 ?.takeIf { it.namePayload() == effective[i].namePayload() }
         }
-        // Prior bindings corroborate a unique title in the same origin group.
-        // Resolve edits before a sibling can claim them by content alone.
-        if (previousBookIds.isNotEmpty() || priorPresetBookIds.isNotEmpty()) {
+        // Protect local edits before any weaker payload claim. In particular,
+        // a renamed base can be identifiable only by its original payload, while
+        // its edited sibling still owns the original numbered title.
+        val hasBindings = previousBookIds.isNotEmpty() || priorPresetBookIds.isNotEmpty()
+        val protectedEdits = if (hasBindings) {
+            reserveTitles(allowEdit = true)
+            effective.indices.mapNotNullTo(mutableSetOf()) { i ->
+                if (selected[i] != null) null else titleOwner(effective[i], allowEdit = true)?.id
+                    ?.takeIf { it in previousBookIds || it in priorPresetBookIds }
+            }
+        } else emptySet()
+
+        if (protectedEdits.isNotEmpty()) {
+            // Only a unique request and a unique original in the full origin
+            // group can settle a renamed base. A reserved ID is not an owner.
+            reserve { i ->
+                val row = effective[i]
+                if (row.declaredKey() == null) return@reserve null
+                val payload = row.importPayload()
+                if (effective.count { it.importPayload() == payload } != 1) return@reserve null
+                original.singleOrNull { it.importPayload() == payload }?.takeIf {
+                    it.id !in protectedEdits && (sources[i].declaredKey() != null ||
+                        it.id in previousBookIds || it.id in priorPresetBookIds)
+                }
+            }
             reserveTitles(allowEdit = true)
         }
         reserve { i ->
             if (sources[i].declaredKey() == null) null
             else declaredFallback(sources[i], original, effective, taken, boundIds)
+                ?.takeUnless { it.id in protectedEdits }
         }
         reserve { i ->
             if (sources[i].declaredKey() != null) null
             else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
+                ?.takeUnless { it.id in protectedEdits }
         }
         return selected.toList()
     }

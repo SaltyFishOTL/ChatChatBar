@@ -79,6 +79,61 @@ class WorldBookInheritanceTest {
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
     }
 
+    @Test fun regeneratedBaseAndEditedSuffixKeepBindingsAcrossOrderChanges(): Unit = runBlocking {
+        val rows = listOf(book("remote-a", "Lore", "X", "P", 3), book("remote-b", "Lore (2)", "Y", "P", 3))
+        val (card, first) = load(rows)
+        assertTrue(first.none { stored -> rows.any { it.id == stored.id } })
+        books.save(first[0].copy(name = "Custom"))
+        books.save(first[1].copy(entries = listOf(first[1].entries.single().copy(content = "Edited Y"))))
+        val stored = WorldBookRepository(JsonFileStorage(app))
+        val expected = first.map { stored.getById(it.id, requireReadable = true)!! }
+        val bytes = expected.associate { it.id to record("world_books", it.id).readBytes() }
+        val extra = book("c", "Third", "Edited Y", "P", 3)
+        val expanded = load(listOf(extra) + rows.reversed(), previous = card).second
+        assertEquals(3, expanded.distinctBy { it.id }.size)
+        assertEquals(expected.reversed(), expanded.drop(1))
+        assertEquals(expected, load(rows, previous = card).second)
+        assertEquals(expected.reversed(), load(rows.reversed()).second)
+        assertEquals(3, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+    }
+
+    @Test fun inheritedInlineConflictSurvivesCopiesAndSubsequentMigration(): Unit = runBlocking {
+        val x = book("x", "", "X", "P", 3)
+        val inline = book("x", "Demo 世界书", "Extra")
+        val other = book("y", inline.name, "Unrelated")
+        books.save(x)
+        books.save(other)
+        cards.save(CharacterCard("src", "Demo", createdAt = 1, updatedAt = 1, sourcePresetKey = "P",
+            sourcePresetVersion = 3, worldBookIds = listOf("x", "x"), characterBook = inline))
+        val bytes = listOf(x, other).associate { it.id to record("world_books", it.id).readBytes() }
+        val src = record("character_cards", "src").readBytes()
+        var saved: WorldBook? = null
+        repeat(3) { round ->
+            val disk = JsonFileStorage(app)
+            val repository = CharacterRepository(disk)
+            val library = WorldBookRepository(disk)
+            if (round == 2) WorldBookMigration(disk, repository, library).run()
+            val copy = CharacterCardTransferService(app, repository, library, FormatCardRepository(disk),
+                RagRepository(disk), disk.json).duplicate("src")
+            val cold = JsonFileStorage(app)
+            val card = CharacterRepository(cold).getById(copy.id, requireReadable = true)!!
+            assertNull(card.sourcePresetKey)
+            assertNull(card.sourcePresetVersion)
+            assertEquals(2, card.worldBookIds.size)
+            assertEquals("x", card.worldBookIds.first())
+            val extra = WorldBookRepository(cold).getById(card.worldBookIds.last(), requireReadable = true)!!
+            assertEquals("P", extra.sourcePresetKey)
+            assertEquals(3, extra.sourcePresetVersion)
+            assertEquals("Extra", extra.entries.single().content)
+            if (round == 0) saved = extra else assertEquals(saved, extra)
+            assertEquals(3, WorldBookRepository(cold).getAll().size)
+            bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+            if (round < 2) assertArrayEquals(src, record("character_cards", "src").readBytes())
+            else assertEquals(card.worldBookIds, CharacterRepository(cold).getById("src", requireReadable = true)!!.worldBookIds)
+        }
+    }
+
     @Test fun assignedBaseSurvivesEditsAndAnInheritedSiblingInEitherOrder(): Unit = runBlocking {
         val base = book("original", "Lore", "L", "P", 3)
         val sibling = book("remote", "Lore (2)", "R")

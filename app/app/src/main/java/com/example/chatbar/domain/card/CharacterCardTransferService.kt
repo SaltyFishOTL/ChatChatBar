@@ -64,7 +64,8 @@ class CharacterCardTransferService(
             val name = NamePolicy.nextCopyName(source.name, repository.getAll().map { it.name })
             val bindings = mutableMapOf<String, WorldBook>()
             val packaged = packageCard(source) { bindings[it.id] = it }
-            saveNew(materialize(packaged, UUID.randomUUID().toString(), name, localBindings = bindings))
+            saveNew(materialize(packaged, UUID.randomUUID().toString(), name,
+                localBindings = bindings, copySource = source))
         }
     }
 
@@ -232,6 +233,7 @@ class CharacterCardTransferService(
         presetVersion: Int? = null,
         createdAt: Long = System.currentTimeMillis(),
         localBindings: Map<String, WorldBook> = emptyMap(),
+        copySource: CharacterCard? = null,
         previousBookIds: Set<String> = emptySet(),
         priorPresetBookIds: Set<String> = emptySet()
     ): CharacterCard {
@@ -254,8 +256,14 @@ class CharacterCardTransferService(
             // Package equivalence cannot depend on a local rename or copy number.
             val packageTitle = "${card.name} 世界书"
             val fallbackName = "$name 世界书"
+            // A legacy inline alias cannot compete with the file that the source
+            // card actually binds. Resolve that pair exactly as startup would.
+            val boundInline = card.characterBook?.takeIf {
+                copySource != null && it.id.isNotBlank() && it.id in localBindings
+            }
             val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(
-                packageData.worldBooks, card.characterBook, presetKey, presetVersion, packageTitle, localBindings
+                packageData.worldBooks, card.characterBook?.takeIf { boundInline == null },
+                presetKey, presetVersion, packageTitle, localBindings
             )
             // Generated copy names must not take a later declaration's original name.
             val reservedNames = requestedWorldBooks.map { it.name.ifBlank { fallbackName } }
@@ -276,6 +284,13 @@ class CharacterCardTransferService(
                     worldBookRepository.save(it)
                     worldBookNames += it.name
                 }
+            }
+            val bindings = importedWorldBooks.map { it.id }.toMutableList()
+            if (boundInline != null && copySource != null) {
+                val resolved = EmbeddedBookResolver(worldBookRepository).persist(
+                    copySource, boundInline, localBindings.getValue(boundInline.id)
+                )
+                if (resolved !in bindings) bindings += resolved
             }
             return CharacterCard(
                 id = id,
@@ -324,7 +339,7 @@ class CharacterCardTransferService(
                 creator = card.creator,
                 characterVersion = card.characterVersion,
                 extensions = card.extensions,
-                worldBookIds = importedWorldBooks.map { it.id },
+                worldBookIds = bindings,
                 defaultFormatCardId = packageData.defaultFormatCard?.let {
                     FormatCardTransferService(formatCardRepository, json).importCharacterDefault(it).id
                 },
