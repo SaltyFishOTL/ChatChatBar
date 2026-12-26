@@ -152,16 +152,15 @@ object WorldBookReusePolicy {
         // already owns its distinct original cannot also explain a suffix.
         // Keep both uniqueness checks over the full, unfiltered sets.
         val titleOrder = effective.indices.sortedBy { NamePolicy.normalize(effective[it].name).length }
-        fun reserveTitles(allowEdit: Boolean) {
+        fun reserveTitles(allowEdit: Boolean, candidate: (Int) -> WorldBook?) {
             // A settled binding survives a local rename or edit. Carry only
             // actual assignments, never the IDs blocked by contested claims.
             val owners = selected.copyOf()
             for (i in titleOrder) {
                 if (owners[i] != null) continue
                 val row = effective[i]
-                val match = titleOwner(row, allowEdit) ?: continue
+                val match = candidate(i) ?: continue
                 if (match.id in taken) continue
-                if (allowEdit && match.id !in previousBookIds && match.id !in priorPresetBookIds) continue
                 val contested = effective.indices.any { j ->
                     val base = effective[j]
                     row.sameOrigin(base) && isCopyName(base.name, row.name) &&
@@ -172,50 +171,55 @@ object WorldBookReusePolicy {
             }
             reserve { owners[it] }
         }
-        reserveTitles(allowEdit = false)
-        // Reserve proven inherited matches before any single-source/local-edit shortcut.
-        // Inheritance alone supplies neither a book ID nor permission to ignore payload.
-        reserve { i ->
+        reserveTitles(allowEdit = false) { i -> titleOwner(effective[i], allowEdit = false) }
+
+        // Keep the whole claim, not just the book ID. While the base title is
+        // unresolved, neither end may be assigned by a weaker match.
+        val editClaims = mutableMapOf<Int, WorldBook>()
+        if (previousBookIds.isNotEmpty() || priorPresetBookIds.isNotEmpty()) {
+            for (i in effective.indices) {
+                if (selected[i] != null) continue
+                val owner = titleOwner(effective[i], allowEdit = true) ?: continue
+                if (owner.id !in taken && (owner.id in previousBookIds || owner.id in priorPresetBookIds)) {
+                    editClaims[i] = owner
+                }
+            }
+        }
+        val editIds = editClaims.values.mapTo(mutableSetOf()) { it.id }
+        fun reserveWeak(propose: (Int) -> WorldBook?) {
+            reserve { i ->
+                if (i in editClaims) null else propose(i)?.takeUnless { it.id in editIds }
+            }
+        }
+
+        // Inheritance alone supplies neither an ID nor permission to ignore payload.
+        reserveWeak { i ->
             if (sources[i].declaredKey() != null || effective[i].declaredKey() == null) null
             else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
                 ?.takeIf { it.namePayload() == effective[i].namePayload() }
         }
-        // Protect local edits before any weaker payload claim. In particular,
-        // a renamed base can be identifiable only by its original payload, while
-        // its edited sibling still owns the original numbered title.
-        val hasBindings = previousBookIds.isNotEmpty() || priorPresetBookIds.isNotEmpty()
-        val protectedEdits = if (hasBindings) {
-            reserveTitles(allowEdit = true)
-            effective.indices.mapNotNullTo(mutableSetOf()) { i ->
-                if (selected[i] != null) null else titleOwner(effective[i], allowEdit = true)?.id
-                    ?.takeIf { it in previousBookIds || it in priorPresetBookIds }
-            }
-        } else emptySet()
-
-        if (protectedEdits.isNotEmpty()) {
-            // Only a unique request and a unique original in the full origin
-            // group can settle a renamed base. A reserved ID is not an owner.
-            reserve { i ->
+        reserveTitles(allowEdit = true) { editClaims[it] }
+        if (editClaims.keys.any { selected[it] == null }) {
+            // Resolve renamed bases from the full group before reconsidering
+            // numbered titles. An unbound identical copy cannot claim an edit.
+            reserveWeak { i ->
                 val row = effective[i]
-                if (row.declaredKey() == null) return@reserve null
+                if (row.declaredKey() == null) return@reserveWeak null
                 val payload = row.importPayload()
-                if (effective.count { it.importPayload() == payload } != 1) return@reserve null
+                if (effective.count { it.importPayload() == payload } != 1) return@reserveWeak null
                 original.singleOrNull { it.importPayload() == payload }?.takeIf {
-                    it.id !in protectedEdits && (sources[i].declaredKey() != null ||
-                        it.id in previousBookIds || it.id in priorPresetBookIds)
+                    sources[i].declaredKey() != null || it.id in previousBookIds || it.id in priorPresetBookIds
                 }
             }
-            reserveTitles(allowEdit = true)
+            reserveTitles(allowEdit = true) { editClaims[it] }
         }
-        reserve { i ->
+        reserveWeak { i ->
             if (sources[i].declaredKey() == null) null
             else declaredFallback(sources[i], original, effective, taken, boundIds)
-                ?.takeUnless { it.id in protectedEdits }
         }
-        reserve { i ->
+        reserveWeak { i ->
             if (sources[i].declaredKey() != null) null
             else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
-                ?.takeUnless { it.id in protectedEdits }
         }
         return selected.toList()
     }

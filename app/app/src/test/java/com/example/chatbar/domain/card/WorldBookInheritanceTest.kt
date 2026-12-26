@@ -79,6 +79,81 @@ class WorldBookInheritanceTest {
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
     }
 
+    @Test fun pendingEditForward() = runBlocking { checkPendingEdit() }
+    @Test fun pendingEditReverse() = runBlocking { checkPendingEdit(reverse = true) }
+    @Test fun pendingEditOlderCopy() = runBlocking { checkPendingEdit(version = 2) }
+    @Test fun pendingEditOtherSource() = runBlocking { checkPendingEdit(key = "Q") }
+    @Test fun pendingEditInherited() = runBlocking { checkPendingEdit(inherited = true) }
+    @Test fun pendingEditAmbiguousBase() = runBlocking { checkPendingEdit(ambiguous = true) }
+
+    private suspend fun checkPendingEdit(
+        reverse: Boolean = false, key: String = "P", version: Int = 3,
+        inherited: Boolean = false, ambiguous: Boolean = false
+    ) {
+        val left = book("left", "Lore", "X", "P", 3)
+        val right = if (inherited) book("right", "Lore (2)", "Y") else book("right", "Lore (2)", "Y", "P", 3)
+        val rows = if (reverse) listOf(right, left) else listOf(left, right)
+        val pkg = CharacterCardPackage(
+            card = PackagedCharacterCard(name = "Demo", greeting = "Hello"), worldBooks = rows
+        )
+        val raw = storage.json.encodeToString(CharacterCardPackage.serializer(), pkg)
+        suspend fun applyPackage(id: String? = null): Pair<String, List<WorldBook>> {
+            val disk = JsonFileStorage(app)
+            val service = CharacterCardTransferService(app, CharacterRepository(disk), WorldBookRepository(disk),
+                FormatCardRepository(disk), RagRepository(disk), disk.json)
+            val decoded = service.decode(raw)
+            val parent = if (inherited) "P" else null
+            val saved = if (id == null) service.importNew(decoded, presetKey = parent, presetVersion = parent?.let { 3 })
+                else service.overwrite(id, decoded, parent, parent?.let { 3 })
+            val cold = JsonFileStorage(app)
+            val ids = CharacterRepository(cold).getById(saved.id, requireReadable = true)!!.worldBookIds
+            val library = WorldBookRepository(cold)
+            return saved.id to ids.map { library.getById(it, requireReadable = true)!! }
+        }
+
+        val (id, first) = applyPackage()
+        val base = first[rows.indexOf(left)]
+        val edited = first[rows.indexOf(right)]
+        assertEquals(2, first.distinctBy { it.id }.size)
+        assertTrue(first.none { it.id == left.id || it.id == right.id })
+        // The management screen's create-new operation retains the source, unlike duplicate().
+        val transfer = WorldBookTransferService(books, storage.json)
+        val exported = transfer.decode(transfer.exportJson(edited.id))
+        val input = if (key == "P" && version == 3) exported else exported.copy(
+            book = exported.book.copy(sourcePresetKey = key, sourcePresetVersion = version))
+        val extra = transfer.importNew(input)
+        assertNotEquals(edited.id, extra.id)
+        assertNotEquals(edited.entries.single().id, extra.entries.single().id)
+        assertEquals(key, extra.sourcePresetKey)
+        assertEquals(version, extra.sourcePresetVersion)
+        assertEquals("Y", extra.entries.single().content)
+        if (ambiguous) transfer.importNew(transfer.decode(transfer.exportJson(base.id)))
+        books.save(base.copy(name = "Custom"))
+        books.save(edited.copy(entries = listOf(edited.entries.single().copy(content = "Edited Y"))))
+
+        val before = WorldBookRepository(JsonFileStorage(app)).getAll().associateBy { it.id }
+        assertEquals(if (ambiguous) 4 else 3, before.size)
+        val expected = first.map { before.getValue(it.id) }
+        val files = before.keys.associateWith { record("world_books", it).readBytes() }
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        val results = List(if (ambiguous) 1 else 2) { applyPackage(id) }
+        files.forEach { (bookId, data) -> assertArrayEquals(data, record("world_books", bookId).readBytes()) }
+        val bindings = results.map { (_, booksOnDisk) -> booksOnDisk.map { it.id to it.entries.single().content } }
+        for ((cardId, actual) in results) {
+            assertEquals(id, cardId)
+            assertEquals(2, actual.distinctBy { it.id }.size)
+            assertFalse("Unbound copy ${extra.id} in $bindings", actual.any { it.id == extra.id })
+            if (ambiguous) {
+                assertTrue(actual.none { it.id in before })
+            } else {
+                assertEquals(expected, actual)
+                val prompt = engine.buildWorldBookPrompt(engine.evaluateAll(actual, emptyList()), "Demo", "Test")
+                assertEquals(if (reverse) "Edited Y\n\nX" else "X\n\nEdited Y", prompt)
+            }
+        }
+        if (!ambiguous) assertEquals(3, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+    }
+
     @Test fun regeneratedBaseAndEditedSuffixKeepBindingsAcrossOrderChanges(): Unit = runBlocking {
         val rows = listOf(book("remote-a", "Lore", "X", "P", 3), book("remote-b", "Lore (2)", "Y", "P", 3))
         val (card, first) = load(rows)
