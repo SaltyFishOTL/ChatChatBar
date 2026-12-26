@@ -61,14 +61,15 @@ class WorldBookInheritanceTest {
 
     private suspend fun load(
         rows: List<WorldBook>, inline: WorldBook? = null, previous: String? = null,
-        requestedName: String = "Demo", parent: String? = "P"
+        requestedName: String = "Demo", parent: String? = "P",
+        documents: List<PackagedDocument> = emptyList()
     ): Pair<String, List<WorldBook>> {
         val disk = JsonFileStorage(app)
         val service = CharacterCardTransferService(app, CharacterRepository(disk), WorldBookRepository(disk),
             FormatCardRepository(disk), RagRepository(disk), disk.json)
         val pkg = CharacterCardPackage(
             card = PackagedCharacterCard(name = "Demo", greeting = "Hello", characterBook = inline),
-            worldBooks = rows
+            worldBooks = rows, documents = documents
         )
         val decoded = service.decode(disk.json.encodeToString(CharacterCardPackage.serializer(), pkg))
         val card = if (previous == null) service.importNew(decoded, requestedName, parent, parent?.let { 3 })
@@ -77,6 +78,131 @@ class WorldBookInheritanceTest {
         val ids = CharacterRepository(cold).getById(card.id, requireReadable = true)!!.worldBookIds
         val stored = WorldBookRepository(cold)
         return card.id to ids.map { stored.getById(it, requireReadable = true)!! }
+    }
+
+    @Test fun bindingBlankFirstEditUnnamedUnknownForward() = runBlocking { exerciseColdEdit(false, false, false, false) }
+    @Test fun bindingBlankFirstEditUnnamedUnknownReverse() = runBlocking { exerciseColdEdit(false, false, false, true) }
+    @Test fun bindingBlankFirstEditUnnamedKnownForward() = runBlocking { exerciseColdEdit(false, false, true, false) }
+    @Test fun bindingBlankFirstEditUnnamedKnownReverse() = runBlocking { exerciseColdEdit(false, false, true, true) }
+    @Test fun bindingBlankFirstEditNamedUnknownForward() = runBlocking { exerciseColdEdit(false, true, false, false) }
+    @Test fun bindingBlankFirstEditNamedUnknownReverse() = runBlocking { exerciseColdEdit(false, true, false, true) }
+    @Test fun bindingLiteralFirstEditUnnamedUnknownForward() = runBlocking { exerciseColdEdit(true, false, false, false) }
+    @Test fun bindingLiteralFirstEditUnnamedUnknownReverse() = runBlocking { exerciseColdEdit(true, false, false, true) }
+    @Test fun bindingLiteralFirstEditUnnamedKnownForward() = runBlocking { exerciseColdEdit(true, false, true, false) }
+    @Test fun bindingLiteralFirstEditUnnamedKnownReverse() = runBlocking { exerciseColdEdit(true, false, true, true) }
+    @Test fun bindingLiteralFirstEditNamedKnownForward() = runBlocking { exerciseColdEdit(true, true, true, false) }
+    @Test fun bindingLiteralFirstEditNamedKnownReverse() = runBlocking { exerciseColdEdit(true, true, true, true) }
+    @Test fun foreignAnchorUnchangedForward() = runBlocking { exerciseColdEdit(false, false, false, false, foreignEdited = false) }
+    @Test fun foreignAnchorUnchangedReverse() = runBlocking { exerciseColdEdit(false, false, false, true, foreignEdited = false) }
+    @Test fun foreignAnchorEditedForward() = runBlocking { exerciseColdEdit(false, false, false, false, foreignEdited = true) }
+    @Test fun foreignAnchorEditedReverse() = runBlocking { exerciseColdEdit(false, false, false, true, foreignEdited = true) }
+
+    @Test fun editedAnchorWithinSameOrigin() = runBlocking {
+        exerciseColdEdit(false, false, false, false, foreignEdited = true, key = "P", version = 3)
+    }
+    @Test fun editedAnchorWithinSameOriginReverse() = runBlocking {
+        exerciseColdEdit(false, false, false, true, foreignEdited = true, key = "P", version = 3)
+    }
+    @Test fun editedAnchorOtherVersion() = runBlocking {
+        exerciseColdEdit(false, false, false, true, foreignEdited = true, key = "P", version = 4)
+    }
+    @Test fun ambiguousOverwriteStopsBeforeAttachments() = runBlocking {
+        exerciseColdEdit(false, true, false, false, includeDocument = true)
+    }
+
+    private suspend fun exerciseColdEdit(
+        literalFirst: Boolean, editLiteral: Boolean, explicit: Boolean, reverse: Boolean,
+        foreignEdited: Boolean? = null, key: String = "Q", version: Int = 4,
+        includeDocument: Boolean = false
+    ) {
+        val title = "Demo 世界书"
+        val numbered = "$title (2)"
+        val foreign = if (foreignEdited == null) emptyList() else listOf(book("q", "$title (3)", "Z", key, version))
+        val old = listOf(
+            book("u", if (literalFirst) numbered else title, "X", "P", 3),
+            book("v", if (literalFirst) title else numbered, "Y", "P", 3)
+        ) + foreign
+        val storedOrder = if (literalFirst) old.indices.reversed().toList() else old.indices.toList()
+        for (i in storedOrder) books.save(old[i])
+        cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1,
+            worldBookIds = storedOrder.map { old[it].id }))
+        val edited = if (foreignEdited != null) 2 else if (editLiteral) 1 else 0
+        val local = old[edited]
+        val changed = local.copy(entries = listOf(local.entries.single().copy(
+            content = if (foreignEdited != null) "Z*" else "Local " + local.entries.single().content)))
+        val editor = WorldBookRepository(JsonFileStorage(app))
+        val previouslyStored = editor.getById(local.id, requireReadable = true)!!
+        assertEquals(local.copy(updatedAt = previouslyStored.updatedAt), previouslyStored)
+        if (foreignEdited != false) editor.save(changed)
+        val seed = old.toMutableList().apply { if (foreignEdited != false) set(edited, changed) }
+        val before = JsonFileStorage(app)
+        val prior = CharacterRepository(before).getById("old", requireReadable = true)!!
+        assertEquals(storedOrder.map { seed[it].id }, prior.worldBookIds)
+        val original = WorldBookRepository(before)
+        assertEquals(old.size, original.getAll().size)
+        val expected = seed.map { wanted ->
+            val saved = original.getById(wanted.id, requireReadable = true)!!
+            assertEquals(wanted.copy(updatedAt = saved.updatedAt), saved)
+            saved
+        }
+        val bytes = old.associate { it.id to record("world_books", it.id).readBytes() }
+        val cardBefore = record("character_cards", "old").readBytes()
+        val input = listOf(
+            book(if (explicit && !editLiteral) "u" else "a", "", "X", "P", 3),
+            book(if (explicit && editLiteral) "v" else "b", title, "Y", "P", 3)
+        ) + foreign
+        val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
+        val first = if (reverse) storedOrder.reversed() else storedOrder
+        // These legacy collisions cannot preserve the previously bound pair
+        // by title alone. The card, files and active prompt must survive both orders.
+        val ambiguous = foreignEdited == null && !explicit && (!editLiteral || !literalFirst)
+        val docs = if (includeDocument) listOf(PackagedDocument("note.txt", "txt", "demo")) else emptyList()
+        val docRoot = File(app.filesDir, "documents")
+        if (includeDocument) assertFalse(docRoot.exists())
+        for ((round, order) in listOf(first, first.reversed()).withIndex()) {
+            val (id, result) = try {
+                load(order.map { input[it] }, previous = "old", parent = null, documents = docs)
+            } catch (conflict: WorldBookBindingConflict) {
+                if (!ambiguous) throw conflict
+                assertTrue(conflict.message.orEmpty().contains("未覆盖"))
+                assertArrayEquals(cardBefore, record("character_cards", "old").readBytes())
+                bytes.forEach { (id, data) -> assertArrayEquals(data, record("world_books", id).readBytes()) }
+                if (includeDocument) assertFalse(docRoot.exists())
+                val disk = JsonFileStorage(app)
+                val unchanged = CharacterRepository(disk).getById("old", requireReadable = true)!!
+                assertEquals(prior, unchanged)
+                val stored = WorldBookRepository(disk)
+                assertEquals(old.size, stored.getAll().size)
+                val stillBound = unchanged.worldBookIds.map { stored.getById(it, requireReadable = true)!! }
+                val retained = storedOrder.map { expected[it] }
+                assertEquals(retained, stillBound)
+                val active = engine.evaluateAll(stillBound, emptyList())
+                assertEquals(unchanged.worldBookIds, active.map { it.sourceBookId })
+                assertEquals(retained.map { it.entries.single().id }, active.map { it.entry.id })
+                assertEquals(retained.joinToString("\n\n") { it.entries.single().content },
+                    engine.buildWorldBookPrompt(active, "Demo", "Test"))
+                continue
+            }
+            assertFalse("Ambiguous overwrite unexpectedly succeeded", ambiguous)
+            val current = JsonFileStorage(app)
+            val active = engine.evaluateAll(result, emptyList())
+            val prompt = engine.buildWorldBookPrompt(active, "Demo", "Test")
+            val planned = order.map { expected[it] }
+            val actualIds = result.map { it.id }
+            val total = WorldBookRepository(current).getAll().size
+            val cold = CharacterRepository(current).getById("old", requireReadable = true)!!
+            val kept = bytes.all { (key, data) -> record("world_books", key).readBytes().contentEquals(data) }
+            val expectedIds = planned.map { it.id }
+            assertEquals("old", id)
+            assertTrue("Original book bytes", kept)
+            assertEquals("Bindings round $round", expectedIds, actualIds)
+            assertEquals(expectedIds, cold.worldBookIds)
+            assertEquals(old.size, total)
+            assertEquals(planned, result)
+            assertEquals(expectedIds, active.map { it.sourceBookId })
+            assertEquals(planned.map { it.entries.single().id }, active.map { it.entry.id })
+            assertEquals(planned.joinToString("\n\n") { it.entries.single().content }, prompt)
+        }
     }
 
     @Test fun replayBlankFirst() = runBlocking { checkTitleReplay() }

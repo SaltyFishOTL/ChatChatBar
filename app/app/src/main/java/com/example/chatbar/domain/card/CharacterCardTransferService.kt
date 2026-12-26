@@ -241,16 +241,6 @@ class CharacterCardTransferService(
         val now = System.currentTimeMillis()
         val createdFiles = mutableListOf<File>()
         try {
-            val imagePathMap = materializeImages(packageData.images, now, createdFiles)
-            val docsDir = File(app.filesDir, "documents").also(File::mkdirs)
-            val documents = packageData.documents.map { packaged ->
-                val docId = UUID.randomUUID().toString()
-                val safeName = safeFileName(packaged.fileName)
-                val file = File(docsDir, "card_${now}_${docId}_$safeName")
-                createdFiles += file
-                file.writeText(packaged.content)
-                DocumentInfo.create(packaged.fileName, file.absolutePath, packaged.fileType).copy(id = docId, addedAt = now)
-            }
             val card = packageData.card
             val existingWorldBooks = worldBookRepository.getAll()
             val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
@@ -272,6 +262,17 @@ class CharacterCardTransferService(
                 requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion,
                 fallbackName, previousBookIds, priorPresetBindings
             )
+            // Reject unsafe replacements before creating any attachment or book.
+            val imagePathMap = materializeImages(packageData.images, now, createdFiles)
+            val docsDir = File(app.filesDir, "documents").also(File::mkdirs)
+            val documents = packageData.documents.map { packaged ->
+                val docId = UUID.randomUUID().toString()
+                val safeName = safeFileName(packaged.fileName)
+                val file = File(docsDir, "card_${now}_${docId}_$safeName")
+                createdFiles += file
+                file.writeText(packaged.content)
+                DocumentInfo.create(packaged.fileName, file.absolutePath, packaged.fileType).copy(id = docId, addedAt = now)
+            }
             val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
                 reusedWorldBooks[index] ?: createImportedWorldBook(
                     source = source,

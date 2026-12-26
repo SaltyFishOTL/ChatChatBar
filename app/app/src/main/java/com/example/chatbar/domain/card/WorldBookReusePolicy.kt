@@ -2,6 +2,10 @@ package com.example.chatbar.domain.card
 
 import com.example.chatbar.data.local.entity.WorldBook
 
+internal class WorldBookBindingConflict : IllegalStateException(
+    "无法确认同名世界书的原绑定。未覆盖角色卡，请核对绑定或选择创建新卡。"
+)
+
 object WorldBookReusePolicy {
     // Only catalog supplements are unique by source. Explicit books are
     // compared by payload later, alongside any legacy inline declaration.
@@ -77,33 +81,57 @@ object WorldBookReusePolicy {
 
     internal data class Bindings(val defaultName: String, val ids: Set<String>)
 
-    // A previous import could give the default title to an unnamed book
-    // before encountering the literal title. Prove the entire collision
-    // group from one card before treating any display name as an edit.
+    // Only rows which compete for a generated title in the same effective
+    // source and version may invalidate one another's replay.
+    private data class Collision(val rows: List<Int>, val bound: List<WorldBook>)
+
+    private fun WorldBook.origin() = declaredKey()?.let { it to sourcePresetVersion }
+
+    private fun fits(title: String, name: String) =
+        NamePolicy.isSame(title, name) || isCopyName(title, name)
+
+    private fun collisions(
+        rows: List<WorldBook>, stored: List<WorldBook>, card: Bindings, anchors: Array<WorldBook?>
+    ): List<Collision> {
+        val family = rows.indices.filter { rows[it].name.isBlank() || fits(card.defaultName, rows[it].name) }
+        return family.groupBy { rows[it].origin() }.mapNotNull { (origin, indices) ->
+            if (indices.none { rows[it].name.isBlank() } || indices.none { rows[it].name.isNotBlank() }) {
+                return@mapNotNull null
+            }
+            val titles = indices.map { rows[it].name.ifBlank { card.defaultName } }
+            val fixed = indices.mapNotNull { anchors[it]?.id }.toSet()
+            val bound = stored.filter { book ->
+                book.id in card.ids && book.origin() == origin &&
+                    (book.id in fixed || titles.any { fits(it, book.name) })
+            }
+            Collision(indices, bound)
+        }
+    }
+
+    // An explicit binding already proves its identity even after an edit.
+    // Other rows must still be unique in both original sets, not just among
+    // the leftovers after removing anchors.
     private fun replayGroup(
-        rows: List<WorldBook>, stored: List<WorldBook>, card: Bindings
+        rows: List<WorldBook>, group: Collision, defaultName: String, anchors: Array<WorldBook?>
     ): Map<Int, WorldBook>? {
-        fun fits(title: String, name: String) =
-            NamePolicy.isSame(title, name) || isCopyName(title, name)
-
-        val group = rows.indices.filter { rows[it].name.isBlank() || fits(card.defaultName, rows[it].name) }
-        if (group.none { rows[it].name.isNotBlank() }) return null
-        val titles = group.associateWith { rows[it].name.ifBlank { card.defaultName } }
-        val bound = stored.filter { book -> book.id in card.ids && titles.values.any { fits(it, book.name) } }
-        if (bound.size != group.size) return null
-
-        // Include the effective source/version and all non-generated entry
-        // fields. Never reduce either side by earlier allocations to break ties.
-        val byPayload = bound.groupBy { it.namePayload() }
+        if (group.bound.size != group.rows.size) return null
+        val byPayload = group.bound.groupBy { it.namePayload() }
         val declarations = rows.groupingBy { it.namePayload() }.eachCount()
         val result = mutableMapOf<Int, WorldBook>()
-        for ((index, title) in titles) {
+        for (index in group.rows) {
+            val anchor = anchors[index]
+            if (anchor != null) {
+                if (group.bound.none { it.id == anchor.id }) return null
+                result[index] = anchor
+                continue
+            }
             val payload = rows[index].namePayload()
             if (declarations[payload] != 1) return null
             val match = byPayload[payload]?.singleOrNull() ?: return null
-            if (!fits(title, match.name)) return null
+            if (!fits(rows[index].name.ifBlank { defaultName }, match.name)) return null
             result[index] = match
         }
+        if (result.values.distinctBy { it.id }.size != result.size) return null
         return result
     }
 
@@ -153,24 +181,26 @@ object WorldBookReusePolicy {
         }
 
         val priorPresetBookIds = priorPresetBindings.flatMapTo(mutableSetOf()) { it.ids }
-        if (sources.any { it.name.isBlank() } && sources.any { it.name.isNotBlank() }) {
-            val cards = if (previousBookIds.isNotEmpty()) listOf(Bindings(fallbackName, previousBookIds))
-                else priorPresetBindings
-            // Several prior cards may corroborate the same assignment. Never
-            // stitch together partial matches from unrelated cards.
-            val plan = cards.distinct().mapNotNull { replayGroup(effective, original, it) }
-                .distinct().singleOrNull()
-            if (plan != null) {
-                val compatible = plan.all { (i, book) ->
-                    when {
-                        selected[i] != null -> selected[i]?.id == book.id
-                        proposed[i] != null -> false
-                        else -> book.id !in taken
+        val anchors = selected.copyOf()
+        val cards = when {
+            sources.none { it.name.isBlank() } || sources.none { it.name.isNotBlank() } -> emptyList()
+            previousBookIds.isNotEmpty() -> listOf(Bindings(fallbackName, previousBookIds))
+            else -> priorPresetBindings.distinct()
+        }
+        val priorGroups = cards.associateWith { collisions(effective, original, it, anchors) }
+        // Plan each source independently, but never piece together a collision
+        // group from different cards. An unresolved strong claim stays reserved.
+        val plans = priorGroups.flatMap { (card, groups) ->
+            groups.mapNotNull { group ->
+                replayGroup(effective, group, card.defaultName, anchors)?.takeIf { plan ->
+                    plan.all { (i, book) ->
+                        anchors[i]?.id == book.id || (proposed[i] == null && book.id !in taken)
                     }
                 }
-                if (compatible) reserve { plan[it] }
             }
         }
+        val replay = plans.groupBy { it.keys }.values.mapNotNull { it.distinct().singleOrNull() }
+        reserve { index -> replay.singleOrNull { index in it }?.get(index) }
 
         // Titles live in a source/version group. A suffix is competing evidence
         // only if that sibling could have produced this row at materialization.
@@ -276,6 +306,17 @@ object WorldBookReusePolicy {
                     it.id in previousBookIds && it.id !in assigned && it.namePayload() == payload &&
                         (NamePolicy.isSame(it.name, fallbackName) || isCopyName(fallbackName, it.name))
                 }
+            }
+        }
+        // On overwrite, never silently drop a previously bound member of a
+        // colliding family to make room for an unproven replacement. An
+        // explicit replacement or a smaller package can intentionally remove it.
+        if (previousBookIds.isNotEmpty()) {
+            for (group in priorGroups.values.flatten()) {
+                if (group.bound.size < 2 || group.rows.size < group.bound.size ||
+                    group.rows.all { anchors[it] != null }) continue
+                val kept = group.rows.mapNotNullTo(mutableSetOf()) { selected[it]?.id }
+                if (group.bound.any { it.id !in kept }) throw WorldBookBindingConflict()
             }
         }
         return selected.toList()
