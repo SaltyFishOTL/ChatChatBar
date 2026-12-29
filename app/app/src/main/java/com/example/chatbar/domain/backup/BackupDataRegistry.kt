@@ -128,6 +128,11 @@ object BackupDataRegistry {
         if (candidates.isEmpty()) return
         for (file in entityFiles(directory, types)) {
             checkActive()
+            val type = if (file.parentFile?.name == "entities") file.nameWithoutExtension
+                else requireNotNull(file.parentFile).name
+            MediaOwnerSchemaCheck.validate(
+                file, requireNotNull(entitySerializers[type]), editorDraft = type == "edit_drafts", checkActive = checkActive
+            )
             file.strictUtf8Reader().use { reader ->
                 BackupJsonStream(reader, BackupMergeCatalog.discardWriter, editorDraft = file.parentFile?.name == "edit_drafts", checkActive = checkActive) { path, _ ->
                     canonicalLocalMediaPath(directory, path)?.let(candidates::remove)

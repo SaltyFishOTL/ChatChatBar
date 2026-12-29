@@ -27,7 +27,8 @@ class VoiceAnchorPolicyTest {
         val segments = VoiceAnchorPolicy.eligibleSegments(
             """
             <n="林雾"/>［**第一句**］（轻声）
-            「*第二段内心*」
+            「旁白中的引用」
+            <n="林雾"/>「*第二段内心*」
             """.trimIndent()
         )
 

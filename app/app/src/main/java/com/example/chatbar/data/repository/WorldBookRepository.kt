@@ -3,8 +3,8 @@ package com.example.chatbar.data.repository
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.WorldBook
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class WorldBookRepository(private val storage: JsonFileStorage) {
 
@@ -12,25 +12,35 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
         private const val ENTITY_TYPE = "world_books"
     }
 
-    private val _worldBooks = MutableStateFlow<List<WorldBook>>(emptyList())
-    val worldBooks: Flow<List<WorldBook>> = _worldBooks.asStateFlow()
+    private val projection = PublishedEntityCache<WorldBook>(compareBy { it.name }) { it.id }
+    val worldBooks: Flow<List<WorldBook>> = projection.values
+    val refreshWarning: Flow<String?> = projection.refreshWarning
 
-    private var initialized = false
+    private val initializationMutex = Mutex()
+    @Volatile private var initialized = false
 
     suspend fun initialize() {
         if (initialized) return
-        refreshCache()
-        initialized = true
+        initializationMutex.withLock {
+            if (initialized) return
+            refreshCache()
+            initialized = true
+        }
     }
 
     private suspend fun refreshCache() {
-        _worldBooks.value = storage.loadAll(ENTITY_TYPE, WorldBook.serializer())
-            .sortedBy { it.name }
+        projection.reload { requireComplete -> storage.loadAll(ENTITY_TYPE, WorldBook.serializer(), requireComplete = requireComplete) }
+    }
+
+    private suspend fun refreshAfterCommit() {
+        projection.reloadAfterCommit("世界书变更已保存，但列表刷新失败") { requireComplete ->
+            storage.loadAll(ENTITY_TYPE, WorldBook.serializer(), requireComplete = requireComplete)
+        }
     }
 
     suspend fun getAll(): List<WorldBook> {
         initialize()
-        return _worldBooks.value
+        return projection.current
     }
 
     suspend fun getById(id: String, requireReadable: Boolean = false): WorldBook? {
@@ -38,12 +48,12 @@ class WorldBookRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun save(book: WorldBook) {
-        storage.saveEntity(ENTITY_TYPE, book.id, book.copy(updatedAt = System.currentTimeMillis()), WorldBook.serializer())
-        refreshCache()
+        storage.saveEntityWithPublication(ENTITY_TYPE, book.id, book.copy(updatedAt = System.currentTimeMillis()), WorldBook.serializer(), projection::published)
+        refreshAfterCommit()
     }
 
     suspend fun delete(id: String) {
-        storage.deleteEntity<WorldBook>(ENTITY_TYPE, id)
-        refreshCache()
+        storage.deleteEntityWithPublication<WorldBook>(ENTITY_TYPE, id, requireSuccess = true, onRemoved = { projection.removed(id) })
+        refreshAfterCommit()
     }
 }
