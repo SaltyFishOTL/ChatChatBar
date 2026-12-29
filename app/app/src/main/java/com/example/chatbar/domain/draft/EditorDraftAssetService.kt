@@ -119,6 +119,18 @@ class EditorDraftAssetService(
         return root
     }
 
+    // Use the registry for format validation only. Keep the visible absolute spelling
+    // so deletionPath can still compare it with the canonical target before freezing.
+    internal fun declaredCardFilePath(reference: String): String? {
+        val files = context.filesDir
+        BackupDataRegistry.canonicalLocalMediaPath(files, reference) ?: return null
+        return when {
+            reference.startsWith("file:") -> File(java.net.URI(reference)).absolutePath
+            File(reference).isAbsolute -> reference
+            else -> File(files, reference).absolutePath
+        }
+    }
+
     private fun deletionPath(value: String, root: Path): Path? {
         val original = File(value)
         val visible = original.absoluteFile.toPath().normalize()

@@ -104,9 +104,10 @@ class DeletionCoordinator(
         // after its original owner has disappeared or changed.
         val current = characterRepository.getById(task.ownerId, requireReadable = true) ?: return task
         if (task.ownerFingerprint != fingerprint(CharacterCard.serializer(), current)) return task
-        // Only a confirmed card's declared paths gain URI/root-relative resolution.
-        // The draft service's raw files parameter remains absolute-path only.
-        val paths = task.filePaths.mapNotNull(storage::canonicalMediaPath).toSet()
+        // Only references still declared by this exact card can authorize retirement.
+        val declared = current.assetPaths().toSet()
+        val paths = task.filePaths.filter { it in declared }
+            .mapNotNull(draftAssets::declaredCardFilePath).toSet()
         return task.copy(draftRetirementId = draftAssets.prepareRetirement(
             // This parent task must remain pending on a physical cleanup failure.
             files = paths, requireFileDeletion = true, originKey = retirementOrigin(task)))
