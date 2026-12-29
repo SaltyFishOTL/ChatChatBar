@@ -101,14 +101,46 @@ class FunctionalAlignmentPolicyTest {
         requireNotNull(owner.parentFile).mkdirs()
         requireNotNull(conversation.parentFile).mkdirs()
         requireNotNull(archive.parentFile).mkdirs()
-        owner.writeText("""{"avatar":"images/avatar.png","characters":[{"appearanceImage":"images/person.png"}],"customDocuments":[{"filePath":"documents/reference.txt"}]}""")
-        conversation.writeText("""{"chatBackground":"images/conversation.png"}""")
-        archive.writeText("""{"chatBackground":"images/archive.png"}""")
+        val otherCard = card.copy(id = "other", avatar = "images/avatar.png",
+            characters = listOf(first.copy(appearanceImage = "images/person.png")),
+            customDocuments = listOf(DocumentInfo("reference", "reference.txt", "documents/reference.txt", "txt", 1)))
+        val otherSession = session.copy(id = "current", characterCardId = "other", chatBackground = "images/conversation.png")
+        val oldArchive = SaveSlot(id = "old", sessionId = "current", name = "Synthetic", createdAt = 1,
+            chatBackground = "images/archive.png")
+        owner.writeText(json.encodeToString(CharacterCard.serializer(), otherCard))
+        conversation.writeText(json.encodeToString(ChatSession.serializer(), otherSession))
+        archive.writeText(json.encodeToString(SaveSlot.serializer(), oldArchive))
+        assertEquals(otherCard, json.decodeFromString(CharacterCard.serializer(), owner.readText()))
+        assertEquals(otherSession, json.decodeFromString(ChatSession.serializer(), conversation.readText()))
+        assertEquals(oldArchive, json.decodeFromString(SaveSlot.serializer(), archive.readText()))
+        val originalOwners = listOf(owner, conversation, archive).associateWith { it.readBytes() }
         val unreferenced = root.resolve("images/unused.png").canonicalPath
         val candidates = listOf("images/avatar.png", "images/person.png", "documents/reference.txt",
             "images/conversation.png", "images/archive.png").map { root.resolve(it).canonicalPath }.toMutableSet()
         candidates.add(unreferenced)
         BackupDataRegistry.retainReferencedMedia(root, candidates, setOf("character_cards", "chat_sessions", "save_slots"))
         assertEquals(setOf(unreferenced), candidates)
+        originalOwners.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
+    }
+
+    @Test fun mediaCleanupRejectsUnreadableOwnerBeforeChangingCandidates() {
+        val root = temp.newFolder()
+        val owner = root.resolve("entities/character_cards/other.json")
+        requireNotNull(owner.parentFile).mkdirs()
+        // Retain the old minimal scanner fixture as an explicitly unreadable owner.
+        owner.writeText("""{"avatar":"images/avatar.png","characters":[{"appearanceImage":"images/person.png"}],"customDocuments":[{"filePath":"documents/reference.txt"}]}""")
+        val bytes = owner.readBytes()
+        assertThrows(kotlinx.serialization.SerializationException::class.java) {
+            json.decodeFromString(CharacterCard.serializer(), owner.readText())
+        }
+        val candidates = setOf("images/avatar.png", "images/person.png", "images/unused.png")
+            .map { root.resolve(it).canonicalPath }.toMutableSet()
+        val before = candidates.toSet()
+        assertThrows(java.io.IOException::class.java) {
+            BackupDataRegistry.retainReferencedMedia(root, candidates, setOf("character_cards"))
+        }
+        assertEquals(before, candidates)
+        assertArrayEquals(bytes, owner.readBytes())
+        assertFalse(root.walkTopDown().any { it.name.startsWith(".media-owner-") })
     }
 }

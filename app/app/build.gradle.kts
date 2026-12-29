@@ -23,7 +23,7 @@ if (isolatedAndroidTest) {
 android {
     namespace = "com.example.chatbar"
     compileSdk = 36
-    val baseVersionCode = 99
+    val baseVersionCode = 100
     val releaseKeystorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH")
     val releaseKeystorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD")
     val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS")
@@ -53,7 +53,7 @@ android {
             ?: baseVersionCode
         versionName = providers.gradleProperty("CHATBAR_VERSION_NAME")
             .orElse(providers.environmentVariable("CHATBAR_VERSION_NAME"))
-            .orElse("1.4.20")
+            .orElse("1.4.21")
             .get()
         fun configValue(name: String, defaultValue: String = ""): String =
             providers.gradleProperty(name)
@@ -126,6 +126,19 @@ android {
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
+// CI prefetches and verifies the precise Robolectric framework JARs. Keep local
+// developer builds unchanged when this directory is not supplied.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    providers.environmentVariable("CHATBAR_ROBOLECTRIC_SDK_DIR").orNull?.let { sdkDir ->
+        systemProperty("robolectric.dependency.dir", sdkDir)
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.usePreinstrumentedJars", "true")
+        inputs.dir(sdkDir).withPropertyName("robolectricInstrumentedSdks")
+            .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+        testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }
 

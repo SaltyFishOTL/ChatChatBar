@@ -11,7 +11,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object NovelAiHistoryRoute : NavKey
 @Serializable data object NovelAiDesignRoute : NavKey
 @Serializable data object NovelAiDesignHistoryRoute : NavKey
-@Serializable data class ChatRoute(val sessionId: String) : NavKey
+@Serializable data class ChatRoute(val sessionId: String, val messageId: String? = null) : NavKey
 @Serializable data class CharacterEditRoute(val characterId: String? = null, val draftId: String = "") : NavKey
 @Serializable data class FormatCardEditRoute(val formatCardId: String? = null, val draftId: String = "") : NavKey
 @Serializable data class WorldBookEditRoute(val worldBookId: String? = null, val draftId: String = "") : NavKey

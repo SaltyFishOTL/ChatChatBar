@@ -37,11 +37,21 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Restore verified Robolectric SDK cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/robolectric-sdks
+          key: robolectric-sdks-v1-${{ runner.os }}-${{ hashFiles('.github/scripts/prefetch-robolectric-sdks.sh') }}
+
+      - name: Prefetch and verify Robolectric SDKs
+        run: bash ../.github/scripts/prefetch-robolectric-sdks.sh "$RUNNER_TEMP/robolectric-sdks"
+
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
       - name: Test and package debug APK
         env:
+          CHATBAR_ROBOLECTRIC_SDK_DIR: ${{ runner.temp }}/robolectric-sdks
           CHATBAR_SUPABASE_URL: ${{ secrets.CHATBAR_SUPABASE_URL || 'https://rrlxofrrgfnhjfyrqvry.supabase.co' }}
           CHATBAR_SUPABASE_ANON_KEY: ${{ secrets.CHATBAR_SUPABASE_ANON_KEY || 'sb_publishable_J56aQ_JJLnank-dv1olMdg_d87xNQjD' }}
         run: ./gradlew test compileDebugAndroidTestKotlin assembleDebug --no-daemon --stacktrace
@@ -59,4 +69,5 @@ jobs:
           name: test-reports
           path: |
             app/app/build/reports/tests/
+            app/app/build/test-results/
             app/app/build/reports/problems/
