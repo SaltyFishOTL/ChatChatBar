@@ -141,6 +141,20 @@ class EditorDraftAssetService(private val context: Context) {
 
     fun ownedAssetPaths(card: CharacterCard): List<String> = card.assetPaths()
 
+    // This check can veto automatic cleanup, never authorize deletion of an alias.
+    internal fun mayReferenceDraftAssets(card: CharacterCard): Boolean = try {
+        val files = context.filesDir
+        val root = File(files, "draft_assets").canonicalFile.toPath()
+        ownedAssetPaths(card).any { raw ->
+            val resolved = BackupDataRegistry.canonicalLocalMediaPath(files, raw)
+            File(resolved ?: raw).canonicalFile.toPath().startsWith(root)
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        true // Uncertain references must leave the saved draft available for recovery.
+    }
+
     private suspend fun copyUriToDraft(draftSessionId: String, uri: Uri, fileName: String): String =
         withContext(Dispatchers.IO) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {

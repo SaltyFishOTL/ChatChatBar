@@ -106,4 +106,45 @@ class R09CharacterAliasSaveHostTest {
     @Test fun fileUriDraftImageSurvivesActualFormalSaveAndCleanup()=checkFormalSave("uri")
     @Test fun rootRelativeDraftImageSurvivesActualFormalSaveAndCleanup()=checkFormalSave("relative")
     @Test fun absoluteDraftImageKeepsActualFormalSaveAndCleanupWorking()=checkFormalSave("absolute")
+
+    private fun checkOpenOnly(mode: String) {
+        val session = "open-only-$mode"
+        val source = app.editorDraftAssetService.newDraftFile(session, "image one.png")
+        val original = byteArrayOf(11, 12, 13)
+        source.writeBytes(original)
+        val path = when (mode) {
+            "uri" -> source.toURI().toASCIIString()
+            "relative" -> source.relativeTo(app.filesDir).invariantSeparatorsPath
+            "malformed" -> "file:%ZZ"
+            "unrelated" -> null
+            else -> source.absolutePath
+        }
+        val formal = CharacterCard(id = session, name = session, greeting = "Hello",
+            avatar = path, createdAt = 1, updatedAt = 1)
+        val draft = runBlocking {
+            app.characterRepository.save(formal)
+            val saved = checkNotNull(app.characterRepository.getById(formal.id))
+            app.editorDraftRepository.save(app.editorDraftRepository.characterDraft(
+                formal.id, session, saved, saved, listOf(source.absolutePath), emptyList(), emptyList()))
+        }
+        val vm = CharacterEditViewModel(formal.id, session).also { models.add(it) }
+        drive { vm.draftReady }
+        val remaining = runBlocking { app.editorDraftRepository.getById(draft.id) }
+        val cold = runBlocking { CharacterRepository(JsonFileStorage(app)).getById(formal.id) }
+        assertEquals(path, checkNotNull(cold).avatar)
+        if (mode == "unrelated") {
+            assertNull(vm.restoreDraft)
+            assertNull(remaining)
+            assertFalse(source.exists())
+        } else {
+            assertEquals(draft.id, vm.restoreDraft?.id)
+            assertEquals(draft.id, remaining?.id)
+            assertArrayEquals(original, source.readBytes())
+        }
+    }
+    @Test fun openOnlyUri() = checkOpenOnly("uri")
+    @Test fun openOnlyRelative() = checkOpenOnly("relative")
+    @Test fun openOnlyAbsolute() = checkOpenOnly("absolute")
+    @Test fun openOnlyInvalidUriRetainsDraft() = checkOpenOnly("malformed")
+    @Test fun openOnlyUnrelatedStillCleansUp() = checkOpenOnly("unrelated")
 }
