@@ -139,7 +139,14 @@ class BackupDeclaredIdentityEntryHostTest {
     @Test fun packagedBindingsFollowTheExistingCardWhenUpdatedByName() = packagedPlayerReferences(AppBackupRestoreMode.UPDATE_EXISTING)
     @Test fun packagedCsvReferencesStillFollowTheirActualMessages() = packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES, true)
 
-    private fun packagedPlayerReferences(mode: AppBackupRestoreMode, csv: Boolean = false, extension: JsonObject? = null) = runBlocking {
+    @Test fun messagePackageRefExtensionSurvivesArchiveCopy() =
+        packagedPlayerReferences(AppBackupRestoreMode.ADD_COPIES, messagePackageRef = buildJsonObject {
+            put("fileName", "original")
+            put("byteLength", 123)
+        })
+
+    private fun packagedPlayerReferences(mode: AppBackupRestoreMode, csv: Boolean = false,
+        extension: JsonObject? = null, messagePackageRef: JsonObject? = null) = runBlocking {
         val source = temporary.newFolder(); val local = temporary.newFolder(); card(source); session(source)
         if (mode == AppBackupRestoreMode.UPDATE_EXISTING) {
             write(local, "entities/character_cards/local-card.json", backupJson.encodeToString(CharacterCard("local-card", "Synthetic",
@@ -156,7 +163,10 @@ class BackupDeclaredIdentityEntryHostTest {
         ZipOutputStream(packageFile.outputStream()).use { zip ->
             fun put(name: String, text: String) { zip.putNextEntry(ZipEntry(name)); zip.write(text.toByteArray()); zip.closeEntry() }
             put("manifest.json", backupJson.encodeToString(slot))
-            put("messages.jsonl", (if (extension == null) backupJson.encodeToString(message) else JsonObject(backupJson.encodeToJsonElement(message).jsonObject + ("future" to extension)).toString()) + "\n" +
+            val row = backupJson.encodeToJsonElement(message).jsonObject.toMutableMap()
+            if (extension != null) row["future"] = extension
+            if (messagePackageRef != null) row["packageRef"] = messagePackageRef
+            put("messages.jsonl", JsonObject(row).toString() + "\n" +
                 if (csv) backupJson.encodeToString(message.copy(id = "second", content = "second body")) + "\n" else "")
             val chunk = VectorChunk("vector", ChunkSourceType.CHAT_MEMORY, "session", messageId = "message", content = "synthetic memory",
                 embedding = listOf(0.25f), metadata = mapOf("messageIds" to "message,second",
@@ -168,8 +178,22 @@ class BackupDeclaredIdentityEntryHostTest {
         restore(local, source, selectedSession(), mode)
         val card = known.decodeFromString<CharacterCard>(File(local, "entities/character_cards").listFiles()!!.single().readText())
         val header = known.decodeFromString<SaveSlot>(File(local, "entities/save_slots").listFiles()!!.single().readText())
-        val manifest = ZipFile(File(local, "save_slot_packages/" + header.packageRef!!.fileName)).use { zip ->
+        val ref = requireNotNull(header.packageRef)
+        val restoredPackage = File(local, "save_slot_packages/" + ref.fileName)
+        val manifest = ZipFile(restoredPackage).use { zip ->
+            if (messagePackageRef != null) {
+                val raw = zip.getInputStream(zip.getEntry("messages.jsonl")).bufferedReader().use { it.readText().trim() }
+                assertEquals(messagePackageRef, backupJson.parseToJsonElement(raw).jsonObject["packageRef"])
+            }
             known.decodeFromString<SaveSlot>(zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader().use { it.readText() })
+        }
+        if (messagePackageRef != null) {
+            assertNotEquals("slot.cbsave", ref.fileName)
+            assertEquals("${header.id}.cbsave", ref.fileName)
+            assertEquals(restoredPackage.length(), ref.byteLength)
+            val inner = requireNotNull(manifest.packageRef)
+            assertEquals(ref.fileName, inner.fileName)
+            assertEquals(0L, inner.byteLength)
         }
         val expected = PlayerCharacterReference(card.id, card.characters.single().id)
         assertEquals("header binding", expected, header.playerAvatar?.character)

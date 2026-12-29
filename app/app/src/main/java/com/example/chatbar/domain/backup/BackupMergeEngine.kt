@@ -523,8 +523,8 @@ internal class BackupMergeEngine(
                 mapKey = { value, fields -> identity.key(record, value, fields) },
                 replaceValueStream = { fields, output -> retained[fields.singleOrNull()]?.let { it(output); true } ?: false },
                 replaceValue = { fields -> modelFields[fields.singleOrNull()] ?: proof.replacement(fields) ?: when {
-                    fields == listOf("packageRef", "fileName") -> (packages[record.relative]?.first ?: record.text("__packageName"))?.let { backupJson.encodeToString(it) }
-                    fields == listOf("packageRef", "byteLength") -> packages[record.relative]?.second?.toString() ?: "0".takeIf { record.text("__packageName") != null }
+                    record.type == "save_slots" && fields == listOf("packageRef", "fileName") -> (packages[record.relative]?.first ?: record.text("__packageName"))?.let { backupJson.encodeToString(it) }
+                    record.type == "save_slots" && fields == listOf("packageRef", "byteLength") -> packages[record.relative]?.second?.toString() ?: "0".takeIf { record.text("__packageName") != null }
                     record.type == "chat_message_indexes" && fields == listOf("fileFingerprint") -> "0"
                     else -> null
                 } }, extraRootFields = modelFields, extraRootStreams = retained
@@ -610,12 +610,13 @@ internal class BackupMergeEngine(
                             else -> null
                         }
                         if (type == null) transfer(input, out) else {
+                            val manifest = entry.name == "manifest.json"
+                            val values = slot.values + ("sourceType" to listOf("CHAT_MEMORY"))
                             val record = slot.copy(type = type, file = source,
-                                relative = slot.relative + if (entry.name == "manifest.json") "!manifest.json" else "!${entry.name}",
-                                values = slot.values + ("sourceType" to listOf("CHAT_MEMORY")) + ("__packageName" to listOf(destination.name))).also {
-                                // The package manifest shares this save-slot's reference context.
-                                // JSONL entries have different DTOs and must not inherit that context.
-                                if (type == slot.type) it.structuralValues = slot.structuralValues
+                                relative = slot.relative + "!${entry.name}",
+                                values = if (manifest) values + ("__packageName" to listOf(destination.name)) else values).also {
+                                // JSONL entries must not inherit the save-slot manifest's reference context.
+                                if (manifest) it.structuralValues = slot.structuralValues
                             }
                             val reader = input.strictUtf8Reader()
                             val writer = OutputStreamWriter(out, Charsets.UTF_8)
