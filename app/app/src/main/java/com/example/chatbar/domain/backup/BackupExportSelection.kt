@@ -26,6 +26,19 @@ internal fun llmCredentialRedaction(relative: String, fields: List<String>): Str
     }
 }
 
+private val STUDIO_SETTINGS_RECORD_TYPES = setOf(
+    "novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint",
+    "novelai_design_conversations", "novelai_design_current"
+)
+private val STUDIO_DRAFT_SETTING_FIELDS = setOf("importedCharacterCardId", "followDefaultNovelAiImageModel", "aiDesignModelId")
+
+/** Shared ownership for catalog capture and selected-export projection. */
+private fun isStudioDraftField(type: String, fields: List<String>, field: String): Boolean = when (type) {
+    "novelai_studio_draft" -> fields == listOf(field)
+    "novelai_studio_history_undo" -> fields == listOf("draft", field)
+    else -> false
+}
+
 data class BackupSettingOption(val id: String, val label: String, val group: String, val fields: Set<String> = emptySet())
 
 /** Product choices; hidden compatibility flags travel with their owning settings. */
@@ -212,7 +225,7 @@ class BackupExportCatalog internal constructor(
                 ?: sourceSettings?.string("defaultFormatCardId"))
         }
         val archives = records.filter { it.type == "save_slots" && selection.sessions[it.string("sessionId")]?.archives == true }
-        val studio = if (selection.studioSettings) records.filter { it.type.startsWith("novelai_studio_") || it.type.startsWith("novelai_design_") } else emptyList()
+        val studio = if (selection.studioSettings) records.filter { it.type in STUDIO_SETTINGS_RECORD_TYPES } else emptyList()
         val drafts = records.filter { it.type == "edit_drafts" && ("editorDrafts" in selection.globalOptions || it.string("targetId") in selection.characterIds) }
         val dependencyRecords = cards + chats + archives + studio + drafts + if (selection.globalOptions.isNotEmpty()) settings else emptyList()
         fun dependencies(vararg fields: String): Set<String> = dependencyRecords.flatMap { record ->
@@ -252,8 +265,7 @@ class BackupExportCatalog internal constructor(
                 "edit_drafts" -> "editorDrafts" in selection.globalOptions || record.string("targetId") in selection.characterIds
                 "moment_posts", "moment_tasks" -> selection.moments
                 "novelai_generation_history", "novelai_history_fold_preferences" -> selection.studioHistory
-                "novelai_studio_draft", "novelai_studio_history_undo", "novelai_studio_guidance_checkpoint",
-                "novelai_design_conversations", "novelai_design_current" -> selection.studioSettings
+                in STUDIO_SETTINGS_RECORD_TYPES -> selection.studioSettings
                 "preset_import_state", "model_configuration_migration", "character_speaker_migration_state", "world_book_migration_state" -> true
                 "pending_deletions" -> false
                 else -> record.string("sessionId") in selection.sessions
@@ -284,11 +296,11 @@ class BackupExportCatalog internal constructor(
                     fields.size == 1 && fields.single() in setOf("images", "generatedImageMetadata") -> "[]"
                 record.type == "moment_posts" && !selection.momentsImages &&
                     fields.size == 1 && fields.single() in setOf("imagePath", "generatedImageMetadata", "imageVersions") -> if (fields.single() == "imageVersions") "[]" else "null"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "importedCharacterCardId" &&
+                isStudioDraftField(record.type, fields, "importedCharacterCardId") &&
                     record.strings(fields.joinToString(".")).any { it !in selection.characterIds } -> "null"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "followDefaultNovelAiImageModel" &&
+                isStudioDraftField(record.type, fields, "followDefaultNovelAiImageModel") &&
                     "novelAiImageModel" !in settingsFields -> "false"
-                record.type.startsWith("novelai_studio_") && fields.lastOrNull() == "aiDesignModelId" &&
+                isStudioDraftField(record.type, fields, "aiDesignModelId") &&
                     "defaultModelId" !in settingsFields && record.string(fields.joinToString(".")) == null ->
                     sourceSettings?.string("defaultModelId")?.let { backupJson.encodeToString(it) }
                 else -> null
@@ -333,7 +345,11 @@ class BackupExportCatalog internal constructor(
                 try {
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = captured,
-                            captureFieldAt = { path -> BackupIdentityShape.captureField(type, path) },
+                            captureFieldAt = { path ->
+                                BackupIdentityShape.captureField(type, path) &&
+                                    (type !in STUDIO_SETTINGS_RECORD_TYPES || path.lastOrNull() !in STUDIO_DRAFT_SETTING_FIELDS ||
+                                        isStudioDraftField(type, path, path.last()))
+                            },
                             editorDraft = relative.startsWith("entities/edit_drafts/"),
                             observeValue = { path -> explicitKey.takeIf { path == listOf("requiresExplicitApiKey") } },
                             observeField = { path, text ->

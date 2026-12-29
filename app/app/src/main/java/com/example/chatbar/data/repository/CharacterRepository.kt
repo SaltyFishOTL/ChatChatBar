@@ -2,9 +2,15 @@ package com.example.chatbar.data.repository
 
 import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.CharacterCard
+import com.example.chatbar.domain.card.CharacterSpeakerNamePolicy
+import com.example.chatbar.domain.card.CharacterSpeakerRawRepresentation
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 角色卡片仓库
@@ -15,27 +21,37 @@ class CharacterRepository(private val storage: JsonFileStorage) {
         private const val ENTITY_TYPE = "character_cards"
     }
 
-    private val _characters = MutableStateFlow<List<CharacterCard>>(emptyList())
-    val characters: Flow<List<CharacterCard>> = _characters.asStateFlow()
-    internal val cachedCharacters: List<CharacterCard> get() = _characters.value
+    private val projection = PublishedEntityCache<CharacterCard>(compareByDescending { it.updatedAt }) { it.id }
+    val characters: Flow<List<CharacterCard>> = projection.values
+    val refreshWarning: Flow<String?> = projection.refreshWarning
+    internal val cachedCharacters: List<CharacterCard> get() = projection.current
 
-    private var initialized = false
+    private val initializationMutex = Mutex()
+    @Volatile private var initialized = false
 
     /** 初始化 - 从磁盘加载全部角色卡 */
     suspend fun initialize() {
         if (initialized) return
-        refreshCache()
-        initialized = true
+        initializationMutex.withLock {
+            if (initialized) return
+            refreshCache()
+            initialized = true
+        }
     }
 
     private suspend fun refreshCache() {
-        _characters.value = storage.loadAll(ENTITY_TYPE, CharacterCard.serializer())
-            .sortedByDescending { it.updatedAt }
+        projection.reload { requireComplete -> storage.loadAll(ENTITY_TYPE, CharacterCard.serializer(), requireComplete = requireComplete) }
+    }
+
+    private suspend fun refreshAfterCommit() {
+        projection.reloadAfterCommit("角色卡变更已保存，但列表刷新失败") { requireComplete ->
+            storage.loadAll(ENTITY_TYPE, CharacterCard.serializer(), requireComplete = requireComplete)
+        }
     }
 
     suspend fun getAll(): List<CharacterCard> {
         initialize()
-        return _characters.value
+        return projection.current
     }
 
     suspend fun getById(id: String, requireReadable: Boolean = false): CharacterCard? {
@@ -43,8 +59,35 @@ class CharacterRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun save(card: CharacterCard) {
-        storage.saveEntity(ENTITY_TYPE, card.id, card, CharacterCard.serializer())
-        refreshCache()
+        storage.saveEntityWithPublication(ENTITY_TYPE, card.id, card, CharacterCard.serializer(), projection::published)
+        refreshAfterCommit()
+    }
+
+    /** Startup owns names only; never serialize an entire old card to normalize them. */
+    internal suspend fun normalizeSpeakerNamesForMigration(expected: CharacterCard): Boolean {
+        val normalized = CharacterSpeakerNamePolicy.normalizeUnique(expected.characters)
+        if (normalized == expected.characters) return false
+        val planned = expected.copy(characters = normalized)
+        val caller = currentCoroutineContext()
+        val changed = withContext(NonCancellable) {
+            storage.rewriteEntityIfUnchanged(ENTITY_TYPE, expected.id, expected, planned,
+                CharacterCard.serializer(), checkAdmission = { caller.ensureActive() },
+                onPublished = projection::published,
+                // Publish only the row observed under the storage lock. A skipped
+                // rewrite must not trigger a strict reread of unrelated cards.
+                onStale = { current ->
+                    if (current == null) projection.removed(expected.id)
+                    else {
+                        check(current.id == expected.id) { "角色卡记录归属不匹配" }
+                        projection.published(current)
+                    }
+                }) { input, output ->
+                CharacterSpeakerRawRepresentation.copy(input, output, expected, planned)
+            }
+        }
+        caller.ensureActive()
+        if (changed) refreshAfterCommit()
+        return changed
     }
 
     suspend fun update(card: CharacterCard) {
@@ -53,13 +96,11 @@ class CharacterRepository(private val storage: JsonFileStorage) {
     }
 
     suspend fun delete(id: String) {
-        storage.deleteEntity<CharacterCard>(ENTITY_TYPE, id, requireSuccess = true)
-        _characters.value = _characters.value.filterNot { it.id == id }
+        storage.deleteEntityWithPublication<CharacterCard>(ENTITY_TYPE, id, requireSuccess = true, onRemoved = { projection.removed(id) })
     }
 
     internal suspend fun deleteWhen(id: String, matches: (CharacterCard) -> Boolean): Boolean {
-        if (!storage.deleteEntityWhen(ENTITY_TYPE, id, CharacterCard.serializer(), matches)) return false
-        _characters.value = _characters.value.filterNot { it.id == id }
+        if (!storage.deleteEntityWhenWithPublication(ENTITY_TYPE, id, CharacterCard.serializer(), matches) { projection.removed(id) }) return false
         return true
     }
 

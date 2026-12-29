@@ -23,6 +23,10 @@ import java.io.File
 import java.io.InputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.io.Reader
+import java.io.Writer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -300,6 +304,7 @@ class JsonFileStorage(private val context: Context) {
         action: suspend (T) -> Unit
     ) {
         for (id in listEntityIdsUncached(entityType)) {
+            currentCoroutineContext().ensureActive()
             val record = try {
                 loadEntity(entityType, id, serializer, requireReadable = true)
             } catch (error: IOException) {
@@ -329,7 +334,18 @@ class JsonFileStorage(private val context: Context) {
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun <T : Any> writeJsonFile(file: File, entity: T, serializer: KSerializer<T>) {
+    private fun <T : Any> writeJsonFile(
+        file: File, entity: T, serializer: KSerializer<T>,
+        checkActive: () -> Unit = {}, onPublished: ((T) -> Unit)? = null
+    ) = writeJsonFileAtomically(
+        file, write = { json.encodeToStream(serializer, entity, it) },
+        checkActive = checkActive, publish = { onPublished?.invoke(entity) }
+    )
+
+    private fun writeJsonFileAtomically(
+        file: File, write: (OutputStream) -> Unit, validate: (File) -> Unit = {},
+        checkActive: () -> Unit = {}, publish: () -> Unit = {}
+    ) {
         // Android's backup rules exclude the settings file and its interrupted writes.
         val stagingDir = if (file.name == "app_settings.json" && file.parentFile?.name == ENTITIES_DIR) {
             File(file.parentFile, ".app-settings-staging").also { it.mkdirs() }
@@ -337,9 +353,12 @@ class JsonFileStorage(private val context: Context) {
         val tempFile = File(stagingDir, ".${file.name}.${UUID.randomUUID()}.tmp")
         try {
             tempFile.outputStream().buffered().use { output ->
-                json.encodeToStream(serializer, entity, output)
+                write(output)
             }
+            validate(tempFile)
+            checkActive()
             SaveSlotRestoreJournal.captureEntityChange(file)
+            checkActive()
             try {
                 Files.move(
                     tempFile.toPath(),
@@ -350,13 +369,17 @@ class JsonFileStorage(private val context: Context) {
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(tempFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
+            // Commit the repository view before storage observers can cancel this job.
+            publish()
         } finally {
             tempFile.delete()
         }
     }
 
-    private fun deleteFile(file: File, requireSuccess: Boolean = false): Boolean {
+    private fun deleteFile(file: File, requireSuccess: Boolean = false, checkActive: () -> Unit = {}): Boolean {
+        checkActive()
         SaveSlotRestoreJournal.captureEntityChange(file)
+        checkActive()
         return if (requireSuccess || SaveSlotRestoreJournal.recording) Files.deleteIfExists(file.toPath()) else file.delete()
     }
 
@@ -372,18 +395,90 @@ class JsonFileStorage(private val context: Context) {
      */
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun <T : Any> saveEntity(
-        entityType: String,
-        id: String,
-        entity: T,
-        serializer: KSerializer<T>
-    ) = mutateEntities(entityType) {
-        withContext(Dispatchers.IO) {
-            val file = entityFile(entityType, id)
-            writeJsonFile(file, entity, serializer)
+        entityType: String, id: String, entity: T, serializer: KSerializer<T>
+    ) = saveEntityWithPublication(entityType, id, entity, serializer)
 
-            // 更新缓存
+    private fun <T : Any> freezeForPublication(entity: T, serializer: KSerializer<T>): T = try {
+        json.decodeFromJsonElement(serializer, json.encodeToJsonElement(serializer, entity)).also {
+            if (it != entity) throw IOException("无法冻结待发布内容，未修改文件")
+        }
+    } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        throw IOException("无法冻结待发布内容，未修改文件", error)
+    }
+
+    internal suspend fun <T : Any> saveEntityWithPublication(
+        entityType: String, id: String, entity: T, serializer: KSerializer<T>,
+        onPublished: ((T) -> Unit)? = null
+    ) = mutateEntities(entityType) {
+        // Queue before dispatch and snapshotting so a later delete or update
+        // cannot commit first and then be overwritten by this older save.
+        withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            val planned = if (onPublished == null) entity else freezeForPublication(entity, serializer)
+            caller.ensureActive()
+            val file = entityFile(entityType, id)
+            writeJsonFile(file, planned, serializer,
+                checkActive = { caller.ensureActive() }, onPublished = onPublished)
             val flow = getCacheFlow<T>(entityType)
-            flow.value = flow.value + (id to entity)
+            flow.value = flow.value + (id to planned)
+        }
+    }
+
+    /** Narrow migration rewrite: publish only if the latest typed row still matches.
+     * The transformer owns the raw representation; validate before journal/move/cache publication. */
+    internal suspend fun <T : Any> rewriteEntityIfUnchanged(
+        entityType: String, id: String, expected: T, planned: T, serializer: KSerializer<T>,
+        checkAdmission: () -> Unit, onPublished: ((T) -> Unit)? = null,
+        onStale: ((T?) -> Unit)? = null,
+        rewrite: (Reader, Writer) -> Unit
+    ): Boolean = mutateEntities(entityType, changedIds = { setOf(id) }) {
+        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+            checkAdmission()
+            val directory = entityDir(entityType).canonicalFile
+            val file = entityFile(entityType, id)
+            require(id.isNotBlank() && file.name == "$id.json" && file.canonicalFile.parentFile == directory) {
+                "非法实体存储 ID：$id"
+            }
+            if (Files.notExists(file.toPath())) {
+                val flow = getCacheFlow<T>(entityType)
+                onStale?.invoke(null)
+                flow.value = flow.value - id
+                return@withContext false
+            }
+            val current = decodeStoredJson(file, serializer)
+            if (current != expected) {
+                val flow = getCacheFlow<T>(entityType)
+                onStale?.invoke(current)
+                flow.value = flow.value + (id to current)
+                return@withContext false
+            }
+            checkAdmission()
+            // Once admitted, a raw migration finishes in the protected section even if
+            // its caller is cancelled. Publish the validated DTO only after the move.
+            var validated: T? = null
+            writeJsonFileAtomically(file, write = { output ->
+                openSerializedInput(file).use { input ->
+                    val decoder = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+                    java.io.InputStreamReader(input, decoder).buffered().use { reader ->
+                        java.io.OutputStreamWriter(output, Charsets.UTF_8).buffered().also { writer ->
+                            rewrite(reader, writer)
+                            writer.flush()
+                        }
+                    }
+                }
+            }, validate = { staged ->
+                val decoded = decodeStoredJson(staged, serializer)
+                check(decoded == planned) {
+                    "迁移改动超出预期，原文件已保留"
+                }
+                validated = decoded
+            }, publish = { onPublished?.invoke(checkNotNull(validated)) })
+            val flow = getCacheFlow<T>(entityType)
+            flow.value = flow.value + (id to planned)
+            true
         }
     }
 
@@ -408,6 +503,85 @@ class JsonFileStorage(private val context: Context) {
                 if (error is CancellationException) throw error
                 if (requireReadable) throw IOException("无法读取本地记录", error)
                 null
+            }
+        }
+    }
+
+    /** Scoped to one search dialog and serializer pair. Never trust a filename or timestamp alone. */
+    internal class SelectionMemo<H : Any, T : Any> {
+        companion object { const val MAX_ROWS = 1280 }
+        // A new cursor per search keeps admission independent of cancelled or concurrent queries.
+        class Scan<H : Any, T : Any>(val memo: SelectionMemo<H, T>) {
+            val buffer = ByteArray(2049)
+            private var remaining = MAX_ROWS
+            fun admit(): Boolean {
+                if (remaining == 0) return false
+                remaining--
+                return true
+            }
+        }
+        data class MemoRow<H, T>(val bytes: ByteArray, val owner: H, val value: T)
+        private val rows = object : LinkedHashMap<String, MemoRow<H, T>>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemoRow<H, T>>) =
+                size > MAX_ROWS
+        }
+        fun find(id: String, bytes: ByteArray) = rows[id]?.takeIf { it.bytes.contentEquals(bytes) }
+        fun store(id: String, bytes: ByteArray, owner: H, value: T) {
+            rows[id] = MemoRow(bytes, owner, value)
+        }
+    }
+
+    /** Select by a declared JSON projection before decoding the full DTO.
+     * Both reads share the record lock; app writers cannot change ownership between them.
+     * Unknown/corrupt ownership is an error, never evidence that a record is unrelated.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any, H : Any> loadEntityIfSelected(
+        entityType: String,
+        id: String,
+        serializer: KSerializer<T>,
+        selectionSerializer: KSerializer<H>,
+        scan: SelectionMemo.Scan<H, T>? = null,
+        select: (H) -> Boolean
+    ): T? = mutexFor(entityType).withStorageAccess {
+        withContext(Dispatchers.IO) {
+            val file = entityFile(entityType, id)
+            try {
+                // Access to this dialog memo is serialized by the chat_messages storage lock.
+                // Large records retain the streaming path. Never cache a prefix.
+                val selection = openSerializedInput(file).use { input ->
+                    if (scan == null || entityType != "chat_messages") {
+                        return@use json.decodeFromStream(selectionSerializer, input)
+                    }
+                    val buffer = scan.buffer
+                    var n = 0
+                    while (n < buffer.size) {
+                        val count = input.read(buffer, n, buffer.size - n)
+                        if (count < 0) break
+                        n += count
+                    }
+                    if (n == buffer.size) {
+                        // Consume the prefix and remainder as one stream, without opening a probe file.
+                        return@use json.decodeFromStream(selectionSerializer,
+                            java.io.SequenceInputStream(buffer.inputStream(), input))
+                    }
+                    // Reuse the first bounded set of short rows. Never churn it with the scan tail.
+                    val bytes = if (scan.admit()) buffer.copyOf(n) else null
+                    val row = bytes?.let { scan.memo.find(id, it) }
+                    val owner = row?.owner ?: json.decodeFromStream(selectionSerializer, buffer.inputStream(0, n))
+                    currentCoroutineContext().ensureActive()
+                    if (!select(owner)) return@withContext null
+                    return@withContext row?.value ?: json.decodeFromStream(serializer, buffer.inputStream(0, n)).also {
+                        if (bytes != null) scan.memo.store(id, bytes, owner, it)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (select(selection)) decodeStoredJson(file, serializer) else null
+            } catch (_: NoSuchFileException) {
+                null
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw IOException("无法读取本地记录或确认归属", error)
             }
         }
     }
@@ -887,18 +1061,23 @@ class JsonFileStorage(private val context: Context) {
      * 删除实体
      */
     suspend fun <T : Any> deleteEntity(
-        entityType: String,
-        id: String,
-        requireSuccess: Boolean = false
+        entityType: String, id: String, requireSuccess: Boolean = false
+    ) = deleteEntityWithPublication<T>(entityType, id, requireSuccess)
+
+    internal suspend fun <T : Any> deleteEntityWithPublication(
+        entityType: String, id: String, requireSuccess: Boolean = false,
+        onRemoved: (() -> Unit)? = null
     ) = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
             val file = entityFile(entityType, id)
             try {
-                deleteFile(file, requireSuccess)
+                deleteFile(file, requireSuccess) { caller.ensureActive() }
             } catch (error: IOException) {
                 throw IOException("删除本地记录失败", error)
             }
 
+            onRemoved?.invoke()
             // 更新缓存
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
@@ -908,8 +1087,16 @@ class JsonFileStorage(private val context: Context) {
     @OptIn(ExperimentalSerializationApi::class)
     internal suspend fun <T : Any> deleteEntityWhen(
         entityType: String, id: String, serializer: KSerializer<T>, matches: (T) -> Boolean
+    ): Boolean = deleteEntityWhenWithPublication(entityType, id, serializer, matches)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    internal suspend fun <T : Any> deleteEntityWhenWithPublication(
+        entityType: String, id: String, serializer: KSerializer<T>, matches: (T) -> Boolean,
+        onRemoved: (() -> Unit)? = null
     ): Boolean = mutateEntities(entityType) {
         withContext(Dispatchers.IO) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
             val file = entityFile(entityType, id)
             val value = try {
                 openSerializedInput(file).use { json.decodeFromStream(serializer, it) }
@@ -917,7 +1104,9 @@ class JsonFileStorage(private val context: Context) {
                 null
             }
             if (value != null && !matches(value)) return@withContext false
-            if (value != null) deleteFile(file, requireSuccess = true)
+            caller.ensureActive()
+            if (value != null) deleteFile(file, requireSuccess = true) { caller.ensureActive() }
+            onRemoved?.invoke()
             val flow = getCacheFlow<T>(entityType)
             flow.value = flow.value - id
             true

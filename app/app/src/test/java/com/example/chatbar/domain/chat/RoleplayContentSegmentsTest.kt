@@ -2,6 +2,7 @@ package com.example.chatbar.domain.chat
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoleplayContentSegmentsTest {
@@ -128,11 +129,9 @@ class RoleplayContentSegmentsTest {
     }
 
     @Test
-    fun `thought accepts corner bracket width variants and mixed pairs`() {
+    fun `double corner thought still accepts mixed closing brackets without a speaker`() {
         val markers = listOf(
             "『双书名号』",
-            "「直角引号」",
-            "｢半角直角引号｣",
             "『混合直角引号｣"
         )
 
@@ -142,6 +141,48 @@ class RoleplayContentSegmentsTest {
 
             assertEquals(marker, thought.rawText)
         }
+    }
+
+    @Test
+    fun `single corner quotes require a direct nonblank speaker tag`() {
+        val invalidPrefixes = listOf(
+            "",
+            "<n=\"\"/>",
+            "<n=\"  \"/>",
+            "<n=\"林雾\"/>她写下",
+            "<!-- <n=\"林雾\"/> -->",
+            "    <n=\"林雾\"/>\n\n"
+        )
+        for (quote in listOf("「直角引号」", "｢半角直角引号｣")) {
+            for (prefix in invalidPrefixes) {
+                val segment = parseRoleplayTextSegments(prefix + quote).single()
+                assertEquals(RoleplaySegmentKind.NARRATION, segment.kind)
+                assertTrue(segment.displayText.endsWith(quote))
+            }
+            for (prefix in listOf("<n=\"林雾\"/>", "＜ｎ＝“林雾”＞ \n")) {
+                val segment = parseRoleplayTextSegments(prefix + quote).single()
+                assertEquals(RoleplaySegmentKind.THOUGHT, segment.kind)
+                assertEquals("林雾", segment.speakerName)
+                assertEquals(quote, segment.displayText)
+            }
+        }
+    }
+
+    @Test
+    fun `unmarked single corner quotes stay in narration without consuming later markers`() {
+        val segments = parseRoleplayTextSegments("<n=\"林雾\"/>[第一句]()她写下「标题」和｢片名｣。『内心』[第二句]")
+
+        assertEquals(
+            listOf(
+                RoleplaySegmentKind.DIALOGUE,
+                RoleplaySegmentKind.NARRATION,
+                RoleplaySegmentKind.THOUGHT,
+                RoleplaySegmentKind.DIALOGUE
+            ),
+            segments.map { it.kind }
+        )
+        assertEquals("她写下「标题」和｢片名｣。", segments[1].displayText)
+        assertEquals("林雾", segments[2].speakerName)
     }
 
     @Test

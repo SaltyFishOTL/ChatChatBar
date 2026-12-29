@@ -35,6 +35,7 @@ import com.example.chatbar.domain.chat.SessionDisplayTitlePolicy
 import com.example.chatbar.domain.chat.StreamingChatService
 import com.example.chatbar.domain.rag.EmbeddingService
 import java.io.File
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -97,6 +98,11 @@ class ManageViewModel : ViewModel() {
     private val modelResolver = ChatBarApp.instance.effectiveModelResolver
     private val novelAiCredentials = ChatBarApp.instance.novelAiCredentialStore
     private val fishAudioCredentials = ChatBarApp.instance.fishAudioCredentialStore
+    val repositoryRefreshWarnings: StateFlow<List<String>> = combine(
+        characterRepository.refreshWarning, worldBookRepository.refreshWarning
+    ) { character, worldBook -> listOfNotNull(character, worldBook) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     // 数据流绑定到 Compose State
     val characterCards: StateFlow<List<CharacterCard>> = characterRepository.characters
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -522,20 +528,27 @@ class ManageViewModel : ViewModel() {
 
     fun deleteWorldBook(id: String, onResult: (String?) -> Unit = {}) {
         viewModelScope.launch {
-            val characterRefs = characterRepository.getAll().filter { id in it.worldBookIds }.map { it.name }
-            val sessionRefs = ChatBarApp.instance.chatRepository.getAllSessions().filter { id in it.extraWorldBookIds }.map { it.title }
-            if (characterRefs.isNotEmpty() || sessionRefs.isNotEmpty()) {
-                onResult(
+            val failure = try {
+                val characterRefs = characterRepository.getAll().filter { id in it.worldBookIds }.map { it.name }
+                val sessionRefs = ChatBarApp.instance.chatRepository.getAllSessions().filter { id in it.extraWorldBookIds }.map { it.title }
+                if (characterRefs.isNotEmpty() || sessionRefs.isNotEmpty()) {
                     buildString {
                         append("世界书仍被引用，请先解绑。")
                         if (characterRefs.isNotEmpty()) append(" 角色：${characterRefs.take(3).joinToString("、")}")
                         if (sessionRefs.isNotEmpty()) append(" 会话：${sessionRefs.take(3).joinToString("、")}")
                     }
-                )
-                return@launch
+                } else {
+                    worldBookRepository.delete(id)
+                    null
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                "世界书删除操作未能完成：${error.message}"
             }
-            worldBookRepository.delete(id)
-            onResult(null)
+            // Report storage failure to the same active caller; never turn cancellation into failure feedback.
+            coroutineContext.ensureActive()
+            onResult(failure)
         }
     }
 
