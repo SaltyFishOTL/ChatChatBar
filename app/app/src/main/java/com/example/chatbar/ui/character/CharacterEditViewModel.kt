@@ -884,7 +884,7 @@ class CharacterEditViewModel(
                 return
             }
             draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.deleteUnreferencedDraftAssets(remaining, sessions = listOf(draft.draftSessionId))
+                draftAssetService.cleanupRedundantSnapshot(draft, remaining, ChatBarApp.instance.jsonFileStorage)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

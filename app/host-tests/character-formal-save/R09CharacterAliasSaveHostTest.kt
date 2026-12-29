@@ -107,8 +107,8 @@ class R09CharacterAliasSaveHostTest {
     @Test fun rootRelativeDraftImageSurvivesActualFormalSaveAndCleanup()=checkFormalSave("relative")
     @Test fun absoluteDraftImageKeepsActualFormalSaveAndCleanupWorking()=checkFormalSave("absolute")
 
-    private fun checkOpenOnly(mode: String) {
-        val session = "open-only-$mode"
+    private fun checkOpenOnly(mode: String, otherAlias: String? = null) {
+        val session = "open-only-$mode-${otherAlias ?: "alone"}"
         val source = app.editorDraftAssetService.newDraftFile(session, "image one.png")
         val original = byteArrayOf(11, 12, 13)
         source.writeBytes(original)
@@ -121,7 +121,14 @@ class R09CharacterAliasSaveHostTest {
         }
         val formal = CharacterCard(id = session, name = session, greeting = "Hello",
             avatar = path, createdAt = 1, updatedAt = 1)
+        val other = otherAlias?.let {
+            val alias = if (it == "uri") source.toURI().toASCIIString()
+                else source.relativeTo(app.filesDir).invariantSeparatorsPath
+            assertEquals(source.canonicalPath, BackupDataRegistry.canonicalLocalMediaPath(app.filesDir, alias))
+            formal.copy(id = "$session-owner", name = "Separate owner", avatar = alias)
+        }
         val draft = runBlocking {
+            if (other != null) app.characterRepository.save(other)
             app.characterRepository.save(formal)
             val saved = checkNotNull(app.characterRepository.getById(formal.id))
             app.editorDraftRepository.save(app.editorDraftRepository.characterDraft(
@@ -135,7 +142,13 @@ class R09CharacterAliasSaveHostTest {
         if (mode == "unrelated") {
             assertNull(vm.restoreDraft)
             assertNull(remaining)
-            assertFalse(source.exists())
+            if (other == null) {
+                assertFalse(source.exists())
+            } else {
+                val saved = runBlocking { CharacterRepository(JsonFileStorage(app)).getById(other.id) }
+                assertEquals(other.avatar, checkNotNull(saved).avatar)
+                assertArrayEquals(original, source.readBytes())
+            }
         } else {
             assertEquals(draft.id, vm.restoreDraft?.id)
             assertEquals(draft.id, remaining?.id)
@@ -146,5 +159,7 @@ class R09CharacterAliasSaveHostTest {
     @Test fun openOnlyRelative() = checkOpenOnly("relative")
     @Test fun openOnlyAbsolute() = checkOpenOnly("absolute")
     @Test fun openOnlyInvalidUriRetainsDraft() = checkOpenOnly("malformed")
+    @Test fun openOnlyOtherFormalUri() = checkOpenOnly("unrelated", "uri")
+    @Test fun openOnlyOtherFormalRelative() = checkOpenOnly("unrelated", "relative")
     @Test fun openOnlyUnrelatedStillCleansUp() = checkOpenOnly("unrelated")
 }
