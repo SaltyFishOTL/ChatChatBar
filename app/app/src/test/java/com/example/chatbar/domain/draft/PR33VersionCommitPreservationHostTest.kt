@@ -235,9 +235,13 @@ class PR33VersionCommitPreservationHostTest {
             override fun checkPermission(permission:Permission) { previous?.checkPermission(permission) }
             override fun checkRead(file:String) {
                 previous?.checkRead(file)
-                if(file==requestRow.path && Thread.currentThread().stackTrace.any {
-                    it.className=="java.io.FileInputStream" && it.methodName=="<init>"
-                })rowOpens.incrementAndGet()
+                if (file == requestRow.path) {
+                    // The request row is decoded by JsonFileStorage through NIO.
+                    val frames = Thread.currentThread().stackTrace
+                    if (frames.any { it.className == "java.nio.file.Files" && it.methodName == "newInputStream" } &&
+                        frames.any { it.className == JsonFileStorage::class.java.name && it.methodName == "openSerializedInput" }
+                    ) rowOpens.incrementAndGet()
+                }
             }
         }
         try {

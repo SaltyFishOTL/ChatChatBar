@@ -133,6 +133,7 @@ class EditorDraftAssetService(
 
     private fun deletionPath(value: String, root: Path): Path? {
         val original = File(value)
+        if (!original.isAbsolute) return null
         val visible = original.absoluteFile.toPath().normalize()
         val visibleRoot = draftRoot().absoluteFile.toPath().normalize()
         val expected = when {
