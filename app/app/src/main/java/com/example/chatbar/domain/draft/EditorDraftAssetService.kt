@@ -146,7 +146,9 @@ class EditorDraftAssetService(private val context: Context) {
                 ?.let { root.resolve(root.relativize(it).getName(0)) }
             val protectedDirectories = protectedDirectories(remainingDrafts, root)
             val removed = files.filterTo(mutableSetOf()) { file ->
-                val path = File(file).canonicalFile.toPath()
+                val original = File(file)
+                if (!original.isAbsolute) return@filterTo false
+                val path = original.canonicalFile.toPath()
                 val directory = namespace(path) ?: return@filterTo false
                 if (directory in protectedDirectories) return@filterTo false
                 if (requireFileDeletion) {
