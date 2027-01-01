@@ -103,45 +103,10 @@ class CharacterAutoFillService(
         imageBase64s: List<String> = emptyList(),
         referenceDocuments: List<CharacterReferenceDocument> = emptyList(),
         researchOptions: CharacterResearchOptions = CharacterResearchOptions()
-    ): CharacterAutoFillDraft = withAiTaskRun(Dispatchers.IO) {
-        require(currentCard.editMode == CharacterEditMode.STRUCTURED) { "AI 自动填充仅支持分段模式" }
-        require(
-            userInput.isNotBlank() ||
-                imageBase64s.any(String::isNotBlank) ||
-                referenceDocuments.any { it.content.isNotBlank() } ||
-                researchOptions.hasManualUrlSource()
-        ) { "请输入角色信息，或提供参考图片、文档、网址" }
-        val model = resolveModel(modelOverride)
-        val imageContext = prepareImageContext(imageBase64s, model)
-        val researchBrief = if (
-            userInput.isNotBlank() ||
-            referenceDocuments.isNotEmpty() ||
-            researchOptions.hasManualUrlSource()
-        ) {
-            buildResearchBrief(
-                userInput,
-                currentCard,
-                model,
-                referenceDocuments = referenceDocuments,
-                researchOptions = researchOptions
-            )
-        } else {
-            null
-        }
-        val userPrompt = buildUserPrompt(userInput, currentCard, researchBrief, imageContext.promptContext)
-
-        val raw = chatService.completeTextStreaming(
-            taskContext = AiTaskContext(AiTaskKind.CHARACTER_FILL, AiTaskStage.GENERATE),
-            messages = listOf(
-                ChatApiMessage.text("system", PromptTemplates.CHARACTER_AUTO_FILL_SYSTEM_PROMPT),
-                userPrompt.toChatApiMessage(imageContext.directImageBase64s)
-            ),
-            modelConfig = model,
-            readTimeoutSeconds = CHARACTER_CARD_AI_READ_TIMEOUT_SECONDS
-        )
-        val draft = parseGeneratedDraft(raw) ?: repairDraft(raw, model)
-        draft.constrainedToTargets(currentCard)
-    }
+    ): CharacterAutoFillDraft = generateStreaming(
+        userInput, currentCard, modelOverride, imageBase64s, referenceDocuments, researchOptions,
+        onRawText = {}
+    )
 
     suspend fun generateStreaming(
         userInput: String,
@@ -204,38 +169,15 @@ class CharacterAutoFillService(
             ChatApiMessage.text("system", PromptTemplates.CHARACTER_AUTO_FILL_SYSTEM_PROMPT),
             userPrompt.toChatApiMessage(imageContext.directImageBase64s)
         )
-        val raw = StringBuilder(checkpoint.rawFinalText)
-        val previewThrottle = StreamingTextPreviewThrottle(onRawText)
-        var streamError: Throwable? = null
-        if (checkpoint.rawFinalText.isBlank()) chatService.streamText(
-            taskContext = AiTaskContext(AiTaskKind.CHARACTER_FILL, AiTaskStage.GENERATE),
-            messages = messages,
-            modelConfig = model,
-            readTimeoutSeconds = CHARACTER_CARD_AI_READ_TIMEOUT_SECONDS
-        ).collect { event ->
-            when (event) {
-                is StreamEvent.Delta -> {
-                    raw.append(event.text)
-                    previewThrottle.publishIfDue(raw)
-                }
-                is StreamEvent.Error -> streamError = event.asException()
-                StreamEvent.Done,
-                is StreamEvent.ContentPreview,
-                is StreamEvent.Usage,
-                is StreamEvent.ReasoningDelta -> Unit
-            }
-        }
-
-        val rawText = raw.toString()
-        previewThrottle.publishFinal(rawText)
-        // Partial output remains visible, but must never become a reusable result or a repair input.
-        streamError?.let { throw it }
-        if (rawText.isBlank()) {
-            error("AI 自动填充返回空内容")
-        }
-        if (checkpoint.rawFinalText.isBlank()) {
-            checkpoint = checkpoint.copy(rawFinalText = rawText)
+        val rawText = if (checkpoint.rawFinalText.isNotBlank()) {
+            checkpoint.rawFinalText.also(onRawText)
+        } else {
+            val output = chatService.requestAutoFillOutput(messages, model, AiTaskStage.GENERATE, onRawText)
+            // A validated filtered candidate is for manual application only, never repair or resume.
+            output.filteredDraft?.let { return@withAiTaskRun it.constrainedToTargets(currentCard) }
+            checkpoint = checkpoint.copy(rawFinalText = output.text)
             onCheckpoint(checkpoint)
+            output.text
         }
         val draft = parseGeneratedDraft(rawText) ?: run {
             onStatus("生成已完成，正在修复 JSON 格式")
@@ -251,19 +193,18 @@ class CharacterAutoFillService(
         model: ModelConfig
     ): CharacterAutoFillDraft {
         val repaired = try {
-            chatService.completeTextStreaming(
-                taskContext = AiTaskContext(AiTaskKind.CHARACTER_FILL, AiTaskStage.REPAIR),
+            chatService.requestAutoFillOutput(
+                stage = AiTaskStage.REPAIR,
                 messages = listOf(
                     ChatApiMessage.text("system", PromptTemplates.CHARACTER_AUTO_FILL_REPAIR_PROMPT),
                     ChatApiMessage.text("user", raw)
                 ),
-                modelConfig = model,
-                readTimeoutSeconds = CHARACTER_CARD_AI_READ_TIMEOUT_SECONDS
+                model = model
             )
         } catch (error: ModelResponseTruncatedException) {
             throw IllegalStateException("角色卡 JSON 格式修复达到模型输出上限；请调高模型输出上限后重试", error)
         }
-        return parseGeneratedDraft(repaired)
+        return repaired.filteredDraft ?: parseGeneratedDraft(repaired.text)
             ?: error("AI 自动填充结果不是可解析 JSON：${raw.take(500)}")
     }
 
@@ -490,6 +431,69 @@ class CharacterAutoFillService(
         imageContext: CharacterAutoFillImageContext? = null
     ): String =
         CharacterAutoFillService.buildPromptPayload(userInput, currentCard, externalResearch, imageContext, promptJson)
+}
+
+private data class AutoFillOutput(val text: String, val filteredDraft: CharacterAutoFillDraft?)
+
+private suspend fun StreamingChatService.requestAutoFillOutput(
+    messages: List<ChatApiMessage>,
+    model: ModelConfig,
+    stage: AiTaskStage,
+    onRawText: ((String) -> Unit)? = null
+): AutoFillOutput {
+    val raw = StringBuilder()
+    val preview = onRawText?.let { StreamingTextPreviewThrottle(it) }
+    var filteredDraft: CharacterAutoFillDraft? = null
+    var completed = false
+    streamText(
+        taskContext = AiTaskContext(AiTaskKind.CHARACTER_FILL, stage),
+        messages = messages,
+        modelConfig = model,
+        readTimeoutSeconds = CHARACTER_CARD_AI_READ_TIMEOUT_SECONDS,
+        acceptFilteredDraft = { text ->
+            filteredDraft = parseCompleteAutoFillDraft(text)
+            filteredDraft != null
+        }
+    ).collect { event ->
+        when (event) {
+            is StreamEvent.Delta -> {
+                raw.append(event.text)
+                preview?.publishIfDue(raw)
+            }
+            is StreamEvent.Error -> {
+                preview?.publishFinal(raw.toString())
+                throw event.asException()
+            }
+            StreamEvent.Done -> completed = true
+            is StreamEvent.ContentPreview, is StreamEvent.Usage, is StreamEvent.ReasoningDelta -> Unit
+        }
+    }
+    check(completed) { "流式文本补全未正常完成" }
+    val text = raw.toString()
+    preview?.publishFinal(text)
+    return AutoFillOutput(text, filteredDraft)
+}
+
+private val completeDraftJson = Json {
+    ignoreUnknownKeys = true
+    coerceInputValues = true
+}
+
+// Unlike normal output extraction, never repair missing delimiters or select a nested person.
+private fun parseCompleteAutoFillDraft(raw: String): CharacterAutoFillDraft? {
+    val text = raw.trim()
+    val candidate = if (text.startsWith("```") && text.endsWith("```") && text.length >= 6) {
+        text.substring(3, text.length - 3).trim().let {
+            if (it.startsWith("json", ignoreCase = true)) it.drop(4).trim() else it
+        }
+    } else text
+    if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null
+    return try {
+        completeDraftJson.decodeFromString(CharacterAutoFillDraft.serializer(), candidate)
+            .normalized().takeIf(CharacterAutoFillDraft::hasAnyContent)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }
 
 private data class PreparedAutoFillImageContext(

@@ -5,6 +5,7 @@ import com.example.chatbar.data.local.entity.ParamValue
 import com.example.chatbar.domain.prompt.PromptTemplates
 import com.example.chatbar.domain.prompt.AiTaskContext
 import com.example.chatbar.domain.prompt.AiTaskKind
+import com.example.chatbar.domain.prompt.AiTaskStage
 import com.example.chatbar.domain.prompt.AiTaskFailureKind
 import com.example.chatbar.domain.prompt.AiTaskMessageAssembler
 import com.example.chatbar.domain.prompt.AiTaskRefusalPolicy
@@ -529,6 +530,7 @@ class StreamingChatService(
         isolatedTaskParameters: Boolean = false,
         responseFormatJson: Boolean = false,
         emitOrdinaryPreview: Boolean = false,
+        acceptFilteredDraft: ((String) -> Boolean)? = null,
         onToolReplyPrefixReader: ((() -> List<String>) -> Unit)? = null,
     ): Flow<StreamEvent> = callbackFlow {
         val captureProviderText = modelConfig.apiKey.isBlank()
@@ -570,6 +572,7 @@ class StreamingChatService(
         val text = StringBuilder()
         var finishReason: String? = null
         var refused = false
+        var explicitRefusal = false
         var receivedReasoning = false
         var previewedOrdinaryText = false
         var graceJob: Job? = null
@@ -597,9 +600,16 @@ class StreamingChatService(
         fun complete(eventSource: EventSource) {
             synchronized(lock) {
                 if (closed.get()) return
+                val validateDraft = acceptFilteredDraft?.takeIf {
+                    finishReason == "content_filter" && !explicitRefusal &&
+                        context?.kind == AiTaskKind.CHARACTER_FILL &&
+                        (context.stage == AiTaskStage.GENERATE || context.stage == AiTaskStage.REPAIR)
+                }
                 if (toolDecoder != null) {
                     try {
-                        val decoded = toolDecoder.finish(validate = finishReason != "length" && !refused)
+                        val decoded = toolDecoder.finish(
+                            validate = finishReason != "length" && (!refused || validateDraft != null)
+                        )
                         if (previewedOrdinaryText) {
                             progress?.replaceContent(logId, text.toString())
                             previewedOrdinaryText = false
@@ -614,13 +624,18 @@ class StreamingChatService(
                             DebugLogManager.appendResponseChunk(logId, "[实验模式] 模型返回普通文本，未调用 game_content")
                         }
                     } catch (error: Exception) {
-                        fail(eventSource, if (captureProviderText) error else IllegalArgumentException("实验模式工具回复解析失败"))
+                        val failure = when {
+                            validateDraft != null -> AiTaskRefusalException(AiTaskFailureKind.CONTENT_FILTER, finishReason)
+                            captureProviderText -> error
+                            else -> IllegalArgumentException("实验模式工具回复解析失败")
+                        }
+                        fail(eventSource, failure)
                         return
                     }
                 }
                 val content = text.toString()
                 val rejection = AiTaskRefusalPolicy.failure(content, finishReason.forModelLog(captureProviderText), refused)
-                if (rejection != null) {
+                if (rejection != null && validateDraft?.invoke(content) != true) {
                     fail(eventSource, rejection)
                     return
                 }
@@ -677,6 +692,7 @@ class StreamingChatService(
                     }
                     finishReason = delta.finishReason ?: finishReason
                     refused = refused || delta.refused
+                    explicitRefusal = explicitRefusal || delta.explicitRefusal
                     if (!delta.content.isNullOrBlank() || !delta.reasoningContent.isNullOrBlank() ||
                         !delta.toolCalls.isNullOrEmpty() || delta.finishReason != null) {
                         lastMeaningfulEvent = System.nanoTime()
@@ -1033,9 +1049,11 @@ class StreamingChatService(
         val content: String?,
         val reasoningContent: String?,
         val finishReason: String? = null,
-        val refused: Boolean = false,
+        val explicitRefusal: Boolean = false,
         val toolCalls: JsonArray? = null
-    )
+    ) {
+        val refused: Boolean get() = explicitRefusal || finishReason == "content_filter"
+    }
 
     /** 从 SSE data 行解析增量文本和思维链；解析失败或遇到服务端错误体时抛出异常，由调用方转成显式错误。 */
     private fun parseDelta(data: String): DeltaResult {
@@ -1067,7 +1085,7 @@ class StreamingChatService(
         val refused = !delta?.get("refusal")?.let(::deltaContentText).isNullOrBlank() ||
             (delta?.get("content") as? JsonArray)?.any { part ->
                 (part as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull == "refusal"
-            } == true || finishReason == "content_filter"
+            } == true
         val toolCalls = delta?.get("tool_calls") as? JsonArray
             ?: (delta?.get("function_call") as? JsonObject)?.let { function ->
                 buildJsonArray {
