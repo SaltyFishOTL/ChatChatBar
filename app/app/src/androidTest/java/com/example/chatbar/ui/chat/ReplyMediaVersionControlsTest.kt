@@ -38,7 +38,7 @@ class ReplyMediaVersionControlsTest {
             imagePath = "first.png", imagePrompt = "first prompt", scheduledAt = 1, generatedAt = 2)
         val state = mutableStateOf(MomentImageVersions.append(first, "second.png", "second prompt", null))
         rule.setContent { ChatBarTheme {
-            MomentImageVersionControls(state.value) { id -> state.value = MomentImageVersions.select(state.value, id) }
+            MomentImageVersionControls(state.value, onDelete = {}) { id -> state.value = MomentImageVersions.select(state.value, id) }
         } }
         rule.onNodeWithText("2/2").assertIsDisplayed()
         rule.onNodeWithText("›").assertIsNotEnabled()

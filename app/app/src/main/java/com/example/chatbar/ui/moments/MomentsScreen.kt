@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.example.chatbar.data.local.entity.MomentImageVersion
 import com.example.chatbar.data.local.entity.MomentPost
 import com.example.chatbar.domain.image.NovelAiImageRegenerationDraft
 import com.example.chatbar.domain.moment.MomentAlbumPolicy
@@ -83,7 +85,7 @@ fun MomentsScreen(
     val posts by viewModel.posts.collectAsState()
     var imageVersionError by remember { mutableStateOf<String?>(null) }
     imageVersionError?.let { error ->
-        CbDialog(onDismissRequest = { imageVersionError = null }, title = "切换图片未完成",
+        CbDialog(onDismissRequest = { imageVersionError = null }, title = "图片操作提示",
             confirm = { CbButton("知道了", { imageVersionError = null }) }) { CbText(error) }
     }
     val retryStates by viewModel.retryStates.collectAsState()
@@ -183,6 +185,9 @@ fun MomentsScreen(
                             onDemandImage = onDemandImage,
                             onSelectImageVersion = { target, versionId ->
                                 viewModel.selectImageVersion(target.id, versionId) { imageVersionError = it }
+                            },
+                            onDeleteImageVersion = { version ->
+                                viewModel.deleteImageVersion(post.id, version) { imageVersionError = it }
                             },
                             onToggleLike = { viewModel.toggleLike(post.id) },
                             onLongPressText = { textActionTarget = post },
@@ -328,6 +333,7 @@ internal fun MomentPostRow(
     onOpenImage: (MomentPost, String) -> Unit,
     onRegenerateImage: (MomentPost, String) -> Unit,
     onGenerateImage: () -> Unit,
+    onDeleteImageVersion: (MomentImageVersion) -> Unit,
     onSelectImageVersion: (MomentPost, String) -> Unit = { _, _ -> }
 ) {
     val colors = ChatBarTheme.colors
@@ -409,7 +415,9 @@ internal fun MomentPostRow(
                         contentScale = ContentScale.Crop
                     )
                 } ?: MomentOnDemandImageBlock(post, onDemandImage, onGenerateImage)
-                MomentImageVersionControls(post) { versionId -> onSelectImageVersion(post, versionId) }
+                MomentImageVersionControls(post, onDeleteImageVersion) { versionId ->
+                    onSelectImageVersion(post, versionId)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -655,13 +663,48 @@ private fun compactRetryStream(text: String): String =
     text.replace(Regex("\\s+"), " ").trim().takeLast(260)
 
 @Composable
-internal fun MomentImageVersionControls(post: MomentPost, onSelect: (String) -> Unit) {
+internal fun MomentImageVersionControls(
+    post: MomentPost,
+    onDelete: (MomentImageVersion) -> Unit,
+    onSelect: (String) -> Unit
+) {
     val versions = MomentImageVersions.retained(post)
     if (versions.size <= 1) return
     val selected = versions.indexOfFirst { it.imagePath == post.imagePath }.coerceAtLeast(0)
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        CbButton("‹", { onSelect(versions[selected - 1].id) }, enabled = selected > 0, variant = ButtonVariant.Ghost)
-        CbText("${selected + 1}/${versions.size}")
-        CbButton("›", { onSelect(versions[selected + 1].id) }, enabled = selected < versions.lastIndex, variant = ButtonVariant.Ghost)
+    val current = versions[selected].takeIf { it.imagePath == MomentImageVersions.currentImagePath(post) }
+    var confirmDelete by remember(post.id, current) { mutableStateOf(false) }
+    FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CbButton("‹", { onSelect(versions[selected - 1].id) }, modifier = Modifier.size(48.dp),
+                enabled = selected > 0, variant = ButtonVariant.Ghost, size = ButtonSize.Icon)
+            CbText("${selected + 1}/${versions.size}", style = ChatBarTheme.typography.caption)
+            CbButton("›", { onSelect(versions[selected + 1].id) }, modifier = Modifier.size(48.dp),
+                enabled = selected < versions.lastIndex, variant = ButtonVariant.Ghost, size = ButtonSize.Icon)
+        }
+        if (current != null) {
+            CbButton(
+                text = "删除当前图",
+                onClick = { confirmDelete = true },
+                modifier = Modifier.height(48.dp),
+                variant = ButtonVariant.Ghost,
+                size = ButtonSize.Xs,
+                contentColor = ChatBarTheme.colors.destructive
+            )
+        }
+    }
+    if (confirmDelete && current != null) {
+        CbDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = "删除当前图片？",
+            confirm = {
+                CbButton("删除图片", {
+                    confirmDelete = false
+                    onDelete(current)
+                }, variant = ButtonVariant.Destructive)
+            },
+            dismiss = { CbButton("取消", { confirmDelete = false }, variant = ButtonVariant.Outline) }
+        ) {
+            CbText("将删除第 ${selected + 1} 张图片，删除后无法恢复。朋友圈正文、点赞和其他图片都会保留。")
+        }
     }
 }

@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.chatbar.ChatBarApp
+import com.example.chatbar.data.local.entity.MomentImageVersion
 import com.example.chatbar.data.local.entity.MomentPost
 import com.example.chatbar.data.local.entity.MomentTaskStatus
 import com.example.chatbar.domain.card.CharacterCardImageTarget
@@ -31,6 +32,7 @@ import com.example.chatbar.domain.moment.MomentAlbumState
 import com.example.chatbar.domain.moment.MomentPostEditing
 import com.example.chatbar.domain.model.hasConfiguredAuthentication
 import com.example.chatbar.domain.service.AiBackgroundWorkManager
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -162,6 +164,35 @@ class MomentsViewModel : ViewModel() {
             try { repository.selectImageVersion(postId, versionId); onResult(null) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { onResult(error.message ?: "切换图片失败") }
+        }
+    }
+
+    fun deleteImageVersion(postId: String, expected: MomentImageVersion, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                repository.deleteImageVersion(postId, expected)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onError(error.message ?: "删除图片失败")
+                return@launch
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    // The registered-media scan protects aliases held by posts, cards, chats and saves.
+                    chatRepository.deleteUnreferencedChatImages(listOf(expected.imagePath)) { path ->
+                        val file = File(path)
+                        if (file.parentFile?.name?.startsWith("moments_") == true && file.isFile) {
+                            check(imageStorage.deleteIfOwned(path)) { "未能清理朋友圈图片文件" }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Failed to clean up removed moment image", error)
+                onError("图片已从朋友圈移除，但本地文件清理未完成")
+            }
         }
     }
 

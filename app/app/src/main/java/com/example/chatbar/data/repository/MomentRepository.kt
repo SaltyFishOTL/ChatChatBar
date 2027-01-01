@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 import com.example.chatbar.data.local.JsonFileStorage
+import com.example.chatbar.data.local.entity.MomentImageVersion
 import com.example.chatbar.data.local.entity.MomentPost
 import com.example.chatbar.data.local.entity.MomentTask
 import com.example.chatbar.data.local.entity.MomentTaskStatus
@@ -73,6 +74,12 @@ class MomentRepository(private val storage: JsonFileStorage) {
     suspend fun selectImageVersion(postId: String, versionId: String) = postMutex.withLock {
         val post = getPost(postId) ?: error("原朋友圈不存在")
         savePostLocked(MomentImageVersions.select(post, versionId).copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun deleteImageVersion(postId: String, expected: MomentImageVersion) = postMutex.withLock {
+        val post = getPost(postId) ?: error("原朋友圈不存在")
+        val updated = MomentImageVersions.removeCurrent(post, expected)
+        savePostLocked(updated.copy(updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun getPost(id: String): MomentPost? =

@@ -114,6 +114,61 @@ class MomentRepositoryTest {
         assertNull(repository.getPost(original.id))
     }
 
+    @Test fun deletingOriginalAndLastImagesKeepsLatestPostAndSelectedMetadataOnDisk() = runTest {
+        val context = TestContext(temp.newFolder("files"))
+        val repository = MomentRepository(JsonFileStorage(context))
+        val original = post()
+        val metadata = requireNotNull(original.generatedImageMetadata).copy(imagePath = "second.png", baseCaption = "p2")
+        repository.savePost(original)
+        repository.appendImageVersion(original.id, original.imagePath, "second.png", "p2", metadata)
+        repository.appendImageVersion(original.id, "second.png", "third.png", "p3", null)
+        val versions = requireNotNull(repository.getPost(original.id)).imageVersions
+        repository.selectImageVersion(original.id, versions.first().id)
+        repository.toggleLike(original.id)
+        repository.updatePostText(original.id, "edited")
+        repository.deleteImageVersion(original.id, versions.first())
+        val afterFirst = requireNotNull(repository.getPost(original.id))
+        assertEquals(versions.drop(1), afterFirst.imageVersions)
+        assertEquals("second.png", afterFirst.imagePath)
+        assertEquals("p2", afterFirst.imagePrompt)
+        assertEquals(metadata, afterFirst.generatedImageMetadata)
+
+        repository.selectImageVersion(original.id, versions.last().id)
+        repository.deleteImageVersion(original.id, versions.last())
+        val reopened = MomentRepository(JsonFileStorage(context)).getAllPosts().single()
+        assertEquals(original.copy(
+            text = "edited", userLiked = !original.userLiked, updatedAt = reopened.updatedAt,
+            imagePath = "second.png", imagePrompt = "p2", generatedImageMetadata = metadata,
+            imageVersions = listOf(versions[1])
+        ), reopened)
+        assertTrue(runCatching { repository.deleteImageVersion(original.id, versions[1]) }.isFailure)
+        assertEquals(reopened, repository.getPost(original.id))
+    }
+
+    @Test fun deletionRequiresSameSelectedImageAndCannotResurrectRemovedVersions() = runTest {
+        val repository = repository()
+        val original = post()
+        repository.savePost(original)
+        repository.appendImageVersion(original.id, original.imagePath, "second.png", "p2", null)
+        val second = requireNotNull(repository.getPost(original.id)).imageVersions.last()
+        repository.appendImageVersion(original.id, second.imagePath, "third.png", "p3", null)
+        assertTrue(runCatching { repository.deleteImageVersion(original.id, second) }.isFailure)
+        repository.selectImageVersion(original.id, second.id)
+        assertTrue(runCatching { repository.deleteImageVersion(original.id, second.copy(id = "stale")) }.isFailure)
+        repository.deleteImageVersion(original.id, second)
+        val saved = requireNotNull(repository.getPost(original.id))
+        assertEquals(listOf(original.imagePath, "third.png"), saved.imageVersions.map { it.imagePath })
+        assertEquals("third.png", saved.imagePath)
+        assertEquals("p3", saved.imagePrompt)
+        assertNull(saved.generatedImageMetadata)
+        assertTrue(runCatching { repository.selectImageVersion(original.id, second.id) }.isFailure)
+        assertTrue(runCatching { repository.appendImageVersion(original.id, second.imagePath, "late.png", "late", null) }.isFailure)
+        assertEquals(saved, repository.getPost(original.id))
+        repository.deletePost(original.id)
+        assertTrue(runCatching { repository.deleteImageVersion(original.id, saved.imageVersions.last()) }.isFailure)
+        assertNull(repository.getPost(original.id))
+    }
+
     @Test fun legacyNullImagePathAcceptsOnDemandCommit() = checkInitialImageCommit(null)
     @Test fun legacyEmptyImagePathAcceptsOnDemandCommit() = checkInitialImageCommit("")
     @Test fun legacyWhitespaceImagePathAcceptsOnDemandCommit() = checkInitialImageCommit("  ")

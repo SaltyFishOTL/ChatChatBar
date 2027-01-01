@@ -25,6 +25,29 @@ object MomentImageVersions {
     fun select(post: MomentPost, versionId: String): MomentPost {
         val versions = retained(post)
         val selected = versions.firstOrNull { it.id == versionId } ?: error("朋友圈图片版本不存在")
+        return withSelection(post, versions, selected)
+    }
+
+    fun removeCurrent(post: MomentPost, expected: MomentImageVersion): MomentPost {
+        val versions = retained(post)
+        require(!post.isPlaceholder && currentImagePath(post) == expected.imagePath &&
+            versions.singleOrNull { it.id == expected.id } == expected &&
+            versions.count { it.imagePath == expected.imagePath } == 1
+        ) { "朋友圈图片已变化，请重新选择" }
+        require(versions.size > 1) { "至少保留一张图片" }
+        val index = versions.indexOf(expected)
+        val remaining = versions.toMutableList().apply { removeAt(index) }
+        // select() would lift the removed current path back into the list as a legacy image.
+        val next = remaining[index.coerceAtMost(remaining.lastIndex)]
+        require(next.imagePath.isNotBlank()) { "相邻图片路径无效，无法删除" }
+        return withSelection(post, remaining, next)
+    }
+
+    private fun withSelection(
+        post: MomentPost,
+        versions: List<MomentImageVersion>,
+        selected: MomentImageVersion
+    ): MomentPost {
         return post.copy(imagePath = selected.imagePath, imagePrompt = selected.imagePrompt,
             generatedImageMetadata = selected.generatedImageMetadata, imageVersions = versions)
     }

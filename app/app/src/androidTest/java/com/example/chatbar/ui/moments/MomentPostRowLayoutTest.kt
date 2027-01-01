@@ -54,12 +54,13 @@ class MomentPostRowLayoutTest {
                         onToggleLike = { liked++ }, onLongPressText = {}, onEdit = {},
                         onDelete = { deleted++ }, onRetry = {}, onOpenImage = { _, _ -> opened++ },
                         onRegenerateImage = { _, _ -> regenerated++ }, onGenerateImage = {},
+                        onDeleteImageVersion = { post.value = MomentImageVersions.removeCurrent(post.value, it) },
                         onSelectImageVersion = { _, id -> post.value = MomentImageVersions.select(post.value, id) })
                 } }
             }
         }
         val host = rule.onNodeWithTag("post-host").fetchSemanticsNode().boundsInRoot
-        val actions = listOf(rule.onNodeWithText("‹"), rule.onNodeWithText("›"),
+        val actions = listOf(rule.onNodeWithText("‹"), rule.onNodeWithText("›"), rule.onNodeWithText("删除当前图"),
             rule.onNodeWithContentDescription("重新生成图片"), rule.onNodeWithContentDescription("删除朋友圈"),
             rule.onNodeWithContentDescription("点赞"))
         actions.forEach { node ->
@@ -79,5 +80,18 @@ class MomentPostRowLayoutTest {
         rule.onNodeWithContentDescription("点赞").performClick()
         rule.onNodeWithContentDescription("synthetic post").performClick()
         rule.runOnIdle { assertEquals(1, regenerated); assertEquals(1, deleted); assertEquals(1, liked); assertEquals(1, opened) }
+        rule.onNodeWithText("‹").performClick()
+        rule.onNodeWithText("删除当前图").performClick()
+        rule.onNodeWithText("取消").performClick()
+        rule.onNodeWithText("1/2").assertIsDisplayed()
+        rule.onNodeWithText("删除当前图").performClick()
+        rule.onNodeWithText("删除图片").performClick()
+        rule.onNodeWithText("删除当前图").assertDoesNotExist()
+        rule.onNodeWithText("‹").assertDoesNotExist()
+        rule.runOnIdle {
+            assertEquals(second, post.value.imagePath)
+            assertEquals(1, post.value.imageVersions.size)
+            assertEquals(1, deleted)
+        }
     }
 }
