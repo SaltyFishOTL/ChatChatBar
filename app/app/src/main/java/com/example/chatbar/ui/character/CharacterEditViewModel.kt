@@ -867,7 +867,7 @@ class CharacterEditViewModel(
 
     private fun isRedundantDraft(card: CharacterCard, draft: EditorDraft): Boolean {
         val payload = draft.characterPayload ?: return false
-        if (draft.openModalState != null || draftAssetService.ownedAssetPaths(card).any(draftAssetService::isDraftAsset)) {
+        if (draft.openModalState != null || draftAssetService.mayReferenceDraftAssets(card)) {
             return false
         }
         fun effective(card: CharacterCard) = card.copy(
@@ -884,7 +884,7 @@ class CharacterEditViewModel(
                 return
             }
             draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.deleteUnreferencedDraftAssets(remaining, sessions = listOf(draft.draftSessionId))
+                draftAssetService.cleanupRedundantSnapshot(draft, remaining, ChatBarApp.instance.jsonFileStorage)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

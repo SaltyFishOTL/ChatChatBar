@@ -2,12 +2,14 @@ package com.example.chatbar.domain.draft
 
 import android.content.Context
 import android.net.Uri
+import com.example.chatbar.data.local.JsonFileStorage
 import com.example.chatbar.data.local.entity.CharacterCard
 import com.example.chatbar.domain.card.assetPaths
 import com.example.chatbar.data.local.entity.DocumentInfo
 import com.example.chatbar.data.local.entity.EditorDraft
 import com.example.chatbar.data.local.entity.EditorDraftType
 import com.example.chatbar.domain.backup.LocalDataMaintenance
+import com.example.chatbar.domain.backup.BackupDataRegistry
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -57,7 +59,8 @@ class EditorDraftAssetService(private val context: Context) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val paths = mutableMapOf<String, String?>()
             fun image(path: String?): String? = path?.let {
-                paths.getOrPut(it) { materializeFile(it, "images") }
+                val sourceKey = draftSourceFile(it)?.path ?: it
+                paths.getOrPut(sourceKey) { materializeFile(it, "images") }
             }
             card.copy(
                 avatar = image(card.avatar),
@@ -79,6 +82,55 @@ class EditorDraftAssetService(private val context: Context) {
         }
     }
 
+    private fun protectedDirectories(remainingDrafts: List<EditorDraft>, root: Path): Set<Path> = buildSet {
+        fun sessionDirectory(session: String): Path = draftDir(session).canonicalFile.toPath().also {
+            check(it.parent == root) { "草稿资源目录无效" }
+        }
+        fun namespace(path: Path): Path? = path.takeIf { it != root && it.startsWith(root) }
+            ?.let { root.resolve(root.relativize(it).getName(0)) }
+        for (draft in remainingDrafts) {
+            add(sessionDirectory(draft.draftSessionId))
+            val modalImage = draft.openModalState?.takeIf { draft.entityType == EditorDraftType.CHARACTER_CARD }?.let {
+                modalJson.decodeFromString(CharacterOpenModalState.serializer(), it).character?.appearanceImage
+            }
+            val references = draft.draftAssetPaths + draft.pendingDeletedAssets +
+                draft.characterPayload?.let(::ownedAssetPaths).orEmpty() + listOfNotNull(modalImage)
+            references.mapNotNullTo(this) { reference ->
+                val canonical = BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, reference)
+                namespace(File(canonical ?: reference).canonicalFile.toPath())
+            }
+        }
+    }
+
+    // Called under withDraftsForAssetCleanup. Opening an editor must not recursively
+    // remove a session: another formal card may own one of its files without a draft.
+    internal suspend fun cleanupRedundantSnapshot(
+        draft: EditorDraft, remaining: List<EditorDraft>, storage: JsonFileStorage,
+    ) = withContext(Dispatchers.IO) {
+        if (draft.draftAssetPaths.isEmpty()) return@withContext
+        val files = context.filesDir
+        val root = files.canonicalFile.toPath().resolve("draft_assets")
+        val session = draft.draftSessionId
+        if (session.isBlank() || safeName(session) != session || session == "." || session == "..") return@withContext
+        val directory = root.resolve(session)
+        if (directory.toFile().canonicalFile.toPath() != directory ||
+            directory in protectedDirectories(remaining, root)) return@withContext
+        val candidates = draft.draftAssetPaths.mapNotNullTo(linkedSetOf()) { raw ->
+            val file = File(raw)
+            if (!file.isAbsolute || file.parentFile != File(File(files, "draft_assets"), session)) return@mapNotNullTo null
+            val path = directory.resolve(file.name)
+            path.toString().takeIf { file.canonicalFile.toPath() == path &&
+                Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+        }
+        storage.deleteUnreferencedRegisteredMedia(candidates, BackupDataRegistry.entitySerializers.keys) { raw ->
+            val path = File(raw).toPath()
+            if (path.parent == directory && path.toFile().canonicalFile.toPath() == path &&
+                Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(path)
+            }
+        }
+    }
+
     suspend fun deleteUnreferencedDraftAssets(
         remainingDrafts: List<EditorDraft>,
         sessions: List<String> = emptyList(),
@@ -92,19 +144,11 @@ class EditorDraftAssetService(private val context: Context) {
             }
             fun namespace(path: Path): Path? = path.takeIf { it != root && it.startsWith(root) }
                 ?.let { root.resolve(root.relativize(it).getName(0)) }
-            val protectedDirectories = buildSet {
-                for (draft in remainingDrafts) {
-                    add(sessionDirectory(draft.draftSessionId))
-                    val modalImage = draft.openModalState?.takeIf { draft.entityType == EditorDraftType.CHARACTER_CARD }?.let {
-                        modalJson.decodeFromString(CharacterOpenModalState.serializer(), it).character?.appearanceImage
-                    }
-                    val references = draft.draftAssetPaths + draft.pendingDeletedAssets +
-                        draft.characterPayload?.let(::ownedAssetPaths).orEmpty() + listOfNotNull(modalImage)
-                    references.mapNotNullTo(this) { namespace(File(it).canonicalFile.toPath()) }
-                }
-            }
+            val protectedDirectories = protectedDirectories(remainingDrafts, root)
             val removed = files.filterTo(mutableSetOf()) { file ->
-                val path = File(file).canonicalFile.toPath()
+                val original = File(file)
+                if (!original.isAbsolute) return@filterTo false
+                val path = original.canonicalFile.toPath()
                 val directory = namespace(path) ?: return@filterTo false
                 if (directory in protectedDirectories) return@filterTo false
                 if (requireFileDeletion) {
@@ -136,6 +180,20 @@ class EditorDraftAssetService(private val context: Context) {
 
     fun ownedAssetPaths(card: CharacterCard): List<String> = card.assetPaths()
 
+    // This check can veto automatic cleanup, never authorize deletion of an alias.
+    internal fun mayReferenceDraftAssets(card: CharacterCard): Boolean = try {
+        val files = context.filesDir
+        val root = File(files, "draft_assets").canonicalFile.toPath()
+        ownedAssetPaths(card).any { raw ->
+            val resolved = BackupDataRegistry.canonicalLocalMediaPath(files, raw)
+            File(resolved ?: raw).canonicalFile.toPath().startsWith(root)
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        true // Uncertain references must leave the saved draft available for recovery.
+    }
+
     private suspend fun copyUriToDraft(draftSessionId: String, uri: Uri, fileName: String): String =
         withContext(Dispatchers.IO) {
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
@@ -149,10 +207,20 @@ class EditorDraftAssetService(private val context: Context) {
         }
     }
 
+    // Promotion resolves accepted local spellings. Keep the File(path)-based
+    // deletion predicate unchanged until those callers use the resolved path too.
+    private fun draftSourceFile(path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        return runCatching {
+            val canonical = BackupDataRegistry.canonicalLocalMediaPath(context.filesDir, path)
+                ?: return@runCatching null
+            File(canonical).takeIf { it.toPath().startsWith(draftRoot().canonicalFile.toPath()) }
+        }.getOrNull()
+    }
+
     private fun materializeFile(path: String?, dirName: String): String? {
         return com.example.chatbar.domain.backup.LocalDataMaintenance.access {
-            if (!isDraftAsset(path)) return path
-            val source = File(path!!)
+            val source = draftSourceFile(path) ?: return path
             check(source.isFile && source.length() > 0L) {
                 "草稿资源文件不存在或为空：${source.name}"
             }
