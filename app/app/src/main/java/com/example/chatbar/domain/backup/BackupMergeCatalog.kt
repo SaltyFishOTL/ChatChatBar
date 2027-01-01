@@ -9,15 +9,24 @@ internal data class BackupMergeRecord(
     val file: File, val relative: String, val type: String, val values: Map<String, List<String>>,
     val inlineMediaKeys: Map<String, Set<String>> = emptyMap(),
 ) {
+    internal var structuralValues: Map<List<String>, List<String>>? = null
+    fun identityEntries(): Sequence<Pair<List<String>, List<String>>> = structuralValues?.asSequence()
+        ?.map { it.key to it.value } ?: values.asSequence().filter { '.' !in it.key }.map { listOf(it.key) to it.value }
+    fun valuesAt(path: List<String>): List<String> = structuralValues?.get(path)
+        ?: if (structuralValues == null && path.size == 1 && '.' !in path.single()) values[path.single()].orEmpty() else emptyList()
+    fun textAt(vararg path: String) = valuesAt(path.toList()).firstOrNull()
     fun text(field: String) = values[field]?.firstOrNull()
-    val id get() = text("id")
-    val sessionId get() = text("sessionId")
-    val name get() = text("displayTitleOverride")?.takeIf(String::isNotBlank)
-        ?: text("title") ?: text("name") ?: text("displayName")
+    private fun declaredText(field: String): String? = textAt(field)?.takeIf {
+        BackupIdentityShape.referencePath(type, listOf(field)) != null
+    }
+    val id get() = declaredText("id")
+    val sessionId get() = declaredText("sessionId")
+    val name get() = declaredText("displayTitleOverride")?.takeIf(String::isNotBlank)
+        ?: declaredText("title") ?: declaredText("name") ?: declaredText("displayName")
     val singleton get() = relative.count { it == '/' } == 1
 
     fun hasInlineMediaReference(path: String, fields: List<String>): Boolean {
-        if (inlineMediaKeys.isEmpty() || text("packageRef.fileName") != null) return false
+        if (inlineMediaKeys.isEmpty() || textAt("packageRef", "fileName") != null) return false
         val resourceMap = when (fields) {
             listOf("audioResources"), listOf("voiceMessages", "audioPath") -> "audioResources"
             listOf("imageResources"), listOf("chatBackground"), listOf("messages", "images"),
@@ -38,9 +47,14 @@ internal object BackupMergeCatalog {
         val type = relative.removePrefix("entities/").substringBefore('/').removeSuffix(".json")
         val values = linkedMapOf<String, MutableList<String>>()
         val inlineMediaKeys = mutableMapOf<String, MutableSet<String>>()
+        val structural = linkedMapOf<List<String>, MutableList<String>>()
         file.strictUtf8Reader().use { reader ->
             BackupJsonStream(reader, discardWriter, capturedFields = fields + BackupMergeIdentity.fields, checkActive = checkActive,
-                observeField = { path, value -> values.getOrPut(path.joinToString(".")) { mutableListOf() }.add(value) }
+                captureFieldAt = { path -> BackupIdentityShape.captureField(type, path) },
+                observeField = { path, value ->
+                    values.getOrPut(path.joinToString(".")) { mutableListOf() }.add(value)
+                    structural.getOrPut(path.toList()) { mutableListOf() }.add(value)
+                }
             ) { path, location ->
                 val resourceMap = location.singleOrNull()
                 if (type == "save_slots" && resourceMap in setOf("imageResources", "audioResources") &&
@@ -50,7 +64,7 @@ internal object BackupMergeCatalog {
                 path
             }.copy()
         }
-        BackupMergeRecord(file, relative, type, values, inlineMediaKeys)
+        BackupMergeRecord(file, relative, type, values, inlineMediaKeys).also { it.structuralValues = structural }
     }.toList()
 
     private fun isInlineMediaKey(path: String): Boolean =

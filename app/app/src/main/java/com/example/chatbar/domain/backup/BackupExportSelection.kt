@@ -346,8 +346,9 @@ class BackupExportCatalog internal constructor(
                     file.strictUtf8Reader().use { reader ->
                         BackupJsonStream(reader, discardWriter, capturedFields = captured,
                             captureFieldAt = { path ->
-                                type !in STUDIO_SETTINGS_RECORD_TYPES || path.lastOrNull() !in STUDIO_DRAFT_SETTING_FIELDS ||
-                                    isStudioDraftField(type, path, path.last())
+                                BackupIdentityShape.captureField(type, path) &&
+                                    (type !in STUDIO_SETTINGS_RECORD_TYPES || path.lastOrNull() !in STUDIO_DRAFT_SETTING_FIELDS ||
+                                        isStudioDraftField(type, path, path.last()))
                             },
                             editorDraft = relative.startsWith("entities/edit_drafts/"),
                             observeValue = { path -> explicitKey.takeIf { path == listOf("requiresExplicitApiKey") } },
