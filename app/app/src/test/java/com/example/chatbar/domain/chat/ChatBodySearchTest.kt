@@ -212,4 +212,97 @@ class ChatBodySearchTest {
         assertEquals(limit, search.search("short", "s").total)
         assertEquals("m0", search.search("long-end", "s").hits.single().messageId)
     }
+
+    private suspend fun saveSession(value: ChatSession) =
+        storage.saveEntity("chat_sessions", value.id, value, ChatSession.serializer())
+
+    @Test fun metadataVisibleFieldsOpenOnlyTheirSession() = runTest {
+        session("other")
+        val card = CharacterCard.create("银杏来源").copy(id = "source", botName = "薄荷昵称")
+        storage.saveEntity("character_cards", card.id, card, CharacterCard.serializer())
+        saveSession(ChatSession.create(card.id, "ordinary").copy(id = "s",
+            playerName = "蓝星玩家", playerSetting = "海岛旅人", supplementarySetting = "山间背景",
+            replyLanguage = "回信语言", voiceLanguage = "朗读语言", storyOutlineCoreTone = "仲夏基调"))
+        val before = bytes()
+        for (term in listOf("银杏来源", "薄荷昵称", "蓝星玩家", "海岛旅人", "山间背景", "回信语言", "朗读语言", "仲夏基调")) {
+            val page = search.search(term)
+            assertEquals(term, 1, page.total)
+            val hit = page.hits.single()
+            assertEquals("s", hit.sessionId)
+            assertNull(hit.messageId)
+            assertFalse(hit.snippet.contains(term))
+            assertEquals(0, search.search(term, "s").total)
+        }
+        assertEquals(before, bytes())
+    }
+
+    @Test fun metadataInheritsPerFieldAndTracksEdits() = runTest {
+        suspend fun global(name: String) = storage.saveSingleton("player_setting",
+            PlayerSetting(playerName = name, globalPersona = "全局人设"), PlayerSetting.serializer())
+        global("初始名字")
+        val row = ChatSession.create("card", "neutral").copy(id = "s", playerName = "  ", playerSetting = "本地设定")
+        saveSession(row)
+        assertEquals(1, search.search("初始名字").total)
+        assertEquals(0, search.search("全局人设").total)
+        global("新名字")
+        assertEquals(0, search.search("初始名字").total)
+        assertEquals(1, search.search("新名字").total)
+        saveSession(row.copy(playerName = "当前名字", playerSetting = null))
+        assertEquals(0, search.search("新名字").total)
+        assertEquals(0, search.search("本地设定").total)
+        assertEquals(1, search.search("全局人设").total)
+        assertEquals(1, search.search("当前名字").total)
+    }
+
+    @Test fun metadataSourceUsesCurrentCardOnly() = runTest {
+        session()
+        val card = CharacterCard.create("原卡名称").copy(id = "card")
+        storage.saveEntity("character_cards", card.id, card, CharacterCard.serializer())
+        assertEquals(1, search.search("原卡名称").total)
+        storage.saveEntity("character_cards", card.id, card.copy(name = "新卡名称"), CharacterCard.serializer())
+        assertEquals(0, search.search("原卡名称").total)
+        assertEquals(1, search.search("新卡名称").total)
+        saveSession(ChatSession.create("missing", "still visible").copy(id = "s"))
+        assertEquals(0, search.search("新卡名称").total)
+        assertEquals(1, search.search("still visible").total)
+    }
+
+    @Test fun metadataDoesNotSearchSecretsHiddenFieldsOrCaches() = runTest {
+        saveSession(ChatSession.create("internal-card", "neutral").copy(id = "s", modelId = "internal-model",
+            lastMessagePreview = "cache-token", memoryUpdateError = "private-error", chatBackground = "private-path",
+            imagePromptPreference = "hidden-prompt", roleplayStyle = "hidden-style"))
+        val file = File(dir, "entities/chat_sessions/s.json")
+        file.writeText(file.readText().replaceFirst("{", """{"apiKey":"fake-key","password":"fake-password","secret":"fake-secret","""))
+        assertEquals(1, search.search("neutral").total)
+        for (word in listOf("internal-card", "internal-model", "cache-token", "private-error", "private-path",
+                "hidden-prompt", "hidden-style", "fake-key", "fake-password", "fake-secret", "absent")) {
+            assertEquals(word, 0, search.search(word).total)
+        }
+    }
+
+    @Test fun metadataOneSessionHitAlongsideRealMessages() = runTest {
+        val row = ChatSession.create("card", "neutral").copy(id = "s", playerSetting = "Blue", playerName = "Blue")
+        saveSession(row)
+        message("old", "BLUE body")
+        assertEquals(listOf(null, "old"), search.search(" blue ").hits.map { it.messageId })
+        saveSession(row.copy(title = "blue", displayTitleOverride = "blue title"))
+        assertEquals(2, search.search("blue", limit = 1).total)
+        assertEquals("会话名称", search.search("blue").hits.first().snippet)
+        assertEquals("old", search.search("blue", "s").hits.single().messageId)
+    }
+
+    @Test fun metadataHiddenOutlineAndFreeformPeopleAreExcluded() = runTest {
+        saveSession(ChatSession.create("card", "plain").copy(id = "s", storyOutlineCoreTone = "隐藏基调"))
+        storage.saveSingleton("app_settings", AppSettings(storyOutlineEnabled = false,
+            siliconFlowApiKey = "synthetic-secret-key"), AppSettings.serializer())
+        val card = CharacterCard.create("card name", characters = listOf(CharacterInfo.create("林间人物")))
+            .copy(id = "card", editMode = CharacterEditMode.FREEFORM)
+        storage.saveEntity("character_cards", card.id, card, CharacterCard.serializer())
+        assertEquals(0, search.search("隐藏基调").total)
+        assertEquals(0, search.search("synthetic-secret-key").total)
+        assertEquals(0, search.search("林间人物").total)
+        storage.saveEntity("character_cards", card.id, card.copy(editMode = CharacterEditMode.STRUCTURED),
+            CharacterCard.serializer())
+        assertEquals(1, search.search("林间人物").total)
+    }
 }
