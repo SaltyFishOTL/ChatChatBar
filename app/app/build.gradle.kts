@@ -23,7 +23,7 @@ if (isolatedAndroidTest) {
 android {
     namespace = "com.example.chatbar"
     compileSdk = 36
-    val baseVersionCode = 101
+    val baseVersionCode = 102
     val releaseKeystorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH")
     val releaseKeystorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD")
     val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS")
@@ -53,7 +53,7 @@ android {
             ?: baseVersionCode
         versionName = providers.gradleProperty("CHATBAR_VERSION_NAME")
             .orElse(providers.environmentVariable("CHATBAR_VERSION_NAME"))
-            .orElse("1.4.22")
+            .orElse("1.4.23")
             .get()
         fun configValue(name: String, defaultValue: String = ""): String =
             providers.gradleProperty(name)
