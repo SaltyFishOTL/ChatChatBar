@@ -406,6 +406,50 @@ class WorldBookInheritanceTest {
         assertSplitReplay(listOf(edited, first.first()), pair, bytes)
     }
 
+    @Test fun editedSplitOriginCannotLoseAnExistingBinding(): Unit = runBlocking {
+        val title = "Demo 世界书"
+        books.save(book("u", title, "X", "P", 3))
+        books.save(book("v", "$title (2)", "Y"))
+        cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1, worldBookIds = listOf("u", "v")))
+        val transfer = WorldBookTransferService(books, storage.json)
+        transfer.importNew(transfer.decode(transfer.exportJson("u")))
+        val third = book("w", "Atlas", "W", "W", 1)
+        for (editedTitle in listOf(title, "Custom", "Renamed with third binding")) {
+            val others = if (editedTitle == "Renamed with third binding") {
+                books.save(third)
+                cards.save(CharacterCard("old", "Demo", createdAt = 1, updatedAt = 1, worldBookIds = listOf("u", "v", "w")))
+                listOf(third)
+            } else emptyList()
+            books.save(book("u", editedTitle, "Local X", "P", 3))
+            val rows = listOf(book("a", "", "X", "P", 3), book("b", title, "Y")) + others
+            val before = (books.getAll().map { record("world_books", it.id) } +
+                record("character_cards", "old")).associateWith { it.readBytes() }
+            for (order in listOf(rows, rows.reversed())) {
+                val error = runCatching { load(order, previous = "old", parent = null) }.exceptionOrNull()
+                assertTrue(error is WorldBookBindingConflict)
+                before.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
+                assertEquals(3 + others.size, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+            }
+        }
+    }
+
+    @Test fun unkeyedNumberedTitleKeepsEditsOnOverwrite(): Unit = runBlocking {
+        val rows = listOf(book("a", "Lore", "A"), book("b", "LORE (2)", "C"))
+        val (id, first) = load(rows, parent = null)
+        val numbered = first.last()
+        val duplicate = WorldBookTransferService(books, storage.json).duplicate(numbered.id)
+        val copyFile = record("world_books", duplicate.id)
+        val copyBytes = copyFile.readBytes()
+        books.save(numbered.copy(entries = listOf(numbered.entries.single().copy(content = "Local C"))))
+        for (order in listOf(rows.reversed(), rows)) {
+            val actual = load(order, previous = id, parent = null).second
+            assertEquals(order.map { first[rows.indexOf(it)].id }, actual.map { it.id })
+            assertEquals("Local C", actual.single { it.id == numbered.id }.entries.single().content)
+            assertArrayEquals(copyBytes, copyFile.readBytes())
+            assertEquals(3, WorldBookRepository(JsonFileStorage(app)).getAll().size)
+        }
+    }
+
     @Test fun splitOriginOverwrite() = runBlocking { checkSplitOverwrite(extraCopy = false) }
     @Test fun splitOriginOverwriteWithCopy() = runBlocking { checkSplitOverwrite(extraCopy = true) }
     @Test fun splitOriginOverwriteWithCopyReverse() = runBlocking { checkSplitOverwrite(true, reverse = true) }

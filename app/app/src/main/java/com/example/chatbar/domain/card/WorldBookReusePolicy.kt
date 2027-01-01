@@ -322,8 +322,37 @@ object WorldBookReusePolicy {
             else declaredFallback(sources[i], original, effective, taken, boundIds)
         }
         reserveWeak { i ->
-            if (sources[i].declaredKey() != null) null
-            else nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
+            val row = effective[i]
+            if (sources[i].declaredKey() != null) return@reserveWeak null
+            // Reserve a previously bound numbered original before a weak payload match
+            // can select an unbound copy that still contains its pre-edit text.
+            if (previousBookIds.isNotEmpty() && row.declaredKey() == null &&
+                effective.any { isCopyName(it.name, row.name) } &&
+                original.any { it.id in previousBookIds && it.declaredKey() == null &&
+                    NamePolicy.isSame(it.name, row.name) && it.id !in taken }
+            ) return@reserveWeak null
+            nameFallback(sources[i], original, sources, taken, presetKey, presetVersion)
+        }
+        // A literal numbered title can be a separate, locally edited book. Require the
+        // original card to own both titles, with the base already settled on a different ID.
+        if (previousBookIds.isNotEmpty()) {
+            for (i in titleOrder) {
+                val row = effective[i]
+                if (selected[i] != null || row.declaredKey() != null || row.name.isBlank()) continue
+                val bases = effective.indices.filter { isCopyName(effective[it].name, row.name) }
+                if (bases.isEmpty()) continue
+                val sameTitle = original.filter { NamePolicy.isSame(it.name, row.name) }
+                val prior = sameTitle.filter { it.id in previousBookIds && it.declaredKey() == null && it.id !in taken }
+                if (prior.isEmpty()) continue
+                val owner = prior.singleOrNull() ?: throw WorldBookBindingConflict()
+                val base = bases.singleOrNull()?.let { selected[it] }
+                if (sameTitle.size != 1 || effective.count { NamePolicy.isSame(it.name, row.name) } != 1 ||
+                    base == null || base.id !in previousBookIds || base.id == owner.id ||
+                    !NamePolicy.isSame(base.name, effective[bases.single()].name)
+                ) throw WorldBookBindingConflict()
+                selected[i] = owner
+                taken += owner.id
+            }
         }
         // A generated title is weaker than a real title, even when the latter
         // looks like a default or its numbered copy. Only a settled assignment
@@ -347,6 +376,22 @@ object WorldBookReusePolicy {
         // colliding family to make room for an unproven replacement. An
         // explicit replacement or a smaller package can intentionally remove it.
         if (previousBookIds.isNotEmpty()) {
+            // A generated title and a literal title can compete across source groups.
+            // Checking only groups of size >= 2 misses two singletons swapping owners.
+            for (groups in priorGroups.values) {
+                if (groups.size < 2) continue
+                val family = groups.flatMapTo(mutableSetOf()) { it.rows }
+                // A rename can hide a former owner from the title-based groups.
+                // Discount unrelated bindings that other package rows already retained.
+                val otherIds = selected.indices.filterNot { it in family }.mapNotNull { selected[it]?.id }.toSet()
+                val remaining = previousBookIds - otherIds
+                val oldIds = groups.flatMap { it.bound }.mapTo(mutableSetOf()) { it.id }
+                if (family.size == remaining.size) oldIds.addAll(remaining)
+                if (oldIds.size >= 2 && family.size >= oldIds.size &&
+                    family.any { anchors[it] == null } &&
+                    !family.mapNotNull { selected[it]?.id }.containsAll(oldIds)
+                ) throw WorldBookBindingConflict()
+            }
             for (group in priorGroups.values.flatten()) {
                 if (group.bound.size < 2 || group.rows.size < group.bound.size ||
                     group.rows.all { anchors[it] != null }) continue
