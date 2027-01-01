@@ -62,7 +62,10 @@ class CharacterCardTransferService(
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val source = repository.getById(id) ?: error("角色卡不存在")
             val name = NamePolicy.nextCopyName(source.name, repository.getAll().map { it.name })
-            saveNew(materialize(packageCard(source), UUID.randomUUID().toString(), name))
+            val bindings = mutableMapOf<String, WorldBook>()
+            val packaged = packageCard(source) { bindings[it.id] = it }
+            saveNew(materialize(packaged, UUID.randomUUID().toString(), name,
+                localBindings = bindings, copySource = source))
         }
     }
 
@@ -75,10 +78,20 @@ class CharacterCardTransferService(
         com.example.chatbar.domain.backup.LocalDataMaintenance.access {
             val normalizedPackage = packageData.withoutEmptyCharacterPlaceholders()
             normalizedPackage.validateForImport()
-            val uniqueName = if (repository.getAll().any { NamePolicy.isSame(it.name, requestedName) }) {
-                NamePolicy.nextCopyName(requestedName, repository.getAll().map { it.name })
+            val cards = repository.getAll()
+            val uniqueName = if (cards.any { NamePolicy.isSame(it.name, requestedName) }) {
+                NamePolicy.nextCopyName(requestedName, cards.map { it.name })
             } else NamePolicy.normalize(requestedName)
-            saveNew(materialize(normalizedPackage, UUID.randomUUID().toString(), uniqueName, presetKey, presetVersion))
+            // A prior binding can corroborate a local edit even when the import
+            // regenerated book IDs. A display title alone cannot establish it.
+            val priorPresetBindings = if (presetKey.isNullOrBlank()) emptyList() else cards.asSequence()
+                .filter { it.sourcePresetKey == presetKey && it.sourcePresetVersion == presetVersion }
+                .map { WorldBookReusePolicy.presetBindings(it.name, normalizedPackage.card.name, it.worldBookIds.toSet()) }
+                .toList()
+            saveNew(materialize(
+                normalizedPackage, UUID.randomUUID().toString(), uniqueName, presetKey, presetVersion,
+                priorPresetBindings = priorPresetBindings
+            ))
         }
     }
 
@@ -98,7 +111,8 @@ class CharacterCardTransferService(
                 name = existing.name,
                 presetKey = presetKey,
                 presetVersion = presetVersion,
-                createdAt = existing.createdAt
+                createdAt = existing.createdAt,
+                previousBookIds = existing.worldBookIds.toSet()
             )
             try {
                 repository.save(replacement)
@@ -115,7 +129,7 @@ class CharacterCardTransferService(
         app.deletionCoordinator.deleteCharacter(id)
     }
 
-    private suspend fun packageCard(card: CharacterCard): CharacterCardPackage {
+    private suspend fun packageCard(card: CharacterCard, onBound: (WorldBook) -> Unit = {}): CharacterCardPackage {
         val exportableCharacters = card.characters.filterNot(CharacterPlaceholderPolicy::isEmpty)
         require(exportableCharacters.all { it.name.isNotBlank() }) { "人物名称不能为空" }
         val documents = card.customDocuments.map { doc ->
@@ -202,7 +216,11 @@ class CharacterCardTransferService(
                 ).also { it.validateForImport() }
             },
             worldBooks = (
-                card.worldBookIds.mapNotNull { worldBookRepository.getById(it) } +
+                // Read each binding once. The local witness and the retained
+                // package row must be the same object even for legacy repeats.
+                card.worldBookIds.distinct().mapNotNull { id ->
+                    worldBookRepository.getById(id)?.also { if (it.id == id) onBound(it) }
+                } +
                     listOfNotNull(card.characterBook)
                 ).distinctBy { it.id }
         )
@@ -214,11 +232,37 @@ class CharacterCardTransferService(
         name: String,
         presetKey: String? = null,
         presetVersion: Int? = null,
-        createdAt: Long = System.currentTimeMillis()
+        createdAt: Long = System.currentTimeMillis(),
+        localBindings: Map<String, WorldBook> = emptyMap(),
+        copySource: CharacterCard? = null,
+        previousBookIds: Set<String> = emptySet(),
+        priorPresetBindings: List<WorldBookReusePolicy.Bindings> = emptyList()
     ): CharacterCard {
         val now = System.currentTimeMillis()
         val createdFiles = mutableListOf<File>()
         try {
+            val card = packageData.card
+            val existingWorldBooks = worldBookRepository.getAll()
+            val worldBookNames = existingWorldBooks.map { it.name }.toMutableList()
+            // Package equivalence cannot depend on a local rename or copy number.
+            val packageTitle = "${card.name} 世界书"
+            val fallbackName = "$name 世界书"
+            // A legacy inline alias cannot compete with the file that the source
+            // card actually binds. Resolve that pair exactly as startup would.
+            val boundInline = card.characterBook?.takeIf {
+                copySource != null && it.id.isNotBlank() && it.id in localBindings
+            }
+            val requestedWorldBooks = WorldBookReusePolicy.packagedDependencies(
+                packageData.worldBooks, card.characterBook?.takeIf { boundInline == null },
+                presetKey, presetVersion, packageTitle, localBindings
+            )
+            // Generated copy names must not take a later declaration's original name.
+            val reservedNames = requestedWorldBooks.map { it.name }.filter { it.isNotBlank() }
+            val reusedWorldBooks = WorldBookReusePolicy.reusablePackagedDependencies(
+                requestedWorldBooks, existingWorldBooks, localBindings, presetKey, presetVersion,
+                fallbackName, previousBookIds, priorPresetBindings
+            )
+            // Reject unsafe replacements before creating any attachment or book.
             val imagePathMap = materializeImages(packageData.images, now, createdFiles)
             val docsDir = File(app.filesDir, "documents").also(File::mkdirs)
             val documents = packageData.documents.map { packaged ->
@@ -229,24 +273,27 @@ class CharacterCardTransferService(
                 file.writeText(packaged.content)
                 DocumentInfo.create(packaged.fileName, file.absolutePath, packaged.fileType).copy(id = docId, addedAt = now)
             }
-            val card = packageData.card
-            val availableWorldBooks = worldBookRepository.getAll().toMutableList()
-            val importedWorldBooks = (packageData.worldBooks + listOfNotNull(card.characterBook))
-                .distinctBy { it.id }
-                .map { source ->
-                    WorldBookReusePolicy.findReusable(source, availableWorldBooks)
-                        ?: createImportedWorldBook(
-                            source = source,
-                            cardName = name,
-                            presetKey = presetKey,
-                            presetVersion = presetVersion,
-                            now = now,
-                            existingNames = availableWorldBooks.map { it.name }
-                        ).also {
-                            worldBookRepository.save(it)
-                            availableWorldBooks += it
-                        }
+            val importedWorldBooks = requestedWorldBooks.mapIndexed { index, source ->
+                reusedWorldBooks[index] ?: createImportedWorldBook(
+                    source = source,
+                    cardName = name,
+                    presetKey = presetKey,
+                    presetVersion = presetVersion,
+                    now = now,
+                    existingNames = worldBookNames,
+                    reservedNames = reservedNames
+                ).also {
+                    worldBookRepository.save(it)
+                    worldBookNames += it.name
                 }
+            }
+            val bindings = importedWorldBooks.map { it.id }.toMutableList()
+            if (boundInline != null && copySource != null) {
+                val resolved = EmbeddedBookResolver(worldBookRepository).persist(
+                    copySource, boundInline, localBindings.getValue(boundInline.id)
+                )
+                if (resolved !in bindings) bindings += resolved
+            }
             return CharacterCard(
                 id = id,
                 name = NamePolicy.normalize(name),
@@ -294,7 +341,7 @@ class CharacterCardTransferService(
                 creator = card.creator,
                 characterVersion = card.characterVersion,
                 extensions = card.extensions,
-                worldBookIds = importedWorldBooks.map { it.id },
+                worldBookIds = bindings,
                 defaultFormatCardId = packageData.defaultFormatCard?.let {
                     FormatCardTransferService(formatCardRepository, json).importCharacterDefault(it).id
                 },
@@ -322,24 +369,21 @@ class CharacterCardTransferService(
         presetKey: String?,
         presetVersion: Int?,
         now: Long,
-        existingNames: List<String>
+        existingNames: List<String>,
+        reservedNames: List<String>
     ): WorldBook {
         val fallbackName = "$cardName 世界书"
         val requested = source.name.ifBlank { fallbackName }
-        val worldBookName = if (existingNames.any { NamePolicy.isSame(it, requested) }) {
-            NamePolicy.nextCopyName(requested, existingNames)
+        val reserved = source.name.isBlank() && reservedNames.any { NamePolicy.isSame(it, requested) }
+        val worldBookName = if (reserved || existingNames.any { NamePolicy.isSame(it, requested) }) {
+            NamePolicy.nextCopyName(requested, existingNames + reservedNames)
         } else {
             NamePolicy.normalize(requested)
         }
-        val sourcePresetKey = source.sourcePresetKey?.takeIf { it.isNotBlank() }
-        val resolvedPresetKey = sourcePresetKey ?: presetKey?.takeIf { it.isNotBlank() }
-        val resolvedPresetVersion = if (sourcePresetKey != null) source.sourcePresetVersion else presetVersion
-        return source.copy(
+        return WorldBookReusePolicy.importSource(source, presetKey, presetVersion).copy(
             id = UUID.randomUUID().toString(),
             name = worldBookName,
             entries = source.entries.map { it.copy(id = UUID.randomUUID().toString()) },
-            sourcePresetKey = resolvedPresetKey,
-            sourcePresetVersion = resolvedPresetVersion,
             createdAt = now,
             updatedAt = now
         )

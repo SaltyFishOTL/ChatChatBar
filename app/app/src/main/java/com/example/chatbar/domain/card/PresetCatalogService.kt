@@ -88,18 +88,9 @@ class PresetCatalogService(
                 presetKey = entry.presetKey,
                 presetVersion = entry.version
             )
-            val presetWorldBookIds = if (entry.worldBookPresetKeys.isEmpty()) {
-                emptyList()
-            } else {
-                ChatBarApp.instance.worldBookRepository.getAll()
-                    .filter { it.sourcePresetKey in entry.worldBookPresetKeys }
-                    .map { it.id }
-            }
-            if (presetWorldBookIds.isNotEmpty()) {
-                ChatBarApp.instance.characterRepository.save(
-                    card.copy(worldBookIds = (card.worldBookIds + presetWorldBookIds).distinct())
-                )
-            }
+            // characterPackage resolves declared dependencies, and importNew
+            // returns their selected/materialized local IDs. Do not append all
+            // local versions sharing a source key after that resolution.
             card.id
         }
         PresetType.FORMAT -> formatTransfers.importNew(formatPackage(entry), entry.presetKey, entry.version).id
