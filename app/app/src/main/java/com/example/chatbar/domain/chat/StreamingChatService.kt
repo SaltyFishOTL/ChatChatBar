@@ -39,9 +39,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -52,6 +53,7 @@ import com.example.chatbar.domain.addModelApiAuthorization
 import com.example.chatbar.domain.model.GeminiOpenAiEndpoint
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -63,6 +65,8 @@ private const val PARAM_ENABLE_THINKING = "enable_thinking"
 private const val PARAM_THINKING_BUDGET = "thinking_budget"
 private const val PARAM_MAX_THINKING_TOKENS = "max_thinking_tokens"
 private const val PARAM_REASONING_EFFORT = "reasoning_effort"
+private const val COMMAND_CODE_SESSION_HEADER = "CommandCode-Session-Id"
+private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
 // ========================= 数据模型 =========================
 
@@ -174,7 +178,6 @@ class StreamingChatService(
 ) {
 
     companion object {
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val CONNECT_TIMEOUT = 30L
         private const val READ_TIMEOUT = 120L // SSE 需要较长读取超时
         private const val FINISH_REASON_GRACE_MILLIS = 250L
@@ -193,8 +196,11 @@ class StreamingChatService(
         .build()
     private val scopedEndpointClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
-    private fun requestClient(model: ModelConfig, readTimeoutSeconds: Long? = null): OkHttpClient {
-        val selected = if (model.llmAccountId != null || model.requiresExplicitApiKey) scopedEndpointClient else client
+    private fun requestClient(model: ModelConfig, request: Request, readTimeoutSeconds: Long? = null): OkHttpClient {
+        // OkHttp would otherwise forward custom session headers on cross-host redirects.
+        val scoped = model.llmAccountId != null || model.requiresExplicitApiKey ||
+            request.header(COMMAND_CODE_SESSION_HEADER) != null
+        val selected = if (scoped) scopedEndpointClient else client
         return readTimeoutSeconds?.let { selected.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: selected
     }
 
@@ -252,15 +258,9 @@ class StreamingChatService(
             streamingResponse = true
         )
 
+        val request = buildChatRequest(url, modelConfig.apiKey, sessionId, requestBody, stream = true)
         while (!shouldStop && retryCount <= maxRetries) {
             var retrying = false
-            val request = Request.Builder()
-                .url(url)
-                .addModelApiAuthorization(modelConfig.apiKey)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("Accept", "text/event-stream")
-                .post(requestBody.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
 
             suspendCancellableCoroutine { continuation ->
                 val resumed = AtomicBoolean(false)
@@ -467,7 +467,7 @@ class StreamingChatService(
                     }
                 }
 
-                val eventSource = EventSources.createFactory(requestClient(modelConfig))
+                val eventSource = EventSources.createFactory(requestClient(modelConfig, request))
                     .newEventSource(request, listener)
 
                 continuation.invokeOnCancellation {
@@ -553,17 +553,16 @@ class StreamingChatService(
             experimentalApiMode = experimentalApiMode,
             taskContext = context,
         )
+        val sessionId = context?.taskId ?: UUID.randomUUID().toString()
         val logId = DebugLogManager.startRequest(
-            sessionId = context?.taskId ?: java.util.UUID.randomUUID().toString(),
+            sessionId = sessionId,
             modelName = modelConfig.displayName, apiUrl = url, requestBodyJson = requestBody,
             systemPrompt = "", ragChunks = emptyList(), taskContext = context,
             confirmationText = context?.let { AiTaskMessageAssembler.addedText(messages, it) }.orEmpty(),
             secrets = listOf(modelConfig.apiKey),
             streamingResponse = true
         )
-        val request = Request.Builder().url(url).addModelApiAuthorization(modelConfig.apiKey)
-            .addHeader("Content-Type", "application/json").addHeader("Accept", "text/event-stream")
-            .post(requestBody.toRequestBody(JSON_MEDIA_TYPE)).build()
+        val request = buildChatRequest(url, modelConfig.apiKey, sessionId, requestBody, stream = true)
         val lock = Any()
         val progress = currentCoroutineContext()[AiStreamProgress]
         progress?.start(logId, context, modelConfig.displayName.ifBlank { modelConfig.modelName })
@@ -726,7 +725,7 @@ class StreamingChatService(
                 }
             }
         }
-        val requestClient = requestClient(modelConfig, readTimeoutSeconds)
+        val requestClient = requestClient(modelConfig, request, readTimeoutSeconds)
         val eventSource = EventSources.createFactory(requestClient).newEventSource(request, listener)
         // Heartbeats/comments keep socket reads alive without advancing the model output.
         val inactivitySeconds = readTimeoutSeconds ?: READ_TIMEOUT
@@ -798,8 +797,9 @@ class StreamingChatService(
             isolatedTaskParameters = isolatedTaskParameters, responseFormatJson = responseFormatJson,
             experimentalApiMode = experimentalApiMode, taskContext = context,
         )
+        val sessionId = context?.taskId ?: UUID.randomUUID().toString()
         val logId = DebugLogManager.startRequest(
-            sessionId = context?.taskId ?: java.util.UUID.randomUUID().toString(),
+            sessionId = sessionId,
             modelName = modelConfig.displayName, apiUrl = url, requestBodyJson = requestBody,
             systemPrompt = "", ragChunks = emptyList(), taskContext = context,
             confirmationText = context?.let { AiTaskMessageAssembler.addedText(messages, it) }.orEmpty(),
@@ -807,10 +807,8 @@ class StreamingChatService(
         )
         try {
             val body = suspendCancellableCoroutine<String> { continuation ->
-                val request = Request.Builder().url(url).addModelApiAuthorization(modelConfig.apiKey)
-                    .addHeader("Content-Type", "application/json")
-                    .post(requestBody.toRequestBody(JSON_MEDIA_TYPE)).build()
-                val requestClient = requestClient(modelConfig, readTimeoutSeconds)
+                val request = buildChatRequest(url, modelConfig.apiKey, sessionId, requestBody, stream = false)
+                val requestClient = requestClient(modelConfig, request, readTimeoutSeconds)
                 val call = requestClient.newCall(request)
                 continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
@@ -1234,6 +1232,31 @@ private val ISOLATED_TASK_PARAMETER_KEYS = THINKING_PARAMETER_KEYS + OUTPUT_TOKE
     "repetition_penalty",
     "seed"
 )
+
+internal fun buildChatRequest(
+    url: String,
+    apiKey: String,
+    sessionId: String,
+    requestBody: String,
+    stream: Boolean
+): Request {
+    val endpoint = url.toHttpUrl()
+    val builder = Request.Builder().url(endpoint)
+        .addModelApiAuthorization(apiKey)
+        .addHeader("Content-Type", "application/json")
+        .post(requestBody.toRequestBody(JSON_MEDIA_TYPE))
+    if (stream) builder.header("Accept", "text/event-stream")
+    if (endpoint.isHttps && endpoint.host == "api.commandcode.ai" && endpoint.port == 443) {
+        // Keep imported IDs stable without sending arbitrary local text in HTTP headers.
+        val id = if (sessionId.isBlank()) {
+            UUID.randomUUID()
+        } else {
+            UUID.nameUUIDFromBytes("chatbar:commandcode:$sessionId".toByteArray())
+        }
+        builder.header(COMMAND_CODE_SESSION_HEADER, id.toString())
+    }
+    return builder.build()
+}
 
 internal fun ModelConfig.chatCompletionsUrl(): String {
     val requestBaseUrl = GeminiOpenAiEndpoint.resolve(baseUrl) ?: baseUrl.trimEnd('/')
