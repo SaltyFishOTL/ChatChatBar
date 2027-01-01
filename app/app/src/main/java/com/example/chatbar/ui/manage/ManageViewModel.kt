@@ -218,10 +218,15 @@ class ManageViewModel : ViewModel() {
         viewModelScope.launch {
             var discarded = false
             val errorMessage = try {
-                check(editorDraftRepository.deleteIfUnchanged(draft)) { "草稿已更新，请重新确认" }
-                discarded = true
-                editorDraftRepository.withDraftsForAssetCleanup { remaining ->
-                    editorDraftAssetService.deleteUnreferencedDraftAssets(remaining, sessions = listOf(draft.draftSessionId))
+                com.example.chatbar.domain.backup.LocalDataMaintenance.access {
+                    val retirement = editorDraftAssetService.prepareRetirement(
+                        sessions = listOf(draft.draftSessionId), discardedDraft = draft)
+                    if (!editorDraftRepository.deleteIfUnchanged(draft)) {
+                        editorDraftAssetService.cancelRetirement(retirement)
+                        error("草稿已更新，请重新确认")
+                    }
+                    discarded = true
+                    editorDraftAssetService.completeRetirement(retirement, editorDraftRepository)
                 }
                 null
             } catch (cancelled: CancellationException) {

@@ -339,9 +339,11 @@ class CharacterEditViewModel(
         val oldCard: CharacterCard?,
         val savedCard: CharacterCard,
         val consumedDraft: EditorDraft?,
+        var retirementId: String? = null,
     )
     private var committedDraftCleanup by mutableStateOf<CommittedDraftCleanup?>(null)
     val isDraftCleanupPending: Boolean get() = committedDraftCleanup != null
+    val missingRetirementSnapshot: Boolean get() = committedDraftCleanup?.let { it.retirementId == null } == true
 
     private val _indexingStatus = MutableStateFlow<String?>(null)
     val indexingStatus: StateFlow<String?> = _indexingStatus.asStateFlow()
@@ -672,7 +674,14 @@ class CharacterEditViewModel(
                     // Management owns the selected row and its assets. A recovery draft can have a different target row.
                     reset()
                 } else {
-                    deleteCharacterDraftAndAssets(loadedDraft ?: restoreDraft) { reset() }
+                    val draft = loadedDraft ?: restoreDraft
+                    val retirement = prepareDraftCleanup(draft)
+                    if (draft != null && !draftRepository.deleteIfUnchanged(draft)) {
+                        draftAssetService.cancelRetirement(retirement)
+                        error("草稿已更新，请重新确认")
+                    }
+                    reset()
+                    draftAssetService.completeRetirement(retirement, draftRepository)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -791,9 +800,7 @@ class CharacterEditViewModel(
             }
             val effectiveCard = characterRepository.getById(card.id) ?: card
             _characterCard.value = effectiveCard
-            // Keep editable state in sync with the persisted card: state vars still
-            // reference draft-asset paths, but the draft session dir is deleted below,
-            // so a later save would fail to materialize those files.
+            // The editor must use the persisted paths before consumed draft files can retire.
             avatar = effectiveCard.avatar
             chatBackground = effectiveCard.chatBackground
             chatBackgroundImages = effectiveCard.chatBackgroundImages
@@ -823,10 +830,14 @@ class CharacterEditViewModel(
 
     private suspend fun completeCommittedDraftCleanup(cleanup: CommittedDraftCleanup): Boolean {
         return try {
-            deleteCharacterDraftAndAssets(cleanup.consumedDraft, requireFileDeletion = true) {
-                // Consumed drafts no longer retain images removed by this save; other drafts still do.
-                cleanupAfterCharacterSave(cleanup.oldCard, cleanup.savedCard)
+            // Freeze all staged candidates once, before consuming the draft. Retry only this request.
+            // If the first freeze failed there is no evidence for deleting any staged bytes.
+            if (committedDraftCleanup == null) {
+                cleanup.retirementId = prepareDraftCleanup(cleanup.consumedDraft, cleanup)
             }
+            cleanup.consumedDraft?.let { draftRepository.deleteIfUnchanged(it) }
+            cleanupAfterCharacterSave(cleanup.oldCard, cleanup.savedCard)
+            cleanup.retirementId?.let { draftAssetService.completeRetirement(it, draftRepository) }
             loadedDraft = null
             ignoredDraft = null
             draftSavedAt = null
@@ -847,22 +858,20 @@ class CharacterEditViewModel(
         }
     }
 
-    private suspend fun deleteCharacterDraftAndAssets(
-        draft: EditorDraft?,
-        requireFileDeletion: Boolean = false,
-        afterDeletingDraft: suspend () -> Unit,
-    ) {
-        draft?.let { draftRepository.deleteIfUnchanged(it) }
-        afterDeletingDraft()
-        draftRepository.withDraftsForAssetCleanup { remaining ->
-            draftAssetService.deleteUnreferencedDraftAssets(
-                remaining,
-                sessions = listOfNotNull(draft?.draftSessionId, draftSessionId),
-                files = (draft?.draftAssetPaths.orEmpty() +
-                    draft?.characterPayload?.let(draftAssetService::ownedAssetPaths).orEmpty()).toSet(),
-                requireFileDeletion = requireFileDeletion,
-            )
+    private suspend fun prepareDraftCleanup(draft: EditorDraft?, save: CommittedDraftCleanup? = null): String {
+        val files = buildSet {
+            addAll(draft?.draftAssetPaths.orEmpty())
+            addAll(draft?.characterPayload?.let(draftAssetService::ownedAssetPaths).orEmpty())
+            if (save != null) {
+                addAll(removedCharacterAssets(save.oldCard, save.savedCard).filter(draftAssetService::isDraftAsset))
+            }
         }
+        return draftAssetService.prepareRetirement(
+            sessions = listOfNotNull(draft?.draftSessionId, draftSessionId),
+            files = files,
+            requireFileDeletion = save != null,
+            discardedDraft = draft,
+        )
     }
 
     private fun isRedundantDraft(card: CharacterCard, draft: EditorDraft): Boolean {
@@ -883,9 +892,7 @@ class CharacterEditViewModel(
                 restoreConflict = restoreDraft?.let { draftRepository.isChanged(baseCard, it) } == true
                 return
             }
-            draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.cleanupRedundantSnapshot(draft, remaining, ChatBarApp.instance.jsonFileStorage)
-            }
+            draftAssetService.cleanupRedundantSnapshot(draft, draftRepository)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -1042,9 +1049,7 @@ class CharacterEditViewModel(
         val removed = removedDraftDocuments - retainedPaths.toSet()
         if (removed.isEmpty()) return
         try {
-            val reclaimed = draftRepository.withDraftsForAssetCleanup { remaining ->
-                draftAssetService.deleteUnreferencedDraftAssets(remaining, files = removed)
-            }
+            val reclaimed = draftAssetService.deleteUnreferencedDraftAssets(draftRepository, files = removed)
             removedDraftDocuments.removeAll(reclaimed)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -2763,18 +2768,16 @@ class CharacterEditViewModel(
         }
     }
 
-    private suspend fun cleanupAfterCharacterSave(oldCard: CharacterCard?, newCard: CharacterCard) {
+    private fun removedCharacterAssets(oldCard: CharacterCard?, newCard: CharacterCard): Set<String> {
         val oldAssets = oldCard?.let(draftAssetService::ownedAssetPaths).orEmpty().toSet()
         val newAssets = draftAssetService.ownedAssetPaths(newCard).toSet()
-        val removedAssets = oldAssets - newAssets + pendingDeletedAssets
-        if (removedAssets.isNotEmpty()) {
-            val stagedAssets = removedAssets.filter(draftAssetService::isDraftAsset).toSet()
-            CharacterMediaCleanup.deleteUnreferenced(ChatBarApp.instance.jsonFileStorage, removedAssets - stagedAssets)
-            if (stagedAssets.isNotEmpty()) {
-                draftRepository.withDraftsForAssetCleanup { remaining ->
-                    draftAssetService.deleteUnreferencedDraftAssets(remaining, files = stagedAssets)
-                }
-            }
+        return oldAssets - newAssets + pendingDeletedAssets
+    }
+
+    private suspend fun cleanupAfterCharacterSave(oldCard: CharacterCard?, newCard: CharacterCard) {
+        val persistent = removedCharacterAssets(oldCard, newCard).filterNot(draftAssetService::isDraftAsset).toSet()
+        if (persistent.isNotEmpty()) {
+            CharacterMediaCleanup.deleteUnreferenced(ChatBarApp.instance.jsonFileStorage, persistent)
         }
 
         val newDocsById = newCard.customDocuments.associateBy { it.id }
@@ -3250,8 +3253,6 @@ class CharacterEditViewModel(
         viewModelScope.launch {
             _isSaving.value = true
             try {
-                val localFile = draftAssetService.newDraftFile(draftSessionId, "img_${UUID.randomUUID()}.jpg")
-
                 val savedPath = withContext(Dispatchers.IO) {
                     val source = decodeBitmapFromUri(uri)
                     val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
@@ -3271,11 +3272,12 @@ class CharacterEditViewModel(
                             }
                             novelAiImageStorage.save(draftSessionId, bytes)
                         } else {
-                            localFile.outputStream().use { stream ->
-                                check(output.compress(Bitmap.CompressFormat.JPEG, 92, stream)) { "图片裁剪保存失败" }
+                            draftAssetService.writeDraftFile(draftSessionId, "img_${UUID.randomUUID()}.jpg") { localFile ->
+                                localFile.outputStream().use { stream ->
+                                    check(output.compress(Bitmap.CompressFormat.JPEG, 92, stream)) { "图片裁剪保存失败" }
+                                }
+                                check(localFile.exists() && localFile.length() > 0L) { "图片裁剪保存失败" }
                             }
-                            check(localFile.exists() && localFile.length() > 0L) { "图片裁剪保存失败" }
-                            localFile.absolutePath
                         }
                     } finally {
                         source.recycle()

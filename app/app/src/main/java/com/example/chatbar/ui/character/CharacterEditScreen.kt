@@ -1605,7 +1605,10 @@ fun CharacterEditScreen(
             dismiss = { CbButton("退出编辑", onBack, variant = ButtonVariant.Ghost) },
             confirm = { CbButton("重试清理", { viewModel.saveCharacterCard(onBack) }) }
         ) {
-            CbText("旧草稿的清理未完成，草稿资源已保留。")
+            CbText(
+                if (viewModel.missingRetirementSnapshot) "无法确认暂存文件的原始版本。重试会清理旧草稿记录，保留暂存文件。"
+                else "旧草稿的清理未完成。重试只会清理原清单中未被使用且版本未变的暂存文件。"
+            )
         }
     }
     if (isSaving) {
