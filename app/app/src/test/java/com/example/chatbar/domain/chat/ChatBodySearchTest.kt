@@ -291,6 +291,40 @@ class ChatBodySearchTest {
         assertEquals("old", search.search("blue", "s").hits.single().messageId)
     }
 
+    @Test fun titleMatchSurvivesNewerInheritedMatches() = runTest {
+        storage.saveSingleton("player_setting", PlayerSetting(globalPersona = "Blue"), PlayerSetting.serializer())
+        saveSession(ChatSession.create("card", "Blue").copy(id = "old", updatedAt = 1))
+        repeat(3) { saveSession(ChatSession.create("card", "Neutral").copy(id = "s$it", updatedAt = 2L + it)) }
+        message("body", "Blue", "old")
+        val page = search.search("Blue", limit = 2)
+        assertEquals("old", page.hits.first().sessionId)
+        assertEquals("body", page.hits.last().messageId)
+    }
+
+    @Test fun inheritedHitsLeaveRoomForMessagesAndUnusedCapacityIsShared() = runTest {
+        storage.saveSingleton("player_setting", PlayerSetting(globalPersona = "Blue"), PlayerSetting.serializer())
+        repeat(5) { session("s$it") }
+        message("body", "Blue", owner = "s0")
+        val page = search.search("Blue", limit = 4)
+        assertEquals(6, page.total)
+        assertEquals(4, page.hits.size)
+        assertEquals("body", page.hits.last().messageId)
+        repeat(5) { message("recent$it", "Blue", "s0", it + 10L) }
+        assertEquals(listOf(null, null, "recent4", "recent3"), search.search("Blue", limit = 4).hits.map { it.messageId })
+    }
+
+    @Test fun unreadableCardReportsPartialResultsAndStillFindsMessages() = runTest {
+        session()
+        message("body", "Blue")
+        val file = File(dir, "entities/character_cards/card.json")
+        file.parentFile!!.mkdirs()
+        file.writeText("{")
+        val page = search.search("Blue")
+        assertTrue(page.incompleteMetadata)
+        assertEquals("body", page.hits.single().messageId)
+        assertFalse(search.search("Blue", "s").incompleteMetadata)
+    }
+
     @Test fun metadataHiddenOutlineAndFreeformPeopleAreExcluded() = runTest {
         saveSession(ChatSession.create("card", "plain").copy(id = "s", storyOutlineCoreTone = "隐藏基调"))
         storage.saveSingleton("app_settings", AppSettings(storyOutlineEnabled = false,

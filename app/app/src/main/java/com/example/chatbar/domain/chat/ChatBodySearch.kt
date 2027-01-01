@@ -20,9 +20,10 @@ private data class SearchMessageOwner(val sessionId: String)
 
 data class ChatSearchHit(
     val sessionId: String, val messageId: String?, val title: String,
-    val snippet: String, val role: MessageRole?, val createdAt: Long
+    val snippet: String, val role: MessageRole?, val createdAt: Long,
+    val titleMatch: Boolean = false
 )
-data class ChatSearchPage(val hits: List<ChatSearchHit>, val total: Int, val limit: Int)
+data class ChatSearchPage(val hits: List<ChatSearchHit>, val total: Int, val limit: Int, val incompleteMetadata: Boolean = false)
 
 /** Full persisted current bodies, independent of the visible/paged chat window. No writes or API calls. */
 class ChatBodySearch(private val storage: JsonFileStorage) {
@@ -35,19 +36,27 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
             if (needle.isEmpty()) return@withContext ChatSearchPage(emptyList(), 0, limit)
             data class Session(val id: String, val title: String)
             val sessions = linkedMapOf<String, Session>()
-            val order = compareBy<ChatSearchHit> { it.messageId != null }
+            val order = compareByDescending<ChatSearchHit> { it.titleMatch }
                 .thenByDescending { it.createdAt }.thenBy { it.sessionId }.thenBy { it.messageId }
-            val hits = TreeSet(order)
+            val sessionHits = TreeSet(order)
+            val messageHits = TreeSet(order)
             var total = 0
-            fun add(hit: ChatSearchHit) { total++; hits.add(hit); if (hits.size > limit) hits.pollLast() }
+            fun add(hit: ChatSearchHit) {
+                total++
+                val hits = if (hit.messageId == null) sessionHits else messageHits
+                hits.add(hit)
+                if (hits.size > limit) hits.pollLast()
+            }
             val metadata = if (sessionId == null) SessionMetadataSearch(storage, needle) else null
             suspend fun acceptSession(session: ChatSession) {
                 currentCoroutineContext().ensureActive()
                 if (sessionId == null || session.id == sessionId) {
                     val title = session.displayTitleOverride?.takeIf { it.isNotBlank() } ?: session.title
                     sessions[session.id] = Session(session.id, title)
-                    metadata?.match(session)?.let { label ->
-                        add(ChatSearchHit(session.id, null, title, label, null, session.updatedAt))
+                    if (metadata != null) {
+                        val titleMatch = session.title.contains(needle, true) || title.contains(needle, true)
+                        val label = if (titleMatch) "会话名称" else metadata.match(session)
+                        if (label != null) add(ChatSearchHit(session.id, null, title, label, null, session.updatedAt, titleMatch))
                     }
                 }
             }
@@ -60,7 +69,7 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                         acceptSession(session)
                     }
             }
-            if (sessions.isEmpty()) return@withContext ChatSearchPage(hits.toList(), total, limit)
+            if (sessions.isEmpty()) return@withContext ChatSearchPage(emptyList(), 0, limit)
             suspend fun acceptMessage(message: ChatMessage) {
                 currentCoroutineContext().ensureActive()
                 val owner = sessions[message.sessionId]
@@ -87,7 +96,10 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
                     if (message != null) acceptMessage(message)
                 }
             }
-            ChatSearchPage(hits.toList(), total, limit)
+            // Keep both categories visible. Either category can use the other's spare capacity.
+            val sessionCount = minOf(sessionHits.size, limit - minOf(messageHits.size, limit / 2))
+            val hits = sessionHits.take(sessionCount) + messageHits.take(limit - sessionCount)
+            ChatSearchPage(hits, total, limit, metadata?.incomplete == true)
         }
 
     private fun snippet(text: String, index: Int, length: Int): String {
@@ -101,6 +113,8 @@ class ChatBodySearch(private val storage: JsonFileStorage) {
 
 /** Per-query allowlist. Only the matching label is shown, never the underlying setting. */
 private class SessionMetadataSearch(private val storage: JsonFileStorage, private val needle: String) {
+    var incomplete = false
+        private set
     private var cardIds: Set<String>? = null
     private val matches = mutableMapOf<String, Boolean>()
     private var player: PlayerSetting? = null
@@ -109,11 +123,11 @@ private class SessionMetadataSearch(private val storage: JsonFileStorage, privat
     private fun String?.matchesText() = this?.contains(needle, ignoreCase = true) == true
 
     suspend fun match(session: ChatSession): String? {
-        if (session.title.matchesText() || session.displayTitleOverride.matchesText()) return "会话名称"
         if (session.playerName.isNullOrBlank() || session.playerSetting.isNullOrBlank()) {
             if (player == null) player = try {
                 storage.loadSingleton("player_setting", PlayerSetting.serializer()) ?: PlayerSetting()
             } catch (_: JsonFileStorage.SingletonReadException) {
+                incomplete = true
                 PlayerSetting()
             }
         }
@@ -134,6 +148,7 @@ private class SessionMetadataSearch(private val storage: JsonFileStorage, privat
     private suspend fun showOutline(): Boolean = outlineVisible ?: try {
         storage.loadSingleton("app_settings", AppSettings.serializer())?.storyOutlineEnabled ?: true
     } catch (_: JsonFileStorage.SingletonReadException) {
+        incomplete = true
         false
     }.also { outlineVisible = it }
 
@@ -142,10 +157,17 @@ private class SessionMetadataSearch(private val storage: JsonFileStorage, privat
         val ids = cardIds ?: try {
             storage.listEntityIdsUncached("character_cards").toHashSet()
         } catch (_: java.io.IOException) {
+            incomplete = true
             emptySet<String>()
         }.also { cardIds = it }
         if (id !in ids) return false
-        val card = storage.loadEntity("character_cards", id, CharacterCard.serializer())
+        val card = try {
+            storage.loadEntity("character_cards", id, CharacterCard.serializer(), requireReadable = true)
+        } catch (_: java.io.IOException) {
+            incomplete = true
+            null
+        }
+        if (card != null && card.id != id) incomplete = true
         val found = card != null && card.id == id && (
             card.name.matchesText() || card.effectiveBotName.matchesText() ||
                 (card.editMode == CharacterEditMode.STRUCTURED && card.characters.any { it.name.matchesText() })
