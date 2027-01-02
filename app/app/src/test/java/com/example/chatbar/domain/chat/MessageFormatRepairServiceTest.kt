@@ -341,6 +341,64 @@ class MessageFormatRepairServiceTest {
         }
     }
 
+    @Test
+    fun `standalone refusal remaining after stripping thinking block fails with REFUSAL without retry or overwriting original`() = runBlocking {
+        val refusalContent = "<think>检查</think>\n抱歉，我无法完成这个请求。"
+        val jsonCompletion = """{"choices":[{"message":{"content":${kotlinx.serialization.json.JsonPrimitive(refusalContent)}},"finish_reason":"stop"}]}"""
+        val sseCompletion = sseBody(
+            """{"choices":[{"delta":{"content":${kotlinx.serialization.json.JsonPrimitive(refusalContent)}},"finish_reason":"stop"}]}"""
+        )
+        for ((contentType, payload) in listOf(
+            "application/json; charset=utf-8" to jsonCompletion,
+            "text/event-stream; charset=utf-8" to sseCompletion
+        )) {
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            val bodies = CopyOnWriteArrayList<String>()
+            server.createContext("/v1/chat/completions") { exchange ->
+                bodies += exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val bytes = payload.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", contentType)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+            try {
+                val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+                val model = ModelConfig(
+                    id = "m-refusal",
+                    displayName = "Refusal",
+                    baseUrl = "http://127.0.0.1:${server.address.port}/v1",
+                    apiKey = "test-key",
+                    modelName = "thinking-model",
+                    createdAt = 0
+                )
+                val events = service.streamRepair("原本的无菜单消息", "格式规则", null, model).toList()
+                assertEquals(1, bodies.size)
+                assertFalse(events.any { it === StreamEvent.Done })
+                val error = events.filterIsInstance<StreamEvent.Error>().single()
+                assertEquals(com.example.chatbar.domain.prompt.AiTaskFailureKind.REFUSAL, error.failureKind)
+
+                // Applying failedAttemptNotice keeps the original message and any existing undo/redo recovery pair intact.
+                val priorMessage = MessageFormatRepairPolicy.replaceCurrentDisplayContent(
+                    message = com.example.chatbar.data.local.entity.ChatMessage.create(
+                        sessionId = "s",
+                        role = com.example.chatbar.data.local.entity.MessageRole.ASSISTANT,
+                        content = "更早原消息"
+                    ),
+                    replacement = "原本的无菜单消息",
+                    notice = MessageFormatRepairPolicy.completedRepairNotice("更早原消息", "原本的无菜单消息")
+                )
+                val failed = priorMessage.copy(
+                    formatRepairNotice = MessageFormatRepairPolicy.failedAttemptNotice(priorMessage, error.message)
+                )
+                assertEquals("原本的无菜单消息", failed.displayContent)
+                assertEquals("更早原消息", MessageFormatRepairPolicy.restoreOriginal(failed)?.displayContent)
+            } finally {
+                server.stop(0)
+            }
+        }
+    }
+
     private suspend fun withMockSseServer(
         responses: List<String>,
         block: suspend (baseUrl: String, requestBodies: List<String>) -> Unit

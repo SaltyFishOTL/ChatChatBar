@@ -407,17 +407,9 @@ class StreamingChatService(
                             )
                             if (!effectiveRawContent.isNullOrEmpty()) receivedRawContent.append(effectiveRawContent)
                             if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
-                            val effectiveToolCalls = if (
-                                parsedDelta.isFullMessageSnapshot && toolDecoder != null && toolDecoder.hasToolCalls
-                            ) {
-                                null
-                            } else {
-                                parsedDelta.toolCalls
-                            }
                             val rawDelta = parsedDelta.copy(
                                 content = effectiveRawContent,
-                                reasoningContent = effectiveReasoning,
-                                toolCalls = effectiveToolCalls
+                                reasoningContent = effectiveReasoning
                             )
                             if (!rawDelta.content.isNullOrEmpty() || !rawDelta.reasoningContent.isNullOrEmpty() ||
                                 !rawDelta.toolCalls.isNullOrEmpty() || rawDelta.finishReason != null
@@ -430,7 +422,11 @@ class StreamingChatService(
                                 lastMeaningfulEvent.set(System.nanoTime())
                             }
                             val delta = if (toolDecoder == null) rawDelta else rawDelta.copy(
-                                content = toolDecoder.append(rawDelta.content, rawDelta.toolCalls)
+                                content = toolDecoder.append(
+                                    rawDelta.content,
+                                    rawDelta.toolCalls,
+                                    isFullSnapshot = parsedDelta.isFullMessageSnapshot
+                                )
                             )
                             if (toolDecoder != null) {
                                 if (!toolDecoder.hasToolCalls && !rawDelta.content.isNullOrEmpty()) {
@@ -625,13 +621,17 @@ class StreamingChatService(
                             return
                         }
 
-                        // 仅在尚未收到任何输出前，对安全可重试的瞬时网络/网关故障自动退避重试，避免重复输出与重复计费
-                        if (retryCount < maxRetries && !receivedAnyOutput.get() && isRetryablePreOutputFailure(response, body, t)) {
+                        // 仅在尚未收到任何输出前，对安全可重试的瞬时网络/网关故障自动退避重试，避免重复输出与重复计费。
+                        // 若服务端通过 Retry-After 明确要求等待超过本地上限，则直接返回带重试时间的限流错误，不提前重复请求。
+                        val serverRetryAfterMillis = response?.header("Retry-After")?.toRetryAfterMillis()
+                        val retryAfterWithinLimit = serverRetryAfterMillis == null || serverRetryAfterMillis <= MAX_RETRY_AFTER_MILLIS
+                        if (retryCount < maxRetries && !receivedAnyOutput.get() && retryAfterWithinLimit &&
+                            isRetryablePreOutputFailure(response, body, t)
+                        ) {
                             abandonAttemptForRetry(eventSource) {
                                 retrying = true
                                 retryCount++
-                                retryDelayMillis = response?.header("Retry-After")?.toRetryAfterMillis()
-                                    ?.coerceIn(500L, MAX_RETRY_AFTER_MILLIS)
+                                retryDelayMillis = serverRetryAfterMillis?.coerceAtLeast(500L)
                                     ?: (retryCount * 1000L)
                                 val reason = response?.code?.let { "HTTP $it" } ?: (t?.javaClass?.simpleName ?: "网络瞬断")
                                 com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
@@ -912,21 +912,17 @@ class StreamingChatService(
                         )
                         if (!effectiveContent.isNullOrEmpty()) receivedRawContent.append(effectiveContent)
                         if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
-                        val effectiveToolCalls = if (
-                            parsedDelta.isFullMessageSnapshot && toolDecoder != null && toolDecoder.hasToolCalls
-                        ) {
-                            null
-                        } else {
-                            parsedDelta.toolCalls
-                        }
                         val rawDelta = parsedDelta.copy(
                             content = effectiveContent,
-                            reasoningContent = effectiveReasoning,
-                            toolCalls = effectiveToolCalls
+                            reasoningContent = effectiveReasoning
                         )
                         if (!rawDelta.content.isNullOrBlank()) lastMeaningfulEvent = System.nanoTime()
                         if (toolDecoder == null) rawDelta else {
-                            val decodedContent = toolDecoder.append(rawDelta.content, rawDelta.toolCalls)
+                            val decodedContent = toolDecoder.append(
+                                rawDelta.content,
+                                rawDelta.toolCalls,
+                                isFullSnapshot = parsedDelta.isFullMessageSnapshot
+                            )
                             if (!toolDecoder.hasToolCalls && !rawDelta.content.isNullOrEmpty()) {
                                 previewedOrdinaryText = true
                                 progress?.replaceContent(logId, toolDecoder.ordinaryContent)
@@ -1480,11 +1476,26 @@ class StreamingChatService(
     }
 
     private fun hasExplicitRefusalSignal(container: JsonObject?): Boolean {
-        val refusal = container?.get("refusal")?.let(::deltaContentText)
+        val refusal = container?.get("refusal")?.let(::extractRefusalText)
         val hasArrayRefusal = (container?.get("content") as? JsonArray)?.any { part ->
-            ((part as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull == "refusal"
+            ((part as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull.equals("refusal", ignoreCase = true)
         } == true
         return !refusal.isNullOrBlank() || hasArrayRefusal
+    }
+
+    private fun extractRefusalText(element: JsonElement?): String? = when (element) {
+        null, is kotlinx.serialization.json.JsonNull -> null
+        is JsonPrimitive -> element.contentOrNull?.takeIf(String::isNotBlank)
+        is JsonObject -> {
+            val text = (element["refusal"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["text"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["content"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["message"] as? JsonPrimitive)?.contentOrNull
+            text?.takeIf(String::isNotBlank)
+                ?: (element["type"] as? JsonPrimitive)?.contentOrNull
+                    ?.takeIf { it.equals("refusal", ignoreCase = true) }
+        }
+        is JsonArray -> element.mapNotNull(::extractRefusalText).joinToString("").takeIf(String::isNotBlank)
     }
 
     private fun extractReasoningFromObject(container: JsonObject?): String? {
@@ -1638,20 +1649,35 @@ private fun ModelConfig.providerFailure(
 ): ModelRequestException {
     val captureProviderText = apiKey.isBlank()
     val status = response?.code
+    val retryAfterMillis = response?.header("Retry-After")?.toRetryAfterMillis()
+    val retryAfterSeconds = retryAfterMillis?.takeIf { it > 0L }?.let { (it + 999L) / 1000L }
     val detail = if (captureProviderText) {
-        (body?.takeIf { it.isNotBlank() } ?: cause?.message)?.take(2000)
+        val base = (body?.takeIf { it.isNotBlank() } ?: cause?.message)?.take(2000)
+        if (retryAfterSeconds != null) {
+            listOfNotNull(base, "请在约 ${retryAfterSeconds} 秒后重试").joinToString("；")
+        } else {
+            base
+        }
     } else when (status) {
         401, 403 -> "请检查模型使用的 API Key 和访问权限"
         404 -> "请检查模型的 API 地址和模型标识"
-        429 -> "服务限制了请求频率，请稍后再试"
+        429 -> if (retryAfterSeconds != null) {
+            "服务限制了请求频率，请在约 ${retryAfterSeconds} 秒后重试"
+        } else {
+            "服务限制了请求频率，请稍后再试"
+        }
         null -> "请检查网络、代理及模型的 API 地址"
-        else -> if (status in 300..399) "请填写服务商最终使用的 API 地址" else null
+        else -> when {
+            status in 300..399 -> "请填写服务商最终使用的 API 地址"
+            retryAfterSeconds != null -> "服务暂时限制了请求，请在约 ${retryAfterSeconds} 秒后重试"
+            else -> null
+        }
     }
     return ModelRequestException(
         message = summary + status?.let { " (HTTP $it)" }.orEmpty() + detail?.let { "：$it" }.orEmpty(),
         httpStatus = status,
         traceId = if (captureProviderText) response?.header("x-request-id") ?: response?.header("x-trace-id") else null,
-        retryAfterMillis = response?.header("Retry-After")?.toRetryAfterMillis(),
+        retryAfterMillis = retryAfterMillis,
         cause = cause.takeIf { captureProviderText }
     )
 }
@@ -1664,7 +1690,21 @@ internal const val MODEL_OUTPUT_TRUNCATED_MESSAGE =
 
 class ModelResponseTruncatedException : RuntimeException(MODEL_OUTPUT_TRUNCATED_MESSAGE)
 
-private fun String.toRetryAfterMillis(): Long? = trim().toLongOrNull()?.times(1000L)
+private fun String.toRetryAfterMillis(nowMillis: Long = System.currentTimeMillis()): Long? {
+    val trimmed = trim()
+    if (trimmed.isEmpty()) return null
+    val seconds = trimmed.toLongOrNull()
+    if (seconds != null) {
+        if (seconds < 0L) return null
+        return if (seconds > Long.MAX_VALUE / 1000L) Long.MAX_VALUE else seconds * 1000L
+    }
+    val parsedMillis = runCatching {
+        java.time.ZonedDateTime.parse(trimmed, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+            .toInstant()
+            .toEpochMilli()
+    }.getOrNull() ?: return null
+    return (parsedMillis - nowMillis).coerceAtLeast(0L)
+}
 
 private val THINKING_CONFLICT_WHEN_DISABLED_KEYS = setOf(
     PARAM_THINKING_BUDGET,

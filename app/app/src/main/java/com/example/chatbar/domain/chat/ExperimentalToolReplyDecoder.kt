@@ -30,17 +30,68 @@ internal class ExperimentalToolReplyDecoder {
     val ordinaryContent: String get() = ordinaryText.toString()
 
     @Synchronized
-    fun append(text: String?, toolCalls: JsonArray?): String? {
+    fun append(text: String?, toolCalls: JsonArray?, isFullSnapshot: Boolean = false): String? {
         check(!completed) { "实验模式回复已经结束" }
         text?.let(ordinaryText::append)
-        toolCalls?.forEachIndexed { position, element ->
-            val item = element as? JsonObject ?: error("实验模式工具调用格式无效")
-            val index = (item["index"] as? JsonPrimitive)?.intOrNull ?: position
-            require(index >= 0) { "实验模式工具调用索引无效" }
-            val call = calls.getOrPut(index) { Call() }
-            val function = item["function"] as? JsonObject ?: return@forEachIndexed
-            (function["name"] as? JsonPrimitive)?.contentOrNull?.let(call.name::append)
-            (function["arguments"] as? JsonPrimitive)?.contentOrNull?.let(call.arguments::append)
+        if (toolCalls != null) {
+            if (isFullSnapshot && calls.isNotEmpty()) {
+                if (toolCalls.isNotEmpty()) {
+                    val seenIndices = mutableSetOf<Int>()
+                    toolCalls.forEachIndexed { position, element ->
+                        val item = element as? JsonObject ?: error("实验模式工具调用格式无效")
+                        val index = (item["index"] as? JsonPrimitive)?.intOrNull ?: position
+                        require(index >= 0) { "实验模式工具调用索引无效" }
+                        require(seenIndices.add(index)) { "实验模式工具快照存在重复索引：$index" }
+                        val function = item["function"] as? JsonObject
+                            ?: error("实验模式工具快照缺少 function 对象")
+                        val incomingName = (function["name"] as? JsonPrimitive)?.contentOrNull
+                        val incomingArgs = (function["arguments"] as? JsonPrimitive)?.contentOrNull
+                        val existing = calls[index]
+                        if (existing == null) {
+                            val call = Call()
+                            incomingName?.let(call.name::append)
+                            incomingArgs?.let(call.arguments::append)
+                            calls[index] = call
+                        } else {
+                            val existingName = existing.name.toString()
+                            if (existingName.isNotEmpty()) {
+                                require(incomingName != null && incomingName.startsWith(existingName)) {
+                                    "实验模式工具快照名称与已接收内容不一致"
+                                }
+                                if (incomingName.length > existingName.length) {
+                                    existing.name.append(incomingName, existingName.length, incomingName.length)
+                                }
+                            } else if (incomingName != null) {
+                                existing.name.append(incomingName)
+                            }
+                            val existingArgs = existing.arguments.toString()
+                            if (existingArgs.isNotEmpty()) {
+                                require(incomingArgs != null && incomingArgs.startsWith(existingArgs)) {
+                                    "实验模式工具快照参数与已接收内容不一致"
+                                }
+                                if (incomingArgs.length > existingArgs.length) {
+                                    existing.arguments.append(incomingArgs, existingArgs.length, incomingArgs.length)
+                                }
+                            } else if (incomingArgs != null) {
+                                existing.arguments.append(incomingArgs)
+                            }
+                        }
+                    }
+                    require(calls.keys.all { it in seenIndices }) {
+                        "实验模式工具快照缺少已接收的工具调用段"
+                    }
+                }
+            } else {
+                toolCalls.forEachIndexed { position, element ->
+                    val item = element as? JsonObject ?: error("实验模式工具调用格式无效")
+                    val index = (item["index"] as? JsonPrimitive)?.intOrNull ?: position
+                    require(index >= 0) { "实验模式工具调用索引无效" }
+                    val call = calls.getOrPut(index) { Call() }
+                    val function = item["function"] as? JsonObject ?: return@forEachIndexed
+                    (function["name"] as? JsonPrimitive)?.contentOrNull?.let(call.name::append)
+                    (function["arguments"] as? JsonPrimitive)?.contentOrNull?.let(call.arguments::append)
+                }
+            }
         }
         // Other calls remain buffered so interleaved parallel calls retain index order.
         val first = calls[0] ?: return null

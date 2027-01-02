@@ -242,20 +242,18 @@ object MessageFormatRepairPolicy {
         stripModelThinkingBlocks(modelOutput, protectedTags).trim() == PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
 
     /**
-     * Checks that format repair preserves existing action options without falsely rejecting:
-     * 1. Repairs that fix a previously malformed/unparseable action-options block when
-     *    [allowMenuRecovery] is true. When [originalActions] is empty and [allowMenuRecovery] is
-     *    false (the original message had no menu), newly invented action menus are rejected.
-     * 2. Purely typographical paired Markdown/whitespace/punctuation formatting tweaks inside
-     *    option text (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). Any wording, negation, number,
-     *    arithmetic operator (`2*100`), or order change is rejected.
+     * Checks that format repair preserves existing action options without falsely rejecting
+     * purely typographical paired Markdown/whitespace/punctuation formatting tweaks inside option
+     * text (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). When [originalActions] is empty (no menu
+     * or no reliably identifiable options), any newly introduced menu is rejected so repairs never
+     * invent or replace options. Any wording, negation, number, arithmetic operator (`2*100`),
+     * count, or order change is rejected.
      */
     fun preservesActionOptions(
         originalActions: List<List<String>>,
-        candidateActions: List<List<String>>,
-        allowMenuRecovery: Boolean = false
+        candidateActions: List<List<String>>
     ): Boolean {
-        if (originalActions.isEmpty()) return allowMenuRecovery || candidateActions.isEmpty()
+        if (originalActions.isEmpty()) return candidateActions.isEmpty()
         if (candidateActions.size != originalActions.size) return false
         return originalActions.zip(candidateActions).all { (origBlock, candBlock) ->
             origBlock.size == candBlock.size &&

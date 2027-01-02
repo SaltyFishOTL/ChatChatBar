@@ -4,6 +4,7 @@ import com.example.chatbar.data.local.entity.ModelConfig
 import com.example.chatbar.domain.prompt.AiTaskContext
 import com.example.chatbar.domain.prompt.AiTaskFailureKind
 import com.example.chatbar.domain.prompt.AiTaskKind
+import com.example.chatbar.domain.prompt.AiTaskRefusalPolicy
 import com.example.chatbar.domain.prompt.AiTaskStage
 import com.example.chatbar.domain.prompt.PromptTemplates
 import kotlinx.coroutines.channels.ProducerScope
@@ -233,21 +234,37 @@ class MessageFormatRepairService(
                             shouldRetryWithoutThinking = canRetryWithoutThinking,
                         )
                     } else {
-                        val strippedOffset = rawNow.length - visibleBody.length
-                        val adjustedPartLengths = MessageFormatRepairPolicy.adjustPartLengthsForStrippedPrefix(
-                            rawText = rawNow,
-                            partLengths = lastRawPartLengths,
-                            strippedPrefixLength = strippedOffset
+                        val postStripRefusal = AiTaskRefusalPolicy.failure(
+                            content = visibleBody,
+                            finishReason = null,
+                            refused = false
                         )
-                        if (visibleBody.length > emittedVisible.length && visibleBody.startsWith(emittedVisible)) {
-                            send(StreamEvent.Delta(visibleBody.substring(emittedVisible.length), adjustedPartLengths))
-                            emittedVisible = visibleBody
-                        } else if (emittedVisible.isEmpty()) {
-                            send(StreamEvent.Delta(visibleBody, adjustedPartLengths))
-                            emittedVisible = visibleBody
+                        if (postStripRefusal != null) {
+                            pendingError = AttemptFailure(
+                                event = StreamEvent.Error(
+                                    message = postStripRefusal.message ?: "模型拒绝执行本次格式修复",
+                                    failureKind = postStripRefusal.kind,
+                                    cause = postStripRefusal,
+                                ),
+                                shouldRetryWithoutThinking = false,
+                            )
+                        } else {
+                            val strippedOffset = rawNow.length - visibleBody.length
+                            val adjustedPartLengths = MessageFormatRepairPolicy.adjustPartLengthsForStrippedPrefix(
+                                rawText = rawNow,
+                                partLengths = lastRawPartLengths,
+                                strippedPrefixLength = strippedOffset
+                            )
+                            if (visibleBody.length > emittedVisible.length && visibleBody.startsWith(emittedVisible)) {
+                                send(StreamEvent.Delta(visibleBody.substring(emittedVisible.length), adjustedPartLengths))
+                                emittedVisible = visibleBody
+                            } else if (emittedVisible.isEmpty()) {
+                                send(StreamEvent.Delta(visibleBody, adjustedPartLengths))
+                                emittedVisible = visibleBody
+                            }
+                            sawDone = true
+                            send(StreamEvent.Done)
                         }
-                        sawDone = true
-                        send(StreamEvent.Done)
                     }
                 }
                 is StreamEvent.Error -> {

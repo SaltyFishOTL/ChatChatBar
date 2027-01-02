@@ -33,13 +33,21 @@ class MacroAndHistoryThinkingStripTest {
     }
 
     @Test
-    fun `stripHistoryThinkingBlocks removes inline thinking tags while keeping fenced code and fallback`() {
-        val mixed = "<think>内部推演</think>\n<think_nya~>猫猫思考</think_nya~>\n\n角色推开了门。\n```xml\n<think>示例代码保留</think>\n```"
+    fun `stripHistoryThinkingBlocks removes inline thinking tags while keeping fenced indented inline code and code blank lines`() {
+        val mixed = "<think>内部推演</think>\n<think_nya~>猫猫思考</think_nya~>\n\n角色推开了门。\n```xml\n<think>示例代码保留</think>\n\n\n\n第二行空行保留\n```"
         val stripped = ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(mixed)
         assertFalse(stripped.contains("内部推演"))
         assertFalse(stripped.contains("猫猫思考"))
         assertTrue(stripped.contains("角色推开了门。"))
-        assertTrue(stripped.contains("<think>示例代码保留</think>"))
+        assertTrue(stripped.contains("<think>示例代码保留</think>\n\n\n\n第二行空行保留"))
+
+        // 4-space indented Markdown code and inline backtick code spans must remain untouched.
+        val indentedAndInline = "示例\n\n    <think>示例内容</think>\n\n行内写法 `<think>行内示例</think>` 也不应消失。"
+        assertEquals(indentedAndInline, ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(indentedAndInline))
+
+        // Removing an outer thinking block must preserve 4-space indentation of a following indented code block.
+        val leadingThenIndented = "<think>外层思考</think>\n\n    <think>缩进示例</think>"
+        assertEquals("    <think>缩进示例</think>", ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(leadingThenIndented))
 
         val onlyThinking = "<think>只有思考</think>"
         assertEquals(onlyThinking, ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(onlyThinking))

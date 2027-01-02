@@ -2625,11 +2625,10 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         }
         val originalActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
             .map { block -> block.options.map { it.text } }
-        val allowMenuRecovery = originalActions.isEmpty() &&
-            RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(repairInput, optionsFormat)
+            .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(repairInput, optionsFormat) }
         val formatCard = listOfNotNull(
             renderedFormatCard,
-            PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() || allowMenuRecovery }
+            PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() }
         ).joinToString("\n\n").takeIf(String::isNotBlank)
         val segmentedFormat = if (appSettings.assistantSegmentedBubblesEnabled) {
             val card = _characterCard.value?.takeIf { it.id == currentSession.characterCardId }
@@ -2729,20 +2728,32 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                             val cleaned = repairEcho.completedBody(
                                 bufferedBody ?: ordinaryPreview ?: repairedPrefix, interrupted = true, partLengths = partLengths,
                             )
-                            val mixedContent = MessageFormatRepairPolicy.progressiveOverlay(
-                                original = originalContent,
-                                repairedPrefix = cleaned,
+                            val cleanedVisible = MessageFormatRepairPolicy.stripModelThinkingBlocks(
+                                output = cleaned,
                                 protectedTags = repairRequest.protectedThinkingTags
                             )
+                            val isStandaloneRefusal = com.example.chatbar.domain.prompt.AiTaskRefusalPolicy.failure(
+                                content = cleanedVisible,
+                                finishReason = null,
+                                refused = false
+                            ) != null
+                            val mixedContent = if (isStandaloneRefusal) originalContent else {
+                                MessageFormatRepairPolicy.progressiveOverlay(
+                                    original = originalContent,
+                                    repairedPrefix = cleaned,
+                                    protectedTags = repairRequest.protectedThinkingTags
+                                )
+                            }
+                            val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
                             val stoppedCandidateActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(
-                                RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat),
+                                stoppedCompleted,
                                 optionsFormat
                             ).map { block -> block.options.map { it.text } }
+                                .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(stoppedCompleted, optionsFormat) }
                             val safeContent = mixedContent.takeIf {
                                 MessageFormatRepairPolicy.preservesActionOptions(
                                     originalActions = originalActions,
-                                    candidateActions = stoppedCandidateActions,
-                                    allowMenuRecovery = allowMenuRecovery
+                                    candidateActions = stoppedCandidateActions
                                 )
                             } ?: originalContent
                             result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
@@ -2758,8 +2769,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                 candidate == repairInput ||
                                     MessageFormatRepairPolicy.preservesActionOptions(
                                         originalActions = originalActions,
-                                        candidateActions = actionItems(candidate),
-                                        allowMenuRecovery = allowMenuRecovery
+                                        candidateActions = actionItems(candidate)
                                     )
                             ) {
                                 "修复结果改动了行动选项，已保留原文"

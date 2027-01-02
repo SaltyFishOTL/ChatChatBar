@@ -761,17 +761,31 @@ class StreamingChatServiceTerminalTest {
     }
 
     @Test
-    fun `experimental streams ignore duplicate final message tool_calls recap after delta tool_calls`() = runBlocking {
+    fun `experimental streams reconcile duplicate expanded and mismatched message tool_calls snapshots`() = runBlocking {
         val expService = StreamingChatService(
             experimentalApiModeEnabled = { true },
             allowCleartextHttp = { true }
         )
-        val payloads = listOf(
+        // 1. Exact duplicate recap after delta tool_calls
+        val duplicateRecap = listOf(
             """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"你好\"}"}}]},"finish_reason":null}]}""",
             """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"你好\"}"}}]},"finish_reason":"tool_calls"}]}""",
             "[DONE]"
         )
-        SseTestServer(payloads).use { server ->
+        // 2. Progressive message snapshot adding a new part (index 1) in final frame
+        val expandedSnapshot = listOf(
+            """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"第一段\"}"}}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"第一段\"}"}},{"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"第二段\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            "[DONE]"
+        )
+        // 3. Mismatched snapshot must fail instead of silently marking partial reply complete
+        val mismatchedSnapshot = listOf(
+            """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"第一段\"}"}}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"篡改段\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            "[DONE]"
+        )
+
+        SseTestServer(duplicateRecap).use { server ->
             val chatEvents = withTimeout(5_000) {
                 expService.streamChat("exp-tool-recap", listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
             }
@@ -779,13 +793,171 @@ class StreamingChatServiceTerminalTest {
             assertEquals(1, chatEvents.count { it is StreamEvent.Done })
             assertFalse(chatEvents.any { it is StreamEvent.Error })
         }
-        SseTestServer(payloads).use { server ->
+        SseTestServer(duplicateRecap).use { server ->
             val textEvents = withTimeout(5_000) {
                 expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
             }
             assertEquals("你好", textEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
             assertEquals(1, textEvents.count { it is StreamEvent.Done })
             assertFalse(textEvents.any { it is StreamEvent.Error })
+        }
+
+        // Expanded snapshot adding index 1 must emit both segments and report complete multipart lengths.
+        var expandedCompletion: ChatReplyCompletion? = null
+        SseTestServer(expandedSnapshot).use { server ->
+            val chatEvents = withTimeout(5_000) {
+                expService.streamChat(
+                    "exp-tool-expanded",
+                    listOf(ChatApiMessage.text("user", "hi")),
+                    model(server.baseUrl),
+                    onReplyCompletion = { expandedCompletion = it }
+                ).toList()
+            }
+            assertEquals("第一段\n第二段", chatEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(listOf(3, 3), expandedCompletion?.toolReplyPartLengths)
+            assertEquals(true, expandedCompletion?.toolReplyCompleted)
+            assertEquals(1, chatEvents.count { it is StreamEvent.Done })
+            assertFalse(chatEvents.any { it is StreamEvent.Error })
+        }
+        SseTestServer(expandedSnapshot).use { server ->
+            val textEvents = withTimeout(5_000) {
+                expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertEquals("第一段\n第二段", textEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(listOf(3, 3), textEvents.filterIsInstance<StreamEvent.Delta>().last().toolReplyPartLengths)
+            assertEquals(1, textEvents.count { it is StreamEvent.Done })
+            assertFalse(textEvents.any { it is StreamEvent.Error })
+        }
+
+        // Mismatched snapshot must report error and never mark complete.
+        var mismatchedCompletion: ChatReplyCompletion? = null
+        SseTestServer(mismatchedSnapshot).use { server ->
+            val chatEvents = withTimeout(5_000) {
+                expService.streamChat(
+                    "exp-tool-mismatch",
+                    listOf(ChatApiMessage.text("user", "hi")),
+                    model(server.baseUrl),
+                    onReplyCompletion = { mismatchedCompletion = it }
+                ).toList()
+            }
+            assertFalse(chatEvents.any { it is StreamEvent.Done })
+            assertTrue(chatEvents.any { it is StreamEvent.Error })
+            assertFalse(mismatchedCompletion?.toolReplyCompleted == true)
+        }
+        SseTestServer(mismatchedSnapshot).use { server ->
+            val textEvents = withTimeout(5_000) {
+                expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertFalse(textEvents.any { it is StreamEvent.Done })
+            assertTrue(textEvents.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `array refusal field with partial content is detected on both SSE and HTTP 200 non-stream fallback`() = runBlocking {
+        val ssePayloads = listOf(
+            """{"choices":[{"delta":{"content":"部分正文","refusal":[{"type":"refusal","text":"拒绝执行"}]},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        val nonStreamJson = """{"choices":[{"message":{"content":"部分正文","refusal":[{"type":"refusal","text":"拒绝执行"}]},"finish_reason":"stop"}]}"""
+
+        SseTestServer(ssePayloads).use { server ->
+            val textEvents = withTimeout(5_000) {
+                service().streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertFalse(textEvents.any { it is StreamEvent.Done })
+            val err = textEvents.filterIsInstance<StreamEvent.Error>().single()
+            assertEquals(com.example.chatbar.domain.prompt.AiTaskFailureKind.REFUSAL, err.failureKind)
+        }
+        SseTestServer(emptyList(), "200 OK", nonStreamJson).use { server ->
+            val textEvents = withTimeout(5_000) {
+                service().streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertFalse(textEvents.any { it is StreamEvent.Done })
+            val err = textEvents.filterIsInstance<StreamEvent.Error>().single()
+            assertEquals(com.example.chatbar.domain.prompt.AiTaskFailureKind.REFUSAL, err.failureKind)
+        }
+        var chatCompletion: ChatReplyCompletion? = null
+        SseTestServer(emptyList(), "200 OK", nonStreamJson).use { server ->
+            withTimeout(5_000) {
+                service().streamChat(
+                    "array-refusal-chat",
+                    listOf(ChatApiMessage.text("user", "hi")),
+                    model(server.baseUrl),
+                    onReplyCompletion = { chatCompletion = it }
+                ).toList()
+            }
+            assertEquals(true, chatCompletion?.refused)
+        }
+        SseTestServer(emptyList(), "200 OK", nonStreamJson).use { server ->
+            val err = withTimeout(5_000) {
+                runCatching {
+                    service().completeText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl))
+                }.exceptionOrNull()
+            }
+            assertTrue(err is com.example.chatbar.domain.prompt.AiTaskRefusalException)
+        }
+    }
+
+    @Test
+    fun `streamChat does not prematurely retry when 429 Retry-After exceeds local limit and retries when within limit`() = runBlocking {
+        // Retry-After: 60 exceeds local 10s cap -> fail immediately after 1 request with retryAfterMillis=60_000.
+        val longLimitResponses = listOf(
+            SseResponse(
+                status = "429 Too Many Requests",
+                body = """{"error":{"message":"rate limited"}}""",
+                isJson = true,
+                headers = mapOf("Retry-After" to "60")
+            ),
+            SseResponse(
+                status = "200 OK",
+                body = """data: {"choices":[{"delta":{"content":"不应触达"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n",
+                isJson = false
+            )
+        )
+        MultiResponseSseServer(longLimitResponses).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "retry-after-60-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals(1, server.requestCount)
+            val err = events.filterIsInstance<StreamEvent.Error>().single()
+            val cause = err.cause as? ModelRequestException
+            assertEquals(60_000L, cause?.retryAfterMillis)
+            assertTrue(err.message.contains("60"))
+        }
+
+        // Retry-After: 1 is within local cap -> waits and retries cleanly.
+        val shortLimitResponses = listOf(
+            SseResponse(
+                status = "429 Too Many Requests",
+                body = """{"error":{"message":"short rate limit"}}""",
+                isJson = true,
+                headers = mapOf("Retry-After" to "1")
+            ),
+            SseResponse(
+                status = "200 OK",
+                body = """data: {"choices":[{"delta":{"content":"限流后成功"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n",
+                isJson = false
+            )
+        )
+        MultiResponseSseServer(shortLimitResponses).use { server ->
+            val start = System.currentTimeMillis()
+            val events = withTimeout(6_000) {
+                service().streamChat(
+                    sessionId = "retry-after-1-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            val elapsed = System.currentTimeMillis() - start
+            assertEquals(2, server.requestCount)
+            assertTrue("Should respect Retry-After >= 900ms, elapsed=$elapsed", elapsed >= 900L)
+            assertEquals("限流后成功", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
         }
     }
 
@@ -848,7 +1020,8 @@ private data class SseResponse(
     val status: String,
     val body: String,
     val isJson: Boolean,
-    val chunkedPayloads: List<Pair<Long, String>> = emptyList()
+    val chunkedPayloads: List<Pair<Long, String>> = emptyList(),
+    val headers: Map<String, String> = emptyMap()
 )
 
 private class MultiResponseSseServer(private val responses: List<SseResponse>) : AutoCloseable {
@@ -902,6 +1075,7 @@ private class MultiResponseSseServer(private val responses: List<SseResponse>) :
                     val headers = buildString {
                         append("HTTP/1.1 ${item.status}\r\n")
                         append("Content-Type: ${if (item.isJson) "application/json" else "text/event-stream"}\r\n")
+                        for ((k, v) in item.headers) append("$k: $v\r\n")
                         append("Content-Length: ${bytes.size}\r\n")
                         append("Connection: close\r\n\r\n")
                     }.toByteArray(Charsets.US_ASCII)

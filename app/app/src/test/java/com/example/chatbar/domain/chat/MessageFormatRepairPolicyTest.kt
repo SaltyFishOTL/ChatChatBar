@@ -70,8 +70,7 @@ class MessageFormatRepairPolicyTest {
         assertTrue(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = emptyList(),
-                candidateActions = listOf(listOf("去图书馆", "回旅店")),
-                allowMenuRecovery = true
+                candidateActions = emptyList()
             )
         )
         assertTrue(
@@ -399,33 +398,44 @@ class MessageFormatRepairPolicyTest {
             )
         )
 
-        // When the original message had no menu (allowMenuRecovery = false), invented menus are rejected.
+        // When the original message had no menu, invented menus are rejected.
         val plainOriginal = "【林青】我们走吧。\n【旁白】雨越下越大。"
-        assertFalse(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(plainOriginal, null))
+        assertTrue(RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(plainOriginal, null).isEmpty())
         assertFalse(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = emptyList(),
-                candidateActions = listOf(listOf("冲进雨中", "回屋避雨")),
-                allowMenuRecovery = false
+                candidateActions = listOf(listOf("冲进雨中", "回屋避雨"))
             )
         )
         assertTrue(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = emptyList(),
-                candidateActions = emptyList(),
-                allowMenuRecovery = false
+                candidateActions = emptyList()
             )
         )
 
-        // Genuine malformed menu allows recovery.
+        // Malformed skipped-number menu extracts recognizable options: fixing structure passes,
+        // while replacing options with unrelated items (e.g. 1. 跳海 / 2. 离开 / 3. 投降) is rejected.
         val malformed = "剧情正文。\n---\n行动选项\n1. 打开大门\n3. 原地等待\n---"
         assertTrue(RoleplayActionOptionsPolicy.blocksBeforeRepair(malformed, null).isEmpty())
-        assertTrue(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(malformed, null))
+        val recoveredMalformed = RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(malformed, null)
+        assertEquals(listOf(listOf("打开大门", "原地等待")), recoveredMalformed)
         assertTrue(
             MessageFormatRepairPolicy.preservesActionOptions(
-                originalActions = emptyList(),
-                candidateActions = listOf(listOf("打开大门", "原地等待")),
-                allowMenuRecovery = true
+                originalActions = recoveredMalformed,
+                candidateActions = listOf(listOf("打开大门", "原地等待"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = recoveredMalformed,
+                candidateActions = listOf(listOf("跳海", "离开", "投降"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = recoveredMalformed,
+                candidateActions = listOf(listOf("跳海", "离开"))
             )
         )
 
@@ -442,8 +452,7 @@ class MessageFormatRepairPolicyTest {
         assertFalse(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = originalActions,
-                candidateActions = alteredStoppedActions,
-                allowMenuRecovery = false
+                candidateActions = alteredStoppedActions
             )
         )
     }
