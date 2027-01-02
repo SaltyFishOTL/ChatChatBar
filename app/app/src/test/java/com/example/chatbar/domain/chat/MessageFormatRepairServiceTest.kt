@@ -399,6 +399,85 @@ class MessageFormatRepairServiceTest {
         }
     }
 
+    @Test
+    fun `experimental sse reasoning-only stop keeps EMPTY retry parity with http 200 json while invalid tool args stay FORMAT`() = runBlocking {
+        val sseReasoningOnly = sseBody(
+            """{"choices":[{"delta":{"reasoning_content":"先思考一下格式"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"finish_reason":"stop"}]}"""
+        )
+        val sseSuccess = sseBody(
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"重试后修复正文\"}"}}]},"finish_reason":"tool_calls"}]}"""
+        )
+        val jsonReasoningOnly = """{"choices":[{"message":{"reasoning_content":"先思考一下格式","content":""},"finish_reason":"stop"}]}"""
+        val jsonSuccess = """{"choices":[{"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"重试后修复正文\"}"}}]},"finish_reason":"tool_calls"}]}"""
+
+        suspend fun runScenario(replies: List<Pair<String, String>>): Pair<List<StreamEvent>, List<String>> {
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            val bodies = CopyOnWriteArrayList<String>()
+            val idx = AtomicInteger(0)
+            server.createContext("/v1/chat/completions") { exchange ->
+                bodies += exchange.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val (contentType, payload) = replies[idx.getAndIncrement().coerceAtMost(replies.lastIndex)]
+                val bytes = payload.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", contentType)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+            return try {
+                val service = MessageFormatRepairService(
+                    StreamingChatService(experimentalApiModeEnabled = { true }, allowCleartextHttp = { true })
+                )
+                val model = ModelConfig(
+                    id = "m-exp-retry",
+                    displayName = "ExpRetry",
+                    baseUrl = "http://127.0.0.1:${server.address.port}/v1",
+                    apiKey = "test-key",
+                    modelName = "thinking-model",
+                    createdAt = 0
+                )
+                service.streamRepair("原正文", "格式规则", null, model).toList() to bodies.toList()
+            } finally {
+                server.stop(0)
+            }
+        }
+
+        val (sseEvents, sseBodies) = runScenario(
+            listOf(
+                "text/event-stream; charset=utf-8" to sseReasoningOnly,
+                "text/event-stream; charset=utf-8" to sseSuccess
+            )
+        )
+        val (jsonEvents, jsonBodies) = runScenario(
+            listOf(
+                "application/json; charset=utf-8" to jsonReasoningOnly,
+                "application/json; charset=utf-8" to jsonSuccess
+            )
+        )
+
+        assertEquals(2, sseBodies.size)
+        assertEquals(2, jsonBodies.size)
+        assertEquals(sseBodies[1], jsonBodies[1])
+        assertTrue(sseBodies[1].contains("\"reasoning_effort\":\"none\"") || sseBodies[1].contains("\"enable_thinking\":false"))
+        assertEquals("重试后修复正文", sseEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+        assertEquals("重试后修复正文", jsonEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+        assertTrue(sseEvents.any { it === StreamEvent.Done })
+        assertTrue(jsonEvents.any { it === StreamEvent.Done })
+
+        // Broken tool arguments remain strictly classified as FORMAT and do not retry.
+        val sseBrokenTool = sseBody(
+            """{"choices":[{"delta":{"reasoning_content":"先想一下","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"半截"}}]},"finish_reason":"tool_calls"}]}"""
+        )
+        val (brokenEvents, brokenBodies) = runScenario(
+            listOf("text/event-stream; charset=utf-8" to sseBrokenTool)
+        )
+        assertEquals(1, brokenBodies.size)
+        assertEquals(
+            com.example.chatbar.domain.prompt.AiTaskFailureKind.FORMAT,
+            brokenEvents.filterIsInstance<StreamEvent.Error>().single().failureKind
+        )
+    }
+
     private suspend fun withMockSseServer(
         responses: List<String>,
         block: suspend (baseUrl: String, requestBodies: List<String>) -> Unit

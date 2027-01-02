@@ -5003,43 +5003,10 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         messageState: ChatSession? = null
     ) {
         val session = messageState ?: checkNotNull(chatRepository.getSession(sessionId))
-        chatRepository.updateSession(session.copy(
-            playerSetting = slot.playerSetting,
-            playerAvatar = slot.playerAvatar,
-            playerImageProfile = slot.playerImageProfile,
-            playerName = slot.playerName,
-            supplementarySetting = slot.supplementarySetting,
-            modelId = slot.modelId,
-            imageModelId = slot.imageModelId,
-            novelAiImageModel = slot.novelAiImageModel,
-            novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
-            automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
-            formatCardId = slot.formatCardId,
-            replyLength = slot.replyLength,
-            replyLanguage = slot.replyLanguage,
-            roleplayStyle = slot.roleplayStyle,
-            narrativeMode = slot.narrativeMode,
-            storyOutlineEnabled = slot.storyOutlineEnabled,
-            storyOutline = slot.storyOutline?.withoutRunningTask(),
-            storyOutlineCoreTone = slot.storyOutlineCoreTone,
-            chatBackground = background,
-            characterParticipation = slot.characterParticipation,
-            autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
-            thinkingOverride = slot.thinkingOverride,
-            audiobookModeEnabled = slot.audiobookModeEnabled,
-            voiceLanguage = slot.voiceLanguage,
-            longTermMemoryEnabled = slot.longTermMemoryEnabled,
-            longTermMemory = slot.longTermMemory,
-            longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
-            nextSourceTurnOrder = slot.nextSourceTurnOrder,
-            sourceTurnTombstones = slot.sourceTurnTombstones,
-            nextTimelineTurn = slot.nextTimelineTurn,
-            timelineTombstones = slot.timelineTombstones,
-            memoryLimitChars = slot.memoryLimitChars,
-            contextWindowSize = slot.contextWindowSize ?: session.contextWindowSize,
-            extraWorldBookIds = slot.extraWorldBookIds,
-            timedWorldInfo = slot.timedWorldInfo
-        ), restoreNarrativeMode = true)
+        chatRepository.updateSession(
+            applySaveSlotSessionSettings(session, slot, background),
+            restoreNarrativeMode = true
+        )
         longTermMemoryService.loadSnapshot(sessionId, slot.memorySnapshot, sourceSessionId)
     }
 
@@ -5687,4 +5654,46 @@ private val RAG_LEXICAL_STOPWORDS = setOf(
     "当前", "用户", "消息", "最近", "上下", "文中", "什么", "还有", "值得", "注意",
     "一下", "一个", "这个", "那个", "哪些", "怎么", "如何", "我们", "你们",
     "他们", "她们", "关于", "提到", "讨论", "对话", "内容", "相关"
+)
+
+internal fun applySaveSlotSessionSettings(
+    session: ChatSession,
+    slot: SaveSlot,
+    background: String?
+): ChatSession = session.copy(
+    playerSetting = slot.playerSetting,
+    playerAvatar = slot.playerAvatar,
+    playerImageProfile = slot.playerImageProfile,
+    playerName = slot.playerName,
+    supplementarySetting = slot.supplementarySetting,
+    modelId = slot.modelId,
+    imageModelId = slot.imageModelId,
+    novelAiImageModel = slot.novelAiImageModel,
+    novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
+    automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
+    formatCardId = slot.formatCardId,
+    replyLength = slot.replyLength,
+    replyLanguage = slot.replyLanguage,
+    roleplayStyle = slot.roleplayStyle,
+    narrativeMode = slot.narrativeMode,
+    storyOutlineEnabled = slot.storyOutlineEnabled,
+    storyOutline = slot.storyOutline?.withoutRunningTask(),
+    storyOutlineCoreTone = slot.storyOutlineCoreTone,
+    chatBackground = background,
+    characterParticipation = slot.characterParticipation,
+    autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
+    thinkingOverride = slot.thinkingOverride,
+    audiobookModeEnabled = slot.audiobookModeEnabled,
+    voiceLanguage = slot.voiceLanguage,
+    longTermMemoryEnabled = slot.longTermMemoryEnabled,
+    longTermMemory = slot.longTermMemory,
+    longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
+    nextSourceTurnOrder = slot.nextSourceTurnOrder,
+    sourceTurnTombstones = slot.sourceTurnTombstones,
+    nextTimelineTurn = slot.nextTimelineTurn,
+    timelineTombstones = slot.timelineTombstones,
+    memoryLimitChars = slot.memoryLimitChars,
+    contextWindowSize = slot.contextWindowSize ?: session.contextWindowSize,
+    extraWorldBookIds = slot.extraWorldBookIds,
+    timedWorldInfo = slot.timedWorldInfo
 )

@@ -177,7 +177,8 @@ class MessageFormatRepairService(
                     val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
                         accumulated = rawNow,
                         protectedTags = protectedTags,
-                        finished = false
+                        finished = false,
+                        partLengths = lastRawPartLengths
                     )
                     if (!split.holdingUncertainPrefix) {
                         val visibleNow = split.visibleText
@@ -220,9 +221,10 @@ class MessageFormatRepairService(
                     val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
                         accumulated = rawNow,
                         protectedTags = protectedTags,
-                        finished = true
+                        finished = true,
+                        partLengths = lastRawPartLengths
                     )
-                    val visibleBody = split.visibleText.trimStart('\r', '\n')
+                    val visibleBody = split.visibleText
                     val observedThinking = sawReasoningDelta || split.sawThinkingContent
                     val canRetryWithoutThinking = !disableThinking && !hasThinkingDisabled(modelConfig) && observedThinking
                     if (visibleBody.isBlank()) {

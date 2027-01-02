@@ -47,25 +47,38 @@ object MessageFormatRepairPolicy {
 
     /**
      * Splits leading inline thinking blocks emitted at the start of a repair response while
-     * leaving body content and code-fenced examples untouched. When [finished] is false, an
-     * ambiguous tag prefix such as `<thi` is buffered instead of emitted prematurely.
+     * leaving body content, leading code indentation, and code-fenced examples untouched. When
+     * [partLengths] is supplied for multipart tool replies, a thinking block ending at a part
+     * boundary only consumes the inter-part `\n` separator so any leading whitespace carried by
+     * the next tool part is preserved verbatim. When [finished] is false, an ambiguous tag prefix
+     * such as `<thi` or trailing whitespace after a stripped block is buffered instead of emitted
+     * prematurely.
      */
     internal fun splitLeadingThinkingStream(
         accumulated: String,
         protectedTags: Set<String> = emptySet(),
-        finished: Boolean = false
+        finished: Boolean = false,
+        partLengths: List<Int> = emptyList()
     ): LeadingThinkingSplit {
         if (accumulated.isEmpty()) return LeadingThinkingSplit("", holdingUncertainPrefix = false)
         val len = accumulated.length
+        val partBoundarySeparators = computePartBoundarySeparators(accumulated, partLengths)
         var cursor = 0
         var strippedAny = false
         while (cursor < len) {
-            while (cursor < len && accumulated[cursor].isWhitespace()) cursor++
-            if (cursor >= len) {
+            val bodyCandidateStart = if (strippedAny) {
+                advanceAfterThinkingBlock(accumulated, cursor, partBoundarySeparators)
+            } else {
+                0
+            }
+            var probe = bodyCandidateStart
+            while (probe < len && accumulated[probe].isWhitespace()) probe++
+            if (probe >= len) {
                 return if (strippedAny) {
+                    val hasPreservedWhitespace = bodyCandidateStart < len
                     LeadingThinkingSplit(
                         visibleText = "",
-                        holdingUncertainPrefix = false,
+                        holdingUncertainPrefix = !finished && hasPreservedWhitespace,
                         visibleStartOffset = len,
                         sawThinkingContent = true
                     )
@@ -78,8 +91,12 @@ object MessageFormatRepairPolicy {
                     )
                 }
             }
-            if (accumulated[cursor] != '<') {
-                val visibleStart = if (strippedAny) cursor else 0
+            // Do not mistake a 4-space / tab indented Markdown code line for a leading thinking tag.
+            val probeLineStart = accumulated.lastIndexOf('\n', probe - 1) + 1
+            val probeIndent = accumulated.substring(probeLineStart, probe)
+            val isIndentedCodeLine = probeIndent.length >= 4 || '\t' in probeIndent
+            if (isIndentedCodeLine || accumulated[probe] != '<') {
+                val visibleStart = if (strippedAny) bodyCandidateStart else 0
                 return LeadingThinkingSplit(
                     visibleText = accumulated.substring(visibleStart),
                     holdingUncertainPrefix = false,
@@ -87,9 +104,9 @@ object MessageFormatRepairPolicy {
                     sawThinkingContent = strippedAny
                 )
             }
-            val closeAngle = accumulated.indexOf('>', cursor + 1)
+            val closeAngle = accumulated.indexOf('>', probe + 1)
             if (closeAngle < 0) {
-                val partial = accumulated.substring(cursor + 1)
+                val partial = accumulated.substring(probe + 1)
                 val couldBeThinkingTag = partial.isEmpty() || leadingThinkingTagNames.any { tag ->
                     tag !in protectedTags && (
                         tag.startsWith(partial, ignoreCase = true) ||
@@ -106,7 +123,7 @@ object MessageFormatRepairPolicy {
                         sawThinkingContent = strippedAny
                     )
                 } else {
-                    val visibleStart = if (strippedAny) cursor else 0
+                    val visibleStart = if (strippedAny) bodyCandidateStart else 0
                     LeadingThinkingSplit(
                         visibleText = accumulated.substring(visibleStart),
                         holdingUncertainPrefix = false,
@@ -115,12 +132,12 @@ object MessageFormatRepairPolicy {
                     )
                 }
             }
-            val header = accumulated.substring(cursor + 1, closeAngle)
+            val header = accumulated.substring(probe + 1, closeAngle)
             val nameEnd = header.indexOfFirst { it.isWhitespace() }.let { if (it < 0) header.length else it }
             val tagName = header.substring(0, nameEnd)
             val normalizedTag = tagName.lowercase()
             if (normalizedTag !in leadingThinkingTagSet || normalizedTag in protectedTags) {
-                val visibleStart = if (strippedAny) cursor else 0
+                val visibleStart = if (strippedAny) bodyCandidateStart else 0
                 return LeadingThinkingSplit(
                     visibleText = accumulated.substring(visibleStart),
                     holdingUncertainPrefix = false,
@@ -148,6 +165,66 @@ object MessageFormatRepairPolicy {
             visibleStartOffset = len,
             sawThinkingContent = strippedAny
         )
+    }
+
+    private fun computePartBoundarySeparators(rawText: String, partLengths: List<Int>): Set<Int> {
+        if (partLengths.size <= 1) return emptySet()
+        var offset = 0
+        val separators = HashSet<Int>(partLengths.size)
+        for ((index, length) in partLengths.withIndex()) {
+            if (length < 0 || length > rawText.length - offset) return emptySet()
+            offset += length
+            if (index == partLengths.lastIndex) {
+                if (offset != rawText.length) return emptySet()
+            } else {
+                if (rawText.getOrNull(offset) != '\n') return emptySet()
+                separators += offset++
+            }
+        }
+        return separators
+    }
+
+    private fun advanceAfterThinkingBlock(
+        text: String,
+        from: Int,
+        partBoundarySeparators: Set<Int>
+    ): Int {
+        val len = text.length
+        // If only whitespace separates the thinking close tag from a multipart tool `\n` boundary,
+        // consume solely up to that boundary so leading whitespace of the next tool part stays intact.
+        if (partBoundarySeparators.isNotEmpty()) {
+            var scan = from
+            while (scan < len && text[scan].isWhitespace()) {
+                if (scan in partBoundarySeparators) {
+                    return scan + 1
+                }
+                scan++
+            }
+        }
+        var idx = from
+        var lineEnd = idx
+        while (lineEnd < len && (text[lineEnd] == ' ' || text[lineEnd] == '\t')) lineEnd++
+        if (lineEnd < len && (text[lineEnd] == '\r' || text[lineEnd] == '\n')) {
+            idx = lineEnd
+            if (text[idx] == '\r') idx++
+            if (idx < len && text[idx] == '\n') idx++
+        } else {
+            return idx
+        }
+        // Skip only blank lines between the thinking block and the first non-blank line,
+        // preserving leading indentation (e.g. 4-space Markdown code blocks) on that line.
+        while (idx < len) {
+            var p = idx
+            while (p < len && (text[p] == ' ' || text[p] == '\t')) p++
+            if (p < len && (text[p] == '\r' || text[p] == '\n')) {
+                idx = p
+                if (text[idx] == '\r') idx++
+                if (idx < len && text[idx] == '\n') idx++
+            } else {
+                break
+            }
+        }
+        return idx
     }
 
     /**
@@ -191,12 +268,13 @@ object MessageFormatRepairPolicy {
     ): List<String> {
         if (parts.isEmpty()) return emptyList()
         val joined = parts.joinToString("\n")
-        val split = splitLeadingThinkingStream(joined, protectedTags, finished = false)
+        val partLengths = parts.map(String::length)
+        val split = splitLeadingThinkingStream(joined, protectedTags, finished = false, partLengths = partLengths)
         if (split.holdingUncertainPrefix || split.visibleText.isEmpty()) return emptyList()
         if (split.visibleStartOffset <= 0) return parts
         val adjustedLengths = adjustPartLengthsForStrippedPrefix(
             rawText = joined,
-            partLengths = parts.map(String::length),
+            partLengths = partLengths,
             strippedPrefixLength = split.visibleStartOffset
         )
         if (adjustedLengths.isEmpty()) return listOf(split.visibleText)
@@ -211,13 +289,12 @@ object MessageFormatRepairPolicy {
 
     /**
      * Strips leading inline reasoning tags (`<think>`, `<thinking>`, `<thought>`, `<cot>`, etc.)
-     * emitted at the start of `content` by thinking models while preserving body text, code fences,
-     * and any tags already present in [protectedTags].
+     * emitted at the start of `content` by thinking models while preserving body text, code
+     * indentation, code fences, and any tags already present in [protectedTags].
      */
     fun stripModelThinkingBlocks(output: String, protectedTags: Set<String> = emptySet()): String {
         if (!output.contains('<')) return output
         return splitLeadingThinkingStream(output, protectedTags, finished = true).visibleText
-            .trimStart('\r', '\n')
     }
 
     fun progressiveOverlay(
@@ -307,11 +384,23 @@ object MessageFormatRepairPolicy {
                 protectedTags = protectedTags
             )
         }
-        val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
-        val stoppedValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(stoppedCompleted, optionsFormat)
+        val originalHasValidMenu = RoleplayActionOptionsPolicy.blocksBeforeRepair(originalContent, optionsFormat).isNotEmpty()
+        val stoppedValidBlocks = if (originalHasValidMenu) {
+            // Validate the exact text that will be persisted so an unclosed/damaged menu cannot slip through.
+            RoleplayActionOptionsPolicy.blocksBeforeRepair(mixedContent, optionsFormat)
+        } else {
+            val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
+            RoleplayActionOptionsPolicy.blocksBeforeRepair(stoppedCompleted, optionsFormat)
+        }
         val stoppedCandidateActions = stoppedValidBlocks
             .map { block -> block.options.map { it.text } }
-            .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(stoppedCompleted, optionsFormat) }
+            .ifEmpty {
+                if (originalHasValidMenu) emptyList()
+                else RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(
+                    RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat),
+                    optionsFormat
+                )
+            }
         val stoppedCandidateLabels = stoppedValidBlocks
             .takeIf { it.isNotEmpty() }
             ?.map { block -> block.options.map { it.label } }

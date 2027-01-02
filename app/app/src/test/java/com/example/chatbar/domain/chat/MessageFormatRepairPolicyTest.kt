@@ -604,6 +604,80 @@ class MessageFormatRepairPolicyTest {
         assertEquals(rewrittenToLetters, repairedBroken.displayContent)
     }
 
+    @Test fun stoppedRepairRevertsWhenPrefixOverwritesClosingDelimiterAndBreaksValidMenu() {
+        val original = "正文。\n---\n行动选项\n1. 查地图\n2. 问守卫\n---"
+        val msg = message().copy(content = original)
+        val validBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(original, null)
+        val originalActions = validBlocks.map { b -> b.options.map { it.text } }
+        val originalLabels = validBlocks.map { b -> b.options.map { it.label } }
+
+        // Adding "【旁白】" makes the partial prefix at least as long as original before the closing "---" arrives.
+        val partialWithoutClosing = "【旁白】正文。\n---\n行动选项\n1. 查地图\n2. 问守卫"
+        assertTrue(partialWithoutClosing.length >= original.length)
+        assertTrue(RoleplayActionOptionsPolicy.blocks(partialWithoutClosing, null).isEmpty())
+
+        val stopped = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+            message = msg,
+            originalContent = original,
+            optionsFormat = null,
+            cleaned = partialWithoutClosing,
+            protectedTags = emptySet(),
+            originalActions = originalActions,
+            originalValidLabels = originalLabels
+        )
+        assertEquals(original, stopped.displayContent)
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(stopped, "2")?.text)
+    }
+
+    @Test fun strippingLeadingThinkingPreservesIndentedCodeAndNextToolPartWhitespaceAcrossAllPaths() {
+        val indentedCode = "    val x = 1\n    val y = 2"
+        val withThinking = "<think>检查</think>\n\n$indentedCode"
+
+        // 1. Preview path (including chunked streaming where 4 spaces arrive before code text)
+        val partialHolding = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+            accumulated = "<think>检查</think>\n\n    ",
+            finished = false
+        )
+        assertTrue(partialHolding.holdingUncertainPrefix)
+        assertEquals("", partialHolding.visibleText)
+        assertEquals(indentedCode, MessageFormatRepairPolicy.progressiveOverlay("旧内容", withThinking))
+
+        // 2. Stop path
+        val msg = message().copy(content = "旧内容")
+        val stopped = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+            message = msg,
+            originalContent = "旧内容",
+            optionsFormat = null,
+            cleaned = withThinking,
+            protectedTags = emptySet(),
+            originalActions = emptyList(),
+            originalValidLabels = null
+        )
+        assertEquals(indentedCode, stopped.displayContent)
+
+        // 3. Completion path
+        val (completed, unchanged) = MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+            message = msg,
+            originalContent = "旧内容",
+            repairInput = "旧内容",
+            optionsFormat = null,
+            cleanedOutput = withThinking,
+            protectedTags = emptySet(),
+            originalActions = emptyList(),
+            originalValidLabels = null,
+            sawDone = true
+        )
+        assertFalse(unchanged)
+        assertEquals(indentedCode, completed.displayContent)
+
+        // 4. Multipart tool reply: next part carries its own leading blank line + 4-space indentation
+        val nextPartWithLeadingNewline = "\n    val x = 1\n    val y = 2"
+        val strippedParts = MessageFormatRepairPolicy.stripLeadingThinkingFromMultipartParts(
+            listOf("<think>检查</think>", nextPartWithLeadingNewline)
+        )
+        assertEquals(listOf(nextPartWithLeadingNewline), strippedParts)
+    }
+
     private fun message() = ChatMessage(
         id = "m",
         sessionId = "s",

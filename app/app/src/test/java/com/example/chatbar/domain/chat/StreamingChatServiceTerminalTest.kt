@@ -1045,6 +1045,47 @@ class StreamingChatServiceTerminalTest {
         assertFalse(isThinkingParameterUnsupportedError("""{"error":"Unsupported parameter: reasoning_effort"}""", emptySet()))
     }
 
+    @Test
+    fun `final frame with delta reasoning and full message content merges snapshot cleanly in both streams`() = runBlocking {
+        val payloads = listOf(
+            """{"choices":[{"message":{"role":"assistant","content":"第一段"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"reasoning_content":"检查完毕"},"message":{"role":"assistant","content":"第一段第二段"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+
+        // streamChat path
+        var chatCompletion: ChatReplyCompletion? = null
+        SseTestServer(payloads).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "mixed-delta-reasoning-message-content-chat",
+                    messages = listOf(ChatApiMessage.text("user", "hi")),
+                    modelConfig = model(server.baseUrl),
+                    onReplyCompletion = { chatCompletion = it }
+                ).toList()
+            }
+            assertEquals("第一段第二段", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals("检查完毕", events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text })
+            assertEquals("stop", chatCompletion?.finishReason)
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+
+        // streamText path
+        SseTestServer(payloads).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamText(
+                    messages = listOf(ChatApiMessage.text("user", "hi")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals("第一段第二段", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals("检查完毕", events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
     private fun service() = StreamingChatService(allowCleartextHttp = { true })
 
     private fun model(baseUrl: String) = ModelConfig(

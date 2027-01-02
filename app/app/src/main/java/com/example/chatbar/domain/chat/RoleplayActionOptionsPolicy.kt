@@ -214,17 +214,31 @@ object RoleplayActionOptionsPolicy {
     fun withoutExplicitOptions(content: String, format: ActionOptionsFormat? = null): String =
         textOutsideBlocks(content, blocks(content, format))
 
-    private val bareChoice = Regex("([A-T]|[1-9][0-9]?)[.。]?", RegexOption.IGNORE_CASE)
+    private val bareChoice = Regex("([A-T]|[1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])[.。]?", RegexOption.IGNORE_CASE)
     private val englishChoice = Regex(
-        "(?:(?:please\\s+)?(?:select|choose|pick)\\s+)?(?:option|choice)\\s+([A-T]|[1-9][0-9]?)[.。]?",
+        "(?:(?:please\\s+)?(?:select|choose|pick)\\s+)?(?:option|choice)\\s+([A-T]|[1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])[.。]?",
         RegexOption.IGNORE_CASE,
     )
-    private val chineseChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?(?:第\\s*)?([1-9][0-9]?)\\s*(?:项|号)[.。]?")
+    private val chineseChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?(?:第\\s*)?([1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])\\s*(?:项|号)[.。]?")
+    private val circledChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?([①②③④⑤⑥⑦⑧⑨⑩])[.。]?")
+
+    private fun normalizeChoiceLabel(raw: String): String {
+        if (raw.length == 1) {
+            val circledIdx = circledChars.indexOf(raw[0])
+            if (circledIdx >= 0) return (circledIdx + 1).toString()
+        }
+        return raw
+    }
 
     private fun confirmedChoiceLabel(userText: String): String? {
         val input = userText.trim()
-        return (bareChoice.matchEntire(input) ?: englishChoice.matchEntire(input) ?: chineseChoice.matchEntire(input))
+        val matched = (bareChoice.matchEntire(input)
+            ?: englishChoice.matchEntire(input)
+            ?: chineseChoice.matchEntire(input)
+            ?: circledChoice.matchEntire(input))
             ?.groupValues?.get(1)
+            ?: return null
+        return normalizeChoiceLabel(matched)
     }
 
     fun confirmedChoice(reply: ChatMessage, userText: String): ConfirmedActionChoice? =

@@ -220,5 +220,72 @@ class MacroAndHistoryThinkingStripTest {
         assertFalse(defaultEncoded.contains("thinkingOverride"))
         val legacyDecoded = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), defaultEncoded)
         assertEquals(null, legacyDecoded.thinkingOverride)
+
+        // End-to-end restore into an active session: v8 slot restores "off", legacy slot without field resets to null.
+        val activeSession = com.example.chatbar.data.local.entity.ChatSession.create("card-1", "会话")
+            .copy(id = "s1", thinkingOverride = "on")
+        val v8SlotJson = json.encodeToString(
+            com.example.chatbar.data.local.entity.SaveSlot.serializer(),
+            com.example.chatbar.data.local.entity.SaveSlot.create("s1", "v8存档").copy(thinkingOverride = "off")
+        )
+        val restoredFromV8 = com.example.chatbar.ui.chat.applySaveSlotSessionSettings(
+            session = activeSession,
+            slot = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), v8SlotJson),
+            background = null
+        )
+        assertEquals("off", restoredFromV8.thinkingOverride)
+
+        val restoredFromLegacy = com.example.chatbar.ui.chat.applySaveSlotSessionSettings(
+            session = activeSession,
+            slot = legacyDecoded,
+            background = null
+        )
+        assertEquals(null, restoredFromLegacy.thinkingOverride)
+    }
+
+    @Test
+    fun `circled numeral user reply resolves confirmed choice across RAG indexing and long-term memory while enforcing adjacency and versions`() {
+        val assistant = com.example.chatbar.data.local.entity.ChatMessage.create(
+            sessionId = "s-circled",
+            role = com.example.chatbar.data.local.entity.MessageRole.ASSISTANT,
+            content = "城门紧闭。\n<options>\n① 查地图\n② 问守卫\n</options>"
+        ).copy(id = "a1", sourceTurnId = "t1", sourceTurnOrder = 1, createdAt = 10L, updatedAt = 10L)
+        val user = com.example.chatbar.data.local.entity.ChatMessage.create(
+            sessionId = "s-circled",
+            role = com.example.chatbar.data.local.entity.MessageRole.USER,
+            content = "②"
+        ).copy(id = "u1", sourceTurnId = "t2", sourceTurnOrder = 2, createdAt = 20L, updatedAt = 20L)
+
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(assistant, "②")?.text)
+        val messages = listOf(assistant, user)
+        val confirmed = RoleplayActionOptionsPolicy.confirmedMemoryChoice(user, messages)
+        assertEquals("问守卫", confirmed?.text)
+
+        // RAG indexing removes explicit menu from assistant message and appends confirmed choice text to user reply.
+        val turns = com.example.chatbar.domain.rag.ChatMemoryIndexPolicy.buildIndexableTurns(messages, activeMessageIds = emptySet())
+        val indexedText = turns.joinToString("\n") { com.example.chatbar.domain.rag.ChatMemoryIndexPolicy.contentForIndex(it) }
+        assertFalse(indexedText.contains("① 查地图"))
+        assertTrue(indexedText.contains("②\n问守卫"))
+
+        // Long-term memory source projection strips assistant menu and preserves confirmed choice text on user reply.
+        val assistantMemoryBody = com.example.chatbar.domain.memory.MemorySourceFingerprint.modelFacingBody(assistant)
+        val userMemoryBody = com.example.chatbar.domain.memory.MemorySourceFingerprint.modelFacingBody(user, confirmed)
+        assertFalse(assistantMemoryBody.contains("① 查地图"))
+        assertEquals("②\n问守卫", userMemoryBody)
+
+        // Non-adjacent turn order or disagreeing alternative version must still be rejected.
+        val nonAdjacent = user.copy(sourceTurnOrder = 4)
+        assertEquals(null, RoleplayActionOptionsPolicy.confirmedMemoryChoice(nonAdjacent, listOf(assistant, nonAdjacent)))
+        val mismatchedVersionAssistant = assistant.copy(
+            alternatives = listOf(
+                assistant.content,
+                "城门紧闭。\n<options>\n① 查地图\n② 翻墙进入\n</options>"
+            ),
+            currentAlternativeIndex = 0
+        )
+        assertEquals(
+            null,
+            RoleplayActionOptionsPolicy.confirmedMemoryChoice(user, listOf(mismatchedVersionAssistant, user))
+        )
     }
 }

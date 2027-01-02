@@ -398,12 +398,12 @@ class StreamingChatService(
                             val effectiveRawContent = resolveStreamSnapshotIncrement(
                                 emittedSoFar = receivedRawContent.toString(),
                                 incoming = parsedDelta.content,
-                                isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                                isFullMessageSnapshot = parsedDelta.isContentSnapshot
                             )
                             val effectiveReasoning = resolveStreamSnapshotIncrement(
                                 emittedSoFar = receivedRawReasoning.toString(),
                                 incoming = parsedDelta.reasoningContent,
-                                isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                                isFullMessageSnapshot = parsedDelta.isReasoningSnapshot
                             )
                             if (!effectiveRawContent.isNullOrEmpty()) receivedRawContent.append(effectiveRawContent)
                             if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
@@ -425,7 +425,7 @@ class StreamingChatService(
                                 content = toolDecoder.append(
                                     rawDelta.content,
                                     rawDelta.toolCalls,
-                                    isFullSnapshot = parsedDelta.isFullMessageSnapshot
+                                    isFullSnapshot = parsedDelta.isToolCallsSnapshot
                                 )
                             )
                             if (toolDecoder != null) {
@@ -834,9 +834,13 @@ class StreamingChatService(
                         (context.stage == AiTaskStage.GENERATE || context.stage == AiTaskStage.REPAIR)
                 }
                 if (toolDecoder != null && !nonStreamFallbackApplied) {
+                    val emptyReasoningOnlyNoTools =
+                        !toolDecoder.hasToolCalls && toolDecoder.ordinaryContent.isBlank() &&
+                            receivedReasoning && !refused && finishReason != "length" && finishReason != "error"
                     try {
                         val decoded = toolDecoder.finish(
-                            validate = finishReason != "length" && finishReason != "error" && (!refused || validateDraft != null)
+                            validate = !emptyReasoningOnlyNoTools &&
+                                finishReason != "length" && finishReason != "error" && (!refused || validateDraft != null)
                         )
                         if (previewedOrdinaryText) {
                             progress?.replaceContent(logId, text.toString())
@@ -904,12 +908,12 @@ class StreamingChatService(
                         val effectiveContent = resolveStreamSnapshotIncrement(
                             emittedSoFar = receivedRawContent.toString(),
                             incoming = parsedDelta.content,
-                            isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                            isFullMessageSnapshot = parsedDelta.isContentSnapshot
                         )
                         val effectiveReasoning = resolveStreamSnapshotIncrement(
                             emittedSoFar = receivedRawReasoning.toString(),
                             incoming = parsedDelta.reasoningContent,
-                            isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                            isFullMessageSnapshot = parsedDelta.isReasoningSnapshot
                         )
                         if (!effectiveContent.isNullOrEmpty()) receivedRawContent.append(effectiveContent)
                         if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
@@ -922,7 +926,7 @@ class StreamingChatService(
                             val decodedContent = toolDecoder.append(
                                 rawDelta.content,
                                 rawDelta.toolCalls,
-                                isFullSnapshot = parsedDelta.isFullMessageSnapshot
+                                isFullSnapshot = parsedDelta.isToolCallsSnapshot
                             )
                             if (!toolDecoder.hasToolCalls && !rawDelta.content.isNullOrEmpty()) {
                                 previewedOrdinaryText = true
@@ -1389,7 +1393,9 @@ class StreamingChatService(
         val finishReason: String? = null,
         val explicitRefusal: Boolean = false,
         val toolCalls: JsonArray? = null,
-        val isFullMessageSnapshot: Boolean = false
+        val isContentSnapshot: Boolean = false,
+        val isReasoningSnapshot: Boolean = false,
+        val isToolCallsSnapshot: Boolean = false,
     ) {
         val refused: Boolean get() = explicitRefusal || finishReason == "content_filter"
     }
@@ -1478,22 +1484,37 @@ class StreamingChatService(
         val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val rawDeltaObj = choice?.get("delta") as? JsonObject
         val rawMessageObj = choice?.get("message") as? JsonObject
-        val deltaHasPayload = rawDeltaObj != null && hasMeaningfulDeltaPayload(rawDeltaObj)
-        val useMessageFallback = !deltaHasPayload && rawMessageObj != null
-        val delta = if (useMessageFallback) rawMessageObj else rawDeltaObj
-        val (content, embeddedReasoning) = extractContentParts(delta?.get("content"))
-        val reasoning = joinNonBlank(extractReasoningFromObject(delta), embeddedReasoning)
+
+        val (deltaPartContent, deltaEmbeddedReasoning) = extractContentParts(rawDeltaObj?.get("content"))
+        val deltaReasoning = joinNonBlank(extractReasoningFromObject(rawDeltaObj), deltaEmbeddedReasoning)
+        val deltaToolCalls = extractToolCallsArray(rawDeltaObj)
+        val deltaExplicitRefusal = hasExplicitRefusalSignal(rawDeltaObj)
+
+        val (msgPartContent, msgEmbeddedReasoning) = extractContentParts(rawMessageObj?.get("content"))
+        val msgReasoning = joinNonBlank(extractReasoningFromObject(rawMessageObj), msgEmbeddedReasoning)
+        val msgToolCalls = extractToolCallsArray(rawMessageObj)
+        val msgExplicitRefusal = hasExplicitRefusalSignal(rawMessageObj)
+
+        val useMsgContent = deltaPartContent.isNullOrEmpty() && !msgPartContent.isNullOrEmpty()
+        val useMsgReasoning = deltaReasoning.isNullOrEmpty() && !msgReasoning.isNullOrEmpty()
+        val useMsgToolCalls = deltaToolCalls == null && msgToolCalls != null
+
+        val content = if (useMsgContent) msgPartContent else deltaPartContent
+        val reasoning = if (useMsgReasoning) msgReasoning else deltaReasoning
+        val toolCalls = if (useMsgToolCalls) msgToolCalls else deltaToolCalls
+        val explicitRefusal = deltaExplicitRefusal || msgExplicitRefusal
         val finishReason = (choice?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
             ?.takeIf(String::isNotBlank)
-        val explicitRefusal = hasExplicitRefusalSignal(delta)
-        val toolCalls = extractToolCallsArray(delta)
+
         return DeltaResult(
             content = content,
             reasoningContent = reasoning,
             finishReason = finishReason,
             explicitRefusal = explicitRefusal,
             toolCalls = toolCalls,
-            isFullMessageSnapshot = useMessageFallback
+            isContentSnapshot = useMsgContent,
+            isReasoningSnapshot = useMsgReasoning,
+            isToolCallsSnapshot = useMsgToolCalls,
         )
     }
 
@@ -1507,15 +1528,6 @@ class StreamingChatService(
                     })
                 }
             }
-
-    private fun hasMeaningfulDeltaPayload(container: JsonObject): Boolean {
-        val (partContent, embeddedReasoning) = extractContentParts(container["content"])
-        if (!partContent.isNullOrEmpty() || !embeddedReasoning.isNullOrEmpty()) return true
-        if (!extractReasoningFromObject(container).isNullOrEmpty()) return true
-        if (hasExplicitRefusalSignal(container)) return true
-        if (extractToolCallsArray(container) != null) return true
-        return false
-    }
 
     private fun hasExplicitRefusalSignal(container: JsonObject?): Boolean {
         val refusal = container?.get("refusal")?.let(::extractRefusalText)
