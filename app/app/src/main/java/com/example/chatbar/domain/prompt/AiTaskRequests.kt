@@ -229,14 +229,27 @@ object AiTaskRefusalPolicy {
             .matches(text)
     }
 
+    private fun hasRefusalElement(element: kotlinx.serialization.json.JsonElement?): Boolean = when (element) {
+        null, is kotlinx.serialization.json.JsonNull -> false
+        is JsonPrimitive -> !element.contentOrNull.isNullOrBlank()
+        is JsonObject -> {
+            val text = (element["refusal"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["text"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["content"] as? JsonPrimitive)?.contentOrNull
+                ?: (element["message"] as? JsonPrimitive)?.contentOrNull
+            !text.isNullOrBlank() ||
+                (element["type"] as? JsonPrimitive)?.contentOrNull.equals("refusal", ignoreCase = true)
+        }
+        is JsonArray -> element.any(::hasRefusalElement)
+    }
+
     fun responseRefused(body: String): Boolean = runCatching {
         val root = Json.parseToJsonElement(body) as? JsonObject
         val choice = (root?.get("choices") as? JsonArray)?.firstOrNull() as? JsonObject
         val message = choice?.get("message") as? JsonObject
-        val hasRefusal = !(message?.get("refusal") as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
-        hasRefusal ||
+        hasRefusalElement(message?.get("refusal")) ||
             (message?.get("content") as? JsonArray)?.any {
-                ((it as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull == "refusal"
+                ((it as? JsonObject)?.get("type") as? JsonPrimitive)?.contentOrNull.equals("refusal", ignoreCase = true)
             } == true
     }.getOrDefault(false)
 }

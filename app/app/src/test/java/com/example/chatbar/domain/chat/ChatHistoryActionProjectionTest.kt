@@ -312,4 +312,29 @@ class ChatHistoryActionProjectionTest {
         assertEquals(imageUser.displayContent, p.project(imageUser, imageUser.displayContent))
     }
 
+    @Test fun `default mode letter menus collect labels for Chinese follow-ups while ignoring B站`() {
+        val explicitLetters = "旁白\n<choices>\nA) 查地图\nB) 问守卫\n</choices>"
+        val defaultLetters = "旁白\n<choices>\nA：查地图\nB：问守卫\n</choices>"
+        val explicitAssistant = message("ae", MessageRole.ASSISTANT, explicitLetters, 1)
+            .copy(actionOptionsFormat = ActionOptionsFormat("<choices>", "</choices>", "", ActionOptionLabels.LETTERS))
+        val defaultAssistant = message("ad", MessageRole.ASSISTANT, defaultLetters, 1) // actionOptionsFormat == null (default mode)
+
+        for ((assistant, letters) in listOf(explicitAssistant to explicitLetters, defaultAssistant to defaultLetters)) {
+            val followUp = message("u1", MessageRole.USER, "B保持安静并贴着墙走", 2)
+            assertEquals(letters, known(listOf(assistant, followUp), setOf(assistant.id, followUp.id)).project(assistant, letters))
+
+            val verbStand = message("u2", MessageRole.USER, "B站在原地等他回答再离开", 2)
+            assertEquals(letters, known(listOf(assistant, verbStand), setOf(assistant.id, verbStand.id)).project(assistant, letters))
+
+            val verbRise = message("u3", MessageRole.USER, "B站起身朝着守卫礼貌点头致意", 2)
+            assertEquals(letters, known(listOf(assistant, verbRise), setOf(assistant.id, verbRise.id)).project(assistant, letters))
+
+            val siteName = message("u4", MessageRole.USER, "B站今天有很多新视频值得慢慢看看。", 2)
+            assertEquals("旁白\n", known(listOf(assistant, siteName), setOf(assistant.id, siteName.id)).project(assistant, letters))
+
+            val siteStream = message("u5", MessageRole.USER, "B站直播间里大家都在讨论热门动画。", 2)
+            assertEquals("旁白\n", known(listOf(assistant, siteStream), setOf(assistant.id, siteStream.id)).project(assistant, letters))
+        }
+    }
+
 }

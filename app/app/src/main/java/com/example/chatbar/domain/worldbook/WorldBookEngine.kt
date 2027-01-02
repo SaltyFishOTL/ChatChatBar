@@ -355,14 +355,26 @@ class WorldBookEngine {
     fun buildWorldBookPrompt(
         activated: List<ActivatedEntry>,
         characterName: String,
-        playerName: String?
+        playerName: String?,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): String {
         if (activated.isEmpty()) return ""
 
         val sb = StringBuilder()
         for (act in activated) {
             if (act.entry.content.isBlank()) continue
-            val content = PlaceholderRenderer.render(act.entry.content, playerName, characterName)
+            val content = if (stableSeed != null) {
+                PlaceholderRenderer.renderStable(
+                    text = act.entry.content,
+                    playerName = playerName,
+                    botName = characterName,
+                    stableSeed = stableSeed,
+                    stableTimestampMillis = stableTimestampMillis ?: 0L
+                )
+            } else {
+                PlaceholderRenderer.render(act.entry.content, playerName, characterName)
+            }
             sb.appendLine(content)
             sb.appendLine()
         }

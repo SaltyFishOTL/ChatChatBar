@@ -33,6 +33,7 @@ import com.example.chatbar.domain.chat.MessageAlternativeVersionPolicy
 import com.example.chatbar.domain.chat.PlaceholderRenderer
 import com.example.chatbar.domain.chat.PromptCacheKeyFactory
 import com.example.chatbar.domain.chat.resolveFormatCardForRequest
+import com.example.chatbar.domain.chat.stablePromptSeedForSession
 import com.example.chatbar.domain.chat.SaveSlotJsonTransfer
 import com.example.chatbar.domain.chat.SaveSlotRecoveryRequired
 import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
@@ -2303,7 +2304,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         excludedMessageId: String?,
         transientUserMessage: ChatMessage?,
         scanContext: com.example.chatbar.domain.worldbook.WorldBookScanContext,
-        debugLogs: MutableList<String>
+        debugLogs: MutableList<String>,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): Triple<String?, Map<String, String>, Map<String, com.example.chatbar.data.local.entity.TimedEffectState>> {
         val engine = ChatBarApp.instance.worldBookEngine
         val worldBooks = mutableListOf<com.example.chatbar.data.local.entity.WorldBook>()
@@ -2374,7 +2377,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 .playerName
                 .takeIf { it.isNotBlank() }
             val playerName = session.playerName?.takeIf { it.isNotBlank() } ?: globalPlayerName
-            engine.buildWorldBookPrompt(allEntries, card.effectiveBotName, playerName)
+            engine.buildWorldBookPrompt(
+                activated = allEntries,
+                characterName = card.effectiveBotName,
+                playerName = playerName,
+                stableSeed = stableSeed,
+                stableTimestampMillis = stableTimestampMillis
+            )
         }
 
         // Compute new timed states from activated entries
@@ -2587,24 +2596,37 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val appSettings = settingsRepository.getAppSettings()
         val currentSession = chatRepository.getSession(sessionId) ?: return null
         val renderContext = placeholderRenderContext(currentSession)
-        val formatCardId = currentSession.formatCardId ?: appSettings.defaultFormatCardId
-        val renderedFormatCard = formatCardId
-            ?.let { formatCardRepository.getById(it) }
+        val activeFormatCard = resolveFormatCardForRequest(
+            sessionFormatCardId = currentSession.formatCardId,
+            defaultFormatCardId = appSettings.defaultFormatCardId,
+            availableCards = formatCardRepository.getAll()
+        )
+        val renderedFormatCard = activeFormatCard
             ?.content
+            ?.takeIf(String::isNotBlank)
             ?.let { content ->
                 renderContext?.let { context ->
-                    PlaceholderRenderer.render(content, context.playerName, context.botName)
+                    promptAssembler.renderFormatCardForUserMessage(
+                        content = content,
+                        playerName = context.playerName,
+                        botName = context.botName,
+                        worldBookOutlets = emptyMap(),
+                        stableSeed = stablePromptSeedForSession(currentSession),
+                        stableTimestampMillis = currentSession.createdAt
+                    )
                 } ?: content
             }
             ?.takeIf(String::isNotBlank)
         val originalContent = message.displayContent
         val optionsFormat = message.displayActionOptionsFormat
         val repairInput = RoleplayActionOptionsPolicy.completeTrailingBlock(originalContent, optionsFormat)
-        fun actionItems(text: String) = RoleplayActionOptionsPolicy.blocks(text, optionsFormat).map { block ->
-            block.options.map { option -> option.text }
-        }
-        val originalActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
+        val originalValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
+        val originalActions = originalValidBlocks
             .map { block -> block.options.map { it.text } }
+            .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(repairInput, optionsFormat) }
+        val originalValidLabels = originalValidBlocks
+            .takeIf { it.isNotEmpty() }
+            ?.map { block -> block.options.map { it.label } }
         val formatCard = listOfNotNull(
             renderedFormatCard,
             PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() }
@@ -2653,7 +2675,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
         fun updateRepairPreview(cleanedPrefix: String) {
             _messageFormatRepairState.value = initialPreview.copy(
-                previewContent = MessageFormatRepairPolicy.progressiveOverlay(originalContent, cleanedPrefix)
+                previewContent = MessageFormatRepairPolicy.progressiveOverlay(
+                    original = originalContent,
+                    repairedPrefix = cleanedPrefix,
+                    protectedTags = repairRequest.protectedThinkingTags
+                )
             )
         }
 
@@ -2703,27 +2729,29 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                             val cleaned = repairEcho.completedBody(
                                 bufferedBody ?: ordinaryPreview ?: repairedPrefix, interrupted = true, partLengths = partLengths,
                             )
-                            val mixedContent = MessageFormatRepairPolicy.progressiveOverlay(originalContent, cleaned)
-                            val safeContent = mixedContent.takeIf { actionItems(it) == actionItems(originalContent) } ?: originalContent
-                            result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
+                            result = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+                                message = message,
+                                originalContent = originalContent,
+                                optionsFormat = optionsFormat,
+                                cleaned = cleaned,
+                                protectedTags = repairRequest.protectedThinkingTags,
+                                originalActions = originalActions,
+                                originalValidLabels = originalValidLabels,
+                            )
                         } else {
-                            val repaired = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths)
-                            check(sawDone && repaired.isNotBlank()) { "格式修复模型返回空结果" }
-                            val candidate = if (MessageFormatRepairPolicy.isUnchangedResult(repaired)) repairInput
-                                else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
-                            check(candidate == repairInput || actionItems(candidate) == originalActions) {
-                                "修复结果改动了行动选项，已保留原文"
-                            }
-                            unchanged = candidate == originalContent
-                            result = if (unchanged) {
-                                MessageFormatRepairPolicy.afterUnchangedRepair(message)
-                            } else {
-                                MessageFormatRepairPolicy.replaceCurrentDisplayContent(
-                                    message = message,
-                                    replacement = candidate,
-                                    notice = MessageFormatRepairPolicy.completedRepairNotice(originalContent, candidate)
-                                )
-                            }
+                            val (completedMessage, isUnchanged) = MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+                                message = message,
+                                originalContent = originalContent,
+                                repairInput = repairInput,
+                                optionsFormat = optionsFormat,
+                                cleanedOutput = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths),
+                                protectedTags = repairRequest.protectedThinkingTags,
+                                originalActions = originalActions,
+                                originalValidLabels = originalValidLabels,
+                                sawDone = sawDone,
+                            )
+                            unchanged = isUnchanged
+                            result = completedMessage
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -3117,7 +3145,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                         ragChunks = prepared.ragDebugLogs,
                         promptCacheKey = prepared.promptCacheKey,
                         onToolReplyPrefixReader = interruptedToolReplyReader::set,
-                        onReplyCompletion = { replyCompletion.set(it) }
+                        onReplyCompletion = { replyCompletion.set(it) },
+                        thinkingOverride = currentSession.thinkingOverride
                     ).collect { event ->
                         if (ChatBarApp.instance.streamingStopRequested.value) {
                             throw UserStoppedResponseGenerationException()
@@ -3405,6 +3434,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val activePlayerName: String
     ) {
         val activePlayerNameOrNull = activePlayerName.takeIf(String::isNotBlank)
+        val stablePromptSeed: Long = stablePromptSeedForSession(currentSession)
+        val stablePromptTimestamp: Long = currentSession.createdAt
         val renderSessionText: (String) -> String = {
             PlaceholderRenderer.render(it, activePlayerNameOrNull, charCard.effectiveBotName)
         }
@@ -3781,7 +3812,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             scanContext = com.example.chatbar.domain.worldbook.WorldBookScanContext.fromCard(
                 charCard, activePlayerSetting, activePlayerNameOrNull
             ),
-            debugLogs = ragDebugLogs
+            debugLogs = ragDebugLogs,
+            stableSeed = environment.stablePromptSeed,
+            stableTimestampMillis = environment.stablePromptTimestamp
         )
         if (!outlineOnly && wbTimed != currentSession.timedWorldInfo) {
             _session.value = chatRepository.updateSessionWorldBookClock(
@@ -3797,7 +3830,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     content = formatCardContent,
                     playerName = activePlayerNameOrNull,
                     botName = charCard.effectiveBotName,
-                    worldBookOutlets = wbOutlets
+                    worldBookOutlets = wbOutlets,
+                    stableSeed = environment.stablePromptSeed,
+                    stableTimestampMillis = environment.stablePromptTimestamp
                 )
             }
         // 当前输入不属于历史；完整上一轮作为末尾热区，其余消息留在稳定缓存之后。
@@ -3874,7 +3909,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 memoryHeadAndTimeline = null,
                 worldBookPrompt = wbPrompt,
                 worldBookOutlets = wbOutlets,
-                narrativeMode = requestNarrativeMode
+                narrativeMode = requestNarrativeMode,
+                stableSeed = environment.stablePromptSeed,
+                stableTimestampMillis = environment.stablePromptTimestamp
             )
         val memoryView = if (currentSession.longTermMemoryEnabled) {
             longTermMemoryService.promptView(sessionId).also { view ->
@@ -3921,15 +3958,25 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         narrativeEcho.recordDispatchedSupplementarySettings(promptLayers.supplementarySystemPrompt)
         narrativeEcho.recordDispatchedPlayerSettings(promptLayers.playerSystemPrompt)
 
+        val historyProtectedThinkingTags = ChatHistoryPromptPolicy.protectedThinkingTags(renderedFormatCardContent)
+
         suspend fun addContextMessage(
             msg: ChatMessage,
             zone: ChatHistoryPromptZone
         ) {
             val role = msg.role.name.lowercase()
-            val sourceText = actionProjection.sourceForHistory(
+            val rawSourceText = actionProjection.sourceForHistory(
                 msg, stripStatus = appSettings.excludeAssistantStatusFromHistory &&
                     zone == ChatHistoryPromptZone.EARLIER_HISTORY,
             )
+            val sourceText = if (appSettings.stripHistoryThinkingEnabled && msg.role == MessageRole.ASSISTANT) {
+                ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(
+                    text = rawSourceText,
+                    protectedTags = historyProtectedThinkingTags
+                )
+            } else {
+                rawSourceText
+            }
             val renderedBody = renderSessionText(sourceText)
             val hasSupportedImage = msg.images.isNotEmpty() &&
                 modelConfig.isMultimodal &&
@@ -4643,6 +4690,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     fun updateSessionConfig(
         modelId: String?,
+        thinkingOverride: String? = _session.value?.thinkingOverride,
         imageModelId: String?,
         novelAiImageModel: NovelAiImageModel?,
         novelAiNaturalLanguageMode: Boolean,
@@ -4674,6 +4722,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 }
                 val edited = (baseline ?: s).copy(
                     modelId = modelId,
+                    thinkingOverride = thinkingOverride,
                     imageModelId = imageModelId,
                     novelAiImageModel = novelAiImageModel,
                     novelAiNaturalLanguageMode = novelAiNaturalLanguageMode,
@@ -4747,6 +4796,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 chatBackground = curSession.chatBackground,
                 characterParticipation = curSession.characterParticipation,
                 autoPauseAbsentPeople = curSession.autoPauseAbsentPeople,
+                thinkingOverride = curSession.thinkingOverride,
                 audiobookModeEnabled = curSession.audiobookModeEnabled,
                 voiceLanguage = curSession.voiceLanguage,
                 longTermMemoryEnabled = curSession.longTermMemoryEnabled,
@@ -4953,42 +5003,10 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         messageState: ChatSession? = null
     ) {
         val session = messageState ?: checkNotNull(chatRepository.getSession(sessionId))
-        chatRepository.updateSession(session.copy(
-            playerSetting = slot.playerSetting,
-            playerAvatar = slot.playerAvatar,
-            playerImageProfile = slot.playerImageProfile,
-            playerName = slot.playerName,
-            supplementarySetting = slot.supplementarySetting,
-            modelId = slot.modelId,
-            imageModelId = slot.imageModelId,
-            novelAiImageModel = slot.novelAiImageModel,
-            novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
-            automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
-            formatCardId = slot.formatCardId,
-            replyLength = slot.replyLength,
-            replyLanguage = slot.replyLanguage,
-            roleplayStyle = slot.roleplayStyle,
-            narrativeMode = slot.narrativeMode,
-            storyOutlineEnabled = slot.storyOutlineEnabled,
-            storyOutline = slot.storyOutline?.withoutRunningTask(),
-            storyOutlineCoreTone = slot.storyOutlineCoreTone,
-            chatBackground = background,
-            characterParticipation = slot.characterParticipation,
-            autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
-            audiobookModeEnabled = slot.audiobookModeEnabled,
-            voiceLanguage = slot.voiceLanguage,
-            longTermMemoryEnabled = slot.longTermMemoryEnabled,
-            longTermMemory = slot.longTermMemory,
-            longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
-            nextSourceTurnOrder = slot.nextSourceTurnOrder,
-            sourceTurnTombstones = slot.sourceTurnTombstones,
-            nextTimelineTurn = slot.nextTimelineTurn,
-            timelineTombstones = slot.timelineTombstones,
-            memoryLimitChars = slot.memoryLimitChars,
-            contextWindowSize = slot.contextWindowSize ?: session.contextWindowSize,
-            extraWorldBookIds = slot.extraWorldBookIds,
-            timedWorldInfo = slot.timedWorldInfo
-        ), restoreNarrativeMode = true)
+        chatRepository.updateSession(
+            applySaveSlotSessionSettings(session, slot, background),
+            restoreNarrativeMode = true
+        )
         longTermMemoryService.loadSnapshot(sessionId, slot.memorySnapshot, sourceSessionId)
     }
 
@@ -5636,4 +5654,46 @@ private val RAG_LEXICAL_STOPWORDS = setOf(
     "当前", "用户", "消息", "最近", "上下", "文中", "什么", "还有", "值得", "注意",
     "一下", "一个", "这个", "那个", "哪些", "怎么", "如何", "我们", "你们",
     "他们", "她们", "关于", "提到", "讨论", "对话", "内容", "相关"
+)
+
+internal fun applySaveSlotSessionSettings(
+    session: ChatSession,
+    slot: SaveSlot,
+    background: String?
+): ChatSession = session.copy(
+    playerSetting = slot.playerSetting,
+    playerAvatar = slot.playerAvatar,
+    playerImageProfile = slot.playerImageProfile,
+    playerName = slot.playerName,
+    supplementarySetting = slot.supplementarySetting,
+    modelId = slot.modelId,
+    imageModelId = slot.imageModelId,
+    novelAiImageModel = slot.novelAiImageModel,
+    novelAiNaturalLanguageMode = slot.novelAiNaturalLanguageMode,
+    automaticImageGenerationEnabled = slot.automaticImageGenerationEnabled,
+    formatCardId = slot.formatCardId,
+    replyLength = slot.replyLength,
+    replyLanguage = slot.replyLanguage,
+    roleplayStyle = slot.roleplayStyle,
+    narrativeMode = slot.narrativeMode,
+    storyOutlineEnabled = slot.storyOutlineEnabled,
+    storyOutline = slot.storyOutline?.withoutRunningTask(),
+    storyOutlineCoreTone = slot.storyOutlineCoreTone,
+    chatBackground = background,
+    characterParticipation = slot.characterParticipation,
+    autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
+    thinkingOverride = slot.thinkingOverride,
+    audiobookModeEnabled = slot.audiobookModeEnabled,
+    voiceLanguage = slot.voiceLanguage,
+    longTermMemoryEnabled = slot.longTermMemoryEnabled,
+    longTermMemory = slot.longTermMemory,
+    longTermMemoryUpdatedThroughMessageId = slot.longTermMemoryUpdatedThroughMessageId,
+    nextSourceTurnOrder = slot.nextSourceTurnOrder,
+    sourceTurnTombstones = slot.sourceTurnTombstones,
+    nextTimelineTurn = slot.nextTimelineTurn,
+    timelineTombstones = slot.timelineTombstones,
+    memoryLimitChars = slot.memoryLimitChars,
+    contextWindowSize = slot.contextWindowSize ?: session.contextWindowSize,
+    extraWorldBookIds = slot.extraWorldBookIds,
+    timedWorldInfo = slot.timedWorldInfo
 )

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GeminiChatTemplatePolicyTest {
@@ -91,6 +92,53 @@ class GeminiChatTemplatePolicyTest {
         assertEquals(listOf("system", "user"), gemini.getValue("messages").jsonArray.roles())
         assertEquals(standard["messages"], gemini["messages"])
         assertEquals(standard["tools"], gemini["tools"])
+    }
+
+    @Test
+    fun `mid-conversation system and HEAD blocks attach to next user without polluting assistant`() {
+        val convo = listOf(
+            ChatApiMessage.text("system", "core"),
+            ChatApiMessage.text("user", "turn 1 user"),
+            ChatApiMessage.text("assistant", "turn 1 reply"),
+            ChatApiMessage.text("system", "【HEAD｜当前状态｜截至 T1】\n位置：卧室"),
+            ChatApiMessage.text("system", "【上一轮】"),
+            ChatApiMessage.text("user", "turn 2 user"),
+            ChatApiMessage.text("system", "后置要求")
+        )
+        val adapted = GeminiChatTemplatePolicy.adaptMessages(convo)
+        assertEquals(listOf("system", "user", "assistant", "user"), adapted.map { it.role })
+        // Assistant turn must remain completely clean so Gemini does not imitate system/HEAD JSON.
+        assertEquals("turn 1 reply", adapted[2].content.jsonPrimitive.content)
+        assertEquals(
+            "【HEAD｜当前状态｜截至 T1】\n位置：卧室\n\n【上一轮】\n\nturn 2 user\n\n后置要求",
+            adapted[3].content.jsonPrimitive.content
+        )
+    }
+
+    @Test
+    fun `CCB stable prefix keeps START requirements and character settings before context approval`() {
+        val prefix = com.example.chatbar.ui.chat.buildCcbStablePrefixMessages(
+            coreSystemPrompt = "核心规则",
+            stableContextSystemPrompt = "【人物设定】\n角色：白露",
+            positionedRequirementsSystemPrompt = "START格式要求",
+            formatPromptPosition = com.example.chatbar.data.local.entity.FormatPromptPosition.START,
+            settingReferenceSystemPrompt = "【世界书】\n设定A",
+            playerSystemPrompt = "玩家名称: 林岚"
+        )
+        val fullRequest = prefix + listOf(
+            ChatApiMessage.text("assistant", "开场白：她抬头看向你。"),
+            ChatApiMessage.text("user", "你好，白露。")
+        )
+        val adapted = GeminiChatTemplatePolicy.adaptMessages(fullRequest)
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant", "user"), adapted.map { it.role })
+        val settingsUser = adapted[3].content.jsonPrimitive.content
+        val approvalAndOpening = adapted[4].content.jsonPrimitive.content
+        assertTrue(settingsUser.contains("START格式要求"))
+        assertTrue(settingsUser.contains("角色：白露"))
+        assertTrue(settingsUser.contains("设定A"))
+        assertTrue(approvalAndOpening.contains(com.example.chatbar.domain.prompt.PromptTemplates.CCB_CONTEXT_APPROVAL_ASSISTANT_PROMPT.trim()))
+        assertTrue(approvalAndOpening.contains("开场白：她抬头看向你。"))
+        assertEquals("你好，白露。", adapted[5].content.jsonPrimitive.content)
     }
 
     private fun request(config: ModelConfig, stream: Boolean, experimental: Boolean = false) =

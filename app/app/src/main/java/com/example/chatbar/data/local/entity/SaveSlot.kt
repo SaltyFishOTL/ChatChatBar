@@ -66,7 +66,9 @@ data class SaveSlot(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val characterParticipation: List<SessionCharacterParticipation> = emptyList(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val autoPauseAbsentPeople: Boolean = false
+    val autoPauseAbsentPeople: Boolean = false,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val thinkingOverride: String? = null
 ) {
     companion object {
         @OptIn(ExperimentalUuidApi::class)

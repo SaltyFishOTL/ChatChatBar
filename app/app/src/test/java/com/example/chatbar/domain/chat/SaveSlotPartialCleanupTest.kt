@@ -315,4 +315,62 @@ class SaveSlotPartialCleanupTest {
         }
         assertReadable(store, root, writer.await())
     }
+
+    @Test fun realV8PackageAndLegacyRestorePersistThinkingOverrideAcrossSessionReopen(): Unit = runBlocking {
+        val sourceRoot = temporary.newFolder()
+        val restoreRoot = temporary.newFolder()
+        val sourceStore = SaveSlotPackageStorage(context(sourceRoot))
+        val restoreStore = SaveSlotPackageStorage(context(restoreRoot))
+
+        // 1. Create and export a real schemaVersion=8 ZIP package carrying thinkingOverride="off".
+        val v8Base = slot("v8-thinking").copy(thinkingOverride = "off")
+        val packaged = sourceStore.createPackage(
+            v8Base, SaveSlotImagePolicy.NONE, false,
+            messageSource = { emit -> emit(message()) }, ragSource = {}, voices = emptyList()
+        )
+        assertEquals(8, packaged.schemaVersion)
+        assertNotNull(packaged.packageRef)
+        assertEquals("off", packaged.thinkingOverride)
+
+        val exportedBytes = ByteArrayOutputStream().also { sourceStore.export(packaged, it) }.toByteArray()
+        val imported = restoreStore.importPackage(exportedBytes.inputStream(), "target") { "v8-thinking" }.slot
+        assertEquals(8, imported.schemaVersion)
+        assertNotNull(imported.packageRef)
+        assertEquals("off", imported.thinkingOverride)
+        assertReadable(restoreStore, restoreRoot, imported)
+
+        // Persist restored session settings and verify reopening via a fresh ChatRepository reads back "off".
+        val repoContext = context(restoreRoot)
+        val initialSession = com.example.chatbar.data.local.entity.ChatSession.create("card-1", "会话")
+            .copy(id = "target", thinkingOverride = "on")
+        val repo1 = com.example.chatbar.data.repository.ChatRepository(
+            com.example.chatbar.data.local.JsonFileStorage(repoContext)
+        )
+        repo1.createSession(initialSession)
+        repo1.updateSession(
+            com.example.chatbar.ui.chat.applySaveSlotSessionSettings(initialSession, imported, imported.chatBackground),
+            restoreNarrativeMode = true
+        )
+        val reopenedAfterV8 = com.example.chatbar.data.repository.ChatRepository(
+            com.example.chatbar.data.local.JsonFileStorage(repoContext)
+        ).getSession("target")
+        assertEquals("off", reopenedAfterV8?.thinkingOverride)
+
+        // 2. Restore a legacy inline JSON save without thinkingOverride -> resets back to null (follow model) across reopen.
+        val legacyJson = """{"id":"legacy-1","sessionId":"target","name":"旧档","createdAt":100}"""
+        val legacySlot = SaveSlotJsonTransfer.read(legacyJson.byteInputStream())
+        assertNull(legacySlot.thinkingOverride)
+        val repo2 = com.example.chatbar.data.repository.ChatRepository(
+            com.example.chatbar.data.local.JsonFileStorage(repoContext)
+        )
+        val currentSession = requireNotNull(repo2.getSession("target"))
+        repo2.updateSession(
+            com.example.chatbar.ui.chat.applySaveSlotSessionSettings(currentSession, legacySlot, legacySlot.chatBackground),
+            restoreNarrativeMode = true
+        )
+        val reopenedAfterLegacy = com.example.chatbar.data.repository.ChatRepository(
+            com.example.chatbar.data.local.JsonFileStorage(repoContext)
+        ).getSession("target")
+        assertNull(reopenedAfterLegacy?.thinkingOverride)
+    }
 }

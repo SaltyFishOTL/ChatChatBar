@@ -275,4 +275,56 @@ class ActionOptionsFormatTest {
                 RoleplayActionOptionsPolicy.blocks(outer, format).single().options.map { it.text })
         }
     }
+
+    @Test
+    fun defaultModeRecognizesRelaxedXmlLetterBoldAndCircledOptions() {
+        val xml = "剧情正文。\n<w2g>\nA：去图书馆查资料\nB：回旅店休息\n</w2g>"
+        assertEquals(
+            listOf("去图书馆查资料", "回旅店休息"),
+            RoleplayActionOptionsPolicy.blocks(xml).single().options.map { it.text }
+        )
+
+        val boldAndQuote = "---\n【行动建议】\n> **1.** 仔细检查门锁\n> **2.** 敲门询问\n---"
+        assertEquals(
+            listOf("仔细检查门锁", "敲门询问"),
+            RoleplayActionOptionsPolicy.blocks(boldAndQuote).single().options.map { it.text }
+        )
+
+        val circled = "<options>\n① 前往广场\n② 留在房间\n</options>"
+        assertEquals(
+            listOf("前往广场", "留在房间"),
+            RoleplayActionOptionsPolicy.blocks(circled).single().options.map { it.text }
+        )
+    }
+
+    @Test
+    fun indentedMarkdownCodeChoicesExampleIsNotParsedOrStripped() {
+        val indentedExample = """
+            格式示例：
+
+                <choices>
+                A：甲
+                B：乙
+                </choices>
+        """.trimIndent()
+        assertTrue(RoleplayActionOptionsPolicy.blocks(indentedExample).isEmpty())
+        assertEquals(indentedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(indentedExample))
+        assertTrue(RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(indentedExample, null).isEmpty())
+
+        // Blockquoted and list-nested XML examples must also stay literal.
+        val quotedExample = "> <choices>\n> A：甲\n> B：乙\n> </choices>"
+        assertTrue(RoleplayActionOptionsPolicy.blocks(quotedExample).isEmpty())
+        assertEquals(quotedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(quotedExample))
+
+        val listNestedExample = "- 格式示例\n\n  <choices>\n  A：甲\n  B：乙\n  </choices>"
+        assertTrue(RoleplayActionOptionsPolicy.blocks(listNestedExample).isEmpty())
+        assertEquals(listNestedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(listNestedExample))
+
+        // Prose or closed XML tag followed later by unrelated bullets must not trigger malformed menu recovery.
+        val proseThenList = "下一步：\n雨停后我们先检查了屋顶，随后整理物资清单。\n- 城南旧仓库\n- 港口清单"
+        assertTrue(RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(proseThenList, null).isEmpty())
+
+        val closedXmlThenList = "说明：<options>暂无</options>\n- 条目一\n- 条目二"
+        assertTrue(RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(closedXmlThenList, null).isEmpty())
+    }
 }

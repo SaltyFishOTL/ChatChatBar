@@ -13,7 +13,15 @@ data class ConfirmedActionChoice(val replyId: String, val text: String)
 object RoleplayActionOptionsPolicy {
     val defaultFormat = ActionOptionsFormat()
     private val numbered = Regex("^([1-9][0-9]?)[.、)）][ \\t]*(.+)$")
+    private val relaxedNumbered = Regex("^([1-9][0-9]?)[.、)）:：][ \\t]*(.+)$")
+    private val circled = Regex("^([①②③④⑤⑥⑦⑧⑨⑩])[.、)）:：\\s]*(.+)$")
+    private val circledChars = "①②③④⑤⑥⑦⑧⑨⑩"
     private val lettered = Regex("^([A-Ta-t])[.、)）][ \\t]*(.+)$")
+    private val relaxedLettered = Regex("^([A-Ta-t])[.、)）:：][ \\t]*(.+)$")
+    private val xmlOptionsBlock = Regex("<(options|choices|w2g)\\b[^>]*>([\\s\\S]*?)</\\1>", RegexOption.IGNORE_CASE)
+    private val xmlOptionsOpenTag = Regex("<(options|choices|w2g)\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val xmlOptionsCloseTag = Regex("</(?:options|choices|w2g)\\s*>", RegexOption.IGNORE_CASE)
+    private val bulletOption = Regex("^[-*•·][ \\t]+(.+)$")
     private val markdownLink = Regex("!?\\[[^]]*]\\s*\\(|https?://", RegexOption.IGNORE_CASE)
 
     private data class FenceMarker(val run: String, val info: String) {
@@ -25,9 +33,16 @@ object RoleplayActionOptionsPolicy {
     private fun rule(line: String): Boolean = line.trim().let {
         it.length >= 3 && it.all { char -> char in "-─━—" }
     }
-    private fun heading(line: String): Boolean = line.trim()
+    private fun fencedHeading(line: String): Boolean = line.trim()
         .trim('#', '*', ' ', '[', ']', '【', '】', ':', '：').lowercase() in
         setOf("行动选项", "可选行动", "行动选择", "action choices", "action options")
+
+    private fun heading(line: String): Boolean = line.trim()
+        .trim('#', '*', ' ', '[', ']', '【', '】', ':', '：', '>').lowercase() in
+        setOf(
+            "行动选项", "可选行动", "行动选择", "行动建议", "可选操作", "下一步", "选项",
+            "action choices", "action options", "next actions", "choices", "options"
+        )
 
     fun validationError(format: ActionOptionsFormat): String? {
         val opening = format.opening.trim()
@@ -73,7 +88,13 @@ object RoleplayActionOptionsPolicy {
         if (format != null && validationError(format) != null) return emptyList()
         if (content.isBlank()) return emptyList()
         val containerLines = mutableSetOf<Int>()
-        val markdownFences = MarkdownCodeFences.findBlocks(content) { containerLines += it }
+        val indentedCodeRanges = mutableListOf<IntRange>()
+        val markdownFences = MarkdownCodeFences.blocks(
+            content = content,
+            onLazyQuoteLine = null,
+            onIndentedCodeLine = { indentedCodeRanges += it },
+            onContainerLine = { containerLines += it }
+        )
         val declaresFence = format != null && fenceMarker(format.opening.trim()) != null
         val fenced = if (format == null || declaresFence) {
             markdownFences.mapNotNull { fence ->
@@ -81,9 +102,10 @@ object RoleplayActionOptionsPolicy {
             }
         } else emptyList()
         if (declaresFence) return fenced
-        val codeRanges = parseRoleplayTextSegments(content).filter {
+        val blockCodeRanges = parseRoleplayTextSegments(content).filter {
             it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
-        }.map { it.start until it.endExclusive } + markdownFences.map { it.range }
+        }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
+        val codeRanges = blockCodeRanges + ChatHistoryPromptPolicy.findInlineCodeSpans(content, blockCodeRanges)
 
         val literal = format ?: defaultFormat
         val ranges = literalRanges(content, literal, codeRanges, containerLines)
@@ -108,7 +130,18 @@ object RoleplayActionOptionsPolicy {
             parseBlockItems(lines.subList(if (hasHeading) 2 else 1, lines.lastIndex), format)
                 ?.let { RoleplayActionOptionsBlock(range, it) }
         }
-        return (plain + fenced).sortedBy { it.range.first }
+        val xmlBlocks = if (format == null && content.contains('<')) {
+            xmlOptionsBlock.findAll(content).mapNotNull { match ->
+                val startLine = content.lastIndexOf('\n', match.range.first) + 1
+                val endLine = content.lastIndexOf('\n', match.range.last) + 1
+                if (startLine in containerLines || endLine in containerLines) return@mapNotNull null
+                if (codeRanges.any { it.overlaps(match.range) }) return@mapNotNull null
+                var bodyLines = match.groupValues[2].lineSequence().map(String::trim).filter(String::isNotBlank).toList()
+                if (bodyLines.firstOrNull()?.let(::heading) == true) bodyLines = bodyLines.drop(1)
+                parseBlockItems(bodyLines, null)?.let { RoleplayActionOptionsBlock(match.range, it) }
+            }.toList()
+        } else emptyList()
+        return (plain + fenced + xmlBlocks).sortedBy { it.range.first }
     }
 
     private fun fencedBlock(
@@ -139,8 +172,8 @@ object RoleplayActionOptionsPolicy {
         } else {
             // Keep the pre-existing Desktop convention. Ordinary fence languages such as
             // text, markdown and python do not turn their contents into actions.
-            if (!first.run.startsWith('`') || (first.info.isNotEmpty() && !heading(first.info))) return null
-            if (body.firstOrNull()?.let(::heading) == true) body = body.drop(1)
+            if (!first.run.startsWith('`') || (first.info.isNotEmpty() && !fencedHeading(first.info))) return null
+            if (body.firstOrNull()?.let(::fencedHeading) == true) body = body.drop(1)
             else if (first.info.isEmpty()) return null
         }
 
@@ -153,10 +186,14 @@ object RoleplayActionOptionsPolicy {
     private fun parseBlockItems(
         lines: List<String>,
         format: ActionOptionsFormat?
-    ): List<RoleplayActionOption>? = parseItems(lines, format?.labels ?: defaultFormat.labels)?.takeIf { options ->
-        format != null || (options.map { it.text }.distinct().size == options.size && options.none {
-            markdownLink.containsMatchIn(it.text) || "```" in it.text || '<' in it.text || '>' in it.text
-        })
+    ): List<RoleplayActionOption>? {
+        val parsed = parseItems(lines, format?.labels ?: defaultFormat.labels, allowRelaxedSyntax = format == null)
+            ?: (if (format == null) parseItems(lines, ActionOptionLabels.LETTERS, allowRelaxedSyntax = true) else null)
+        return parsed?.takeIf { options ->
+            format != null || (options.map { it.text }.distinct().size == options.size && options.none {
+                markdownLink.containsMatchIn(it.text) || "```" in it.text || '<' in it.text || '>' in it.text
+            })
+        }
     }
 
     private fun matchesDeclaredHeading(actual: String, expected: String, allowTypo: Boolean): Boolean {
@@ -178,17 +215,31 @@ object RoleplayActionOptionsPolicy {
     fun withoutExplicitOptions(content: String, format: ActionOptionsFormat? = null): String =
         textOutsideBlocks(content, blocks(content, format))
 
-    private val bareChoice = Regex("([A-T]|[1-9][0-9]?)[.。]?", RegexOption.IGNORE_CASE)
+    private val bareChoice = Regex("([A-T]|[1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])[.。]?", RegexOption.IGNORE_CASE)
     private val englishChoice = Regex(
-        "(?:(?:please\\s+)?(?:select|choose|pick)\\s+)?(?:option|choice)\\s+([A-T]|[1-9][0-9]?)[.。]?",
+        "(?:(?:please\\s+)?(?:select|choose|pick)\\s+)?(?:option|choice)\\s+([A-T]|[1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])[.。]?",
         RegexOption.IGNORE_CASE,
     )
-    private val chineseChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?(?:第\\s*)?([1-9][0-9]?)\\s*(?:项|号)[.。]?")
+    private val chineseChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?(?:第\\s*)?([1-9][0-9]?|[①②③④⑤⑥⑦⑧⑨⑩])\\s*(?:项|号)[.。]?")
+    private val circledChoice = Regex("(?:(?:请)?选(?:择)?\\s*)?([①②③④⑤⑥⑦⑧⑨⑩])[.。]?")
+
+    private fun normalizeChoiceLabel(raw: String): String {
+        if (raw.length == 1) {
+            val circledIdx = circledChars.indexOf(raw[0])
+            if (circledIdx >= 0) return (circledIdx + 1).toString()
+        }
+        return raw
+    }
 
     private fun confirmedChoiceLabel(userText: String): String? {
         val input = userText.trim()
-        return (bareChoice.matchEntire(input) ?: englishChoice.matchEntire(input) ?: chineseChoice.matchEntire(input))
+        val matched = (bareChoice.matchEntire(input)
+            ?: englishChoice.matchEntire(input)
+            ?: chineseChoice.matchEntire(input)
+            ?: circledChoice.matchEntire(input))
             ?.groupValues?.get(1)
+            ?: return null
+        return normalizeChoiceLabel(matched)
     }
 
     fun confirmedChoice(reply: ChatMessage, userText: String): ConfirmedActionChoice? =
@@ -283,8 +334,162 @@ object RoleplayActionOptionsPolicy {
         val lastLine = last.substringAfterLast('\n')
         if (!isCodeIndented(lastLine) && lastLine.trim() == closing) return content
         val candidate = "$last\n$closing"
-        val tail = blocks(candidate, format).lastOrNull() ?: return content
-        return if (tail.range.last == candidate.lastIndex) candidate else content
+        val tail = blocks(candidate, format).lastOrNull()
+        if (tail != null && tail.range.last == candidate.lastIndex) return candidate
+        if (format == null && last.contains('<')) {
+            val openMatch = xmlOptionsOpenTag.findAll(last).lastOrNull()
+            if (openMatch != null) {
+                val tag = openMatch.groupValues[1]
+                val xmlClosing = "</$tag>"
+                if (last.indexOf(xmlClosing, startIndex = openMatch.range.last + 1, ignoreCase = true) < 0) {
+                    val xmlCandidate = "$last\n$xmlClosing"
+                    val xmlTail = blocks(xmlCandidate, null).lastOrNull()
+                    if (xmlTail != null && xmlTail.range.last == xmlCandidate.lastIndex) return xmlCandidate
+                }
+            }
+        }
+        return content
+    }
+
+    /**
+     * Extracts recognizable option texts from malformed/unparsed action-options blocks (such as
+     * skipped numbering `1. ... / 3. ...` or bulleted items under an explicit options header)
+     * outside code and container blocks. Returns an empty list if no menu or no reliably
+     * identifiable >=2-option block is present so format repair can preserve exact option wording,
+     * count, and order rather than allowing arbitrary replacements.
+     */
+    fun recoverableActionOptionBlocks(content: String, format: ActionOptionsFormat?): List<List<String>> {
+        if (format != null && validationError(format) != null) return emptyList()
+        if (content.isBlank()) return emptyList()
+        if (blocksBeforeRepair(content, format).isNotEmpty()) return emptyList()
+        val containerLines = mutableSetOf<Int>()
+        val indentedCodeRanges = mutableListOf<IntRange>()
+        val markdownFences = MarkdownCodeFences.blocks(
+            content = content,
+            onLazyQuoteLine = null,
+            onIndentedCodeLine = { indentedCodeRanges += it },
+            onContainerLine = { containerLines += it }
+        )
+        val recovered = mutableListOf<Pair<Int, List<String>>>()
+        // Check top-level fenced blocks that declare an action-options header with broken items.
+        for (fence in markdownFences) {
+            if (!fence.topLevel) continue
+            val range = if (content[fence.range.last] == '\r') fence.range.first until fence.range.last else fence.range
+            val lines = content.substring(range).lines()
+            if (lines.size < 4) continue
+            val opening = lines.first().trim()
+            val marker = fenceMarker(opening) ?: continue
+            var body = lines.subList(1, lines.lastIndex).filter(String::isNotBlank)
+            val hasOptionsHeader = if (format != null) {
+                opening == format.opening.trim() && (
+                    format.heading.isBlank() ||
+                        matchesDeclaredHeading(body.firstOrNull().orEmpty(), format.heading, allowTypo = true)
+                    )
+            } else {
+                marker.run.startsWith('`') && (
+                    fencedHeading(marker.info) || body.firstOrNull()?.let(::fencedHeading) == true
+                    )
+            }
+            if (!hasOptionsHeader) continue
+            if (format != null && format.heading.isNotBlank()) body = body.drop(1)
+            else if (format == null && body.firstOrNull()?.let(::fencedHeading) == true) body = body.drop(1)
+            if (body.any { "```" in it }) continue
+            val items = extractRecoverableOptionTexts(body, format)
+            if (items.size >= 2) recovered += fence.range.first to items
+        }
+
+        val blockCodeRanges = parseRoleplayTextSegments(content).filter {
+            it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
+        }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
+        val codeRanges = blockCodeRanges + ChatHistoryPromptPolicy.findInlineCodeSpans(content, blockCodeRanges)
+
+        val rawLines = content.split('\n')
+        var offset = 0
+        var activeMarker = false
+        var markerOffset = -1
+        val currentItems = mutableListOf<String>()
+        fun flushCurrent() {
+            if (currentItems.size >= 2) {
+                val valid = format != null || currentItems.none {
+                    markdownLink.containsMatchIn(it) || "```" in it || '<' in it || '>' in it
+                }
+                if (valid) recovered += markerOffset to currentItems.toList()
+            }
+            activeMarker = false
+            markerOffset = -1
+            currentItems.clear()
+        }
+        for (rawLine in rawLines) {
+            val lineStart = offset
+            val line = rawLine.removeSuffix("\r")
+            offset += rawLine.length + 1
+            if (codeRanges.any { lineStart in it } || isCodeIndented(line)) {
+                flushCurrent()
+                continue
+            }
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val inContainer = lineStart in containerLines
+            val startsMarker = !inContainer && if (format != null) {
+                val matchesHeading = format.heading.isNotBlank() &&
+                    matchesDeclaredHeading(trimmed, format.heading, allowTypo = true)
+                val matchesOpening = trimmed == format.opening.trim() && !rule(trimmed)
+                matchesHeading || matchesOpening
+            } else {
+                val openXml = xmlOptionsOpenTag.find(trimmed)
+                val hasUnclosedXmlOnLine = openXml != null &&
+                    trimmed.indexOf("</${openXml.groupValues[1]}>", startIndex = openXml.range.last + 1, ignoreCase = true) < 0
+                heading(trimmed) || hasUnclosedXmlOnLine
+            }
+            if (startsMarker) {
+                if (currentItems.isNotEmpty()) flushCurrent()
+                activeMarker = true
+                if (markerOffset < 0) markerOffset = lineStart
+                continue
+            }
+            if (activeMarker) {
+                val extracted = extractOptionLikeText(trimmed)
+                if (extracted != null) {
+                    currentItems += extracted
+                } else if (currentItems.isNotEmpty() && (line.startsWith("  ") || line.startsWith("\t"))) {
+                    val lastIdx = currentItems.lastIndex
+                    currentItems[lastIdx] = currentItems[lastIdx] + "\n" + trimmed
+                } else {
+                    flushCurrent()
+                }
+            }
+        }
+        flushCurrent()
+        return recovered.sortedBy { it.first }.map { it.second }
+    }
+
+    private fun extractRecoverableOptionTexts(lines: List<String>, format: ActionOptionsFormat?): List<String> {
+        val items = mutableListOf<String>()
+        for (line in lines) {
+            val trimmed = line.trim()
+            val extracted = extractOptionLikeText(trimmed)
+            if (extracted != null) {
+                items += extracted
+            } else if (items.isNotEmpty() && (line.startsWith("  ") || line.startsWith("\t"))) {
+                val lastIdx = items.lastIndex
+                items[lastIdx] = items[lastIdx] + "\n" + trimmed
+            } else {
+                return emptyList()
+            }
+        }
+        if (format == null && items.any { markdownLink.containsMatchIn(it) || "```" in it || '<' in it || '>' in it }) {
+            return emptyList()
+        }
+        return items
+    }
+
+    private fun extractOptionLikeText(line: String): String? {
+        val cleaned = normalizeOptionLinePrefix(line)
+        relaxedNumbered.matchEntire(cleaned)?.let { return it.groupValues[2].trim().takeIf(String::isNotEmpty) }
+        relaxedLettered.matchEntire(cleaned)?.let { return it.groupValues[2].trim().takeIf(String::isNotEmpty) }
+        circled.matchEntire(cleaned)?.let { return it.groupValues[2].trim().takeIf(String::isNotEmpty) }
+        bulletOption.matchEntire(cleaned)?.let { return it.groupValues[1].trim().takeIf(String::isNotEmpty) }
+        return null
     }
 
     private fun literalRanges(
@@ -321,23 +526,58 @@ object RoleplayActionOptionsPolicy {
         return ranges
     }
 
-    private fun parseItems(lines: List<String>, labels: ActionOptionLabels): List<RoleplayActionOption>? {
+    private fun parseItems(
+        lines: List<String>,
+        labels: ActionOptionLabels,
+        allowRelaxedSyntax: Boolean = false
+    ): List<RoleplayActionOption>? {
         val options = mutableListOf<RoleplayActionOption>()
-        val pattern = if (labels == ActionOptionLabels.NUMBERS) numbered else lettered
+        val pattern = when {
+            labels == ActionOptionLabels.NUMBERS && allowRelaxedSyntax -> relaxedNumbered
+            labels == ActionOptionLabels.NUMBERS -> numbered
+            allowRelaxedSyntax -> relaxedLettered
+            else -> lettered
+        }
         for (line in lines) {
-            val match = pattern.matchEntire(line.trim())
+            val cleaned = if (allowRelaxedSyntax) normalizeOptionLinePrefix(line) else line.trim()
+            val match = pattern.matchEntire(cleaned)
+            val circledMatch = if (match == null && allowRelaxedSyntax && labels == ActionOptionLabels.NUMBERS) {
+                circled.matchEntire(cleaned)
+            } else null
             if (match != null) {
                 val label = match.groupValues[1]
                 val ordinal = if (labels == ActionOptionLabels.NUMBERS) label.toInt()
                     else label.single().uppercaseChar() - 'A' + 1
                 if (ordinal != options.size + 1 || ordinal > 20) return null
-                options += RoleplayActionOption(ordinal, match.groupValues[2], label)
+                options += RoleplayActionOption(ordinal, match.groupValues[2].trim(), label)
+            } else if (circledMatch != null) {
+                val idx = circledChars.indexOf(circledMatch.groupValues[1].single())
+                val ordinal = idx + 1
+                if (ordinal != options.size + 1) return null
+                options += RoleplayActionOption(ordinal, circledMatch.groupValues[2].trim(), ordinal.toString())
             } else if (options.isNotEmpty() && (line.startsWith("  ") || line.startsWith("\t"))) {
                 val previous = options.removeAt(options.lastIndex)
                 options += previous.copy(text = previous.text + "\n" + line.trim())
             } else return null
         }
         return options.takeIf { it.size >= 2 }
+    }
+
+    private fun normalizeOptionLinePrefix(line: String): String {
+        var s = line.trim()
+        if (s.startsWith(">")) s = s.removePrefix(">").trimStart()
+        // Handle bolded number/letter prefix like "**1.** text", "**A：** text", or "**A：text**"
+        if (s.startsWith("**")) {
+            val bolded = Regex("^\\*\\*([1-9][0-9]?[.、)）:：]|[A-Ta-t][.、)）:：]|[①②③④⑤⑥⑦⑧⑨⑩])\\*\\*\\s*(.+)$").matchEntire(s)
+            if (bolded != null) return "${bolded.groupValues[1]} ${bolded.groupValues[2]}"
+            if (s.endsWith("**") && s.length > 4) {
+                val unwrapped = s.removePrefix("**").removeSuffix("**").trim()
+                if (relaxedNumbered.matches(unwrapped) || relaxedLettered.matches(unwrapped) || circled.matches(unwrapped)) {
+                    return unwrapped
+                }
+            }
+        }
+        return s
     }
 
     private fun IntRange.overlaps(other: IntRange): Boolean = first <= other.last && other.first <= last

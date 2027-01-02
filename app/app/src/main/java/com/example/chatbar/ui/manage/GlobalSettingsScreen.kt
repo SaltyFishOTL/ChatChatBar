@@ -169,6 +169,7 @@ internal fun GlobalSettingsScreen(
     var customContextSize by rememberSettingDraft(if (settings.defaultContextWindowSize > 50) settings.defaultContextWindowSize.toString() else "")
     var episodeMaxSourceTurns by rememberSettingDraft(settings.episodeMaxSourceTurns.coerceIn(1, 6).toFloat())
     var excludeAssistantStatusFromHistory by rememberSettingDraft(settings.excludeAssistantStatusFromHistory)
+    var stripHistoryThinkingEnabled by rememberSettingDraft(settings.stripHistoryThinkingEnabled)
     var disableNarrativeModes by rememberSettingDraft(settings.disableNarrativeModes)
     var storyOutlineEnabled by rememberSettingDraft(settings.storyOutlineEnabled)
     var bubbleFontScale by rememberSettingDraft(settings.chatBubbleFontScale)
@@ -229,6 +230,7 @@ internal fun GlobalSettingsScreen(
         defaultContextWindowSize = draftContextWindowSize.coerceAtLeast(0),
         episodeMaxSourceTurns = episodeMaxSourceTurns.roundToInt().coerceIn(1, 6),
         excludeAssistantStatusFromHistory = excludeAssistantStatusFromHistory,
+        stripHistoryThinkingEnabled = stripHistoryThinkingEnabled,
         novelAiImageModel = novelAiImageModel,
         novelAiImageAspectRatio = novelAiImageAspectRatio.trim(),
         novelAiPromptTranslationConsent = novelAiPromptTranslationConsent,
@@ -539,6 +541,21 @@ internal fun GlobalSettingsScreen(
                 SettingsSwitch(
                     checked = excludeAssistantStatusFromHistory,
                     onCheckedChange = { excludeAssistantStatusFromHistory = it }, label = "上下文剔除状态栏")
+            }
+        },
+        SettingsEntry("history-thinking", "reply", "历史上下文剥离旧思考块", "历史上下文剥离旧思考块 思考 think") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) {
+                    CbText("历史上下文剥离旧思考块", style = ChatBarTheme.typography.label)
+                    CbText(
+                        "默认开启；发给模型的历史助手回复自动剔除 <think>/<think_nya~> 等思考块，节省输入 Token 且不影响前缀缓存（不改本地记录）。",
+                        color = ChatBarTheme.colors.mutedForeground,
+                        style = ChatBarTheme.typography.caption
+                    )
+                }
+                SettingsSwitch(
+                    checked = stripHistoryThinkingEnabled,
+                    onCheckedChange = { stripHistoryThinkingEnabled = it }, label = "历史上下文剥离旧思考块")
             }
         },
         SettingsEntry("rag", "reply", "检索参数", "RAG", searchItems = listOf("注入强度", "文档召回数量", "文档相似度", "记忆召回数量", "记忆相似度")) {

@@ -12,6 +12,13 @@ internal object ThinkingRequestPolicy {
         return model.supportsDisableThinking
     }
 
+    /** 模型配置本身是否已显式关闭思考（如 customParams["enable_thinking"] = false 或 enableThinking = false）。 */
+    fun isExplicitlyDisabled(model: ModelConfig): Boolean {
+        if (model.enableThinking == false) return true
+        val custom = model.customParams["enable_thinking"] as? com.example.chatbar.data.local.entity.ParamValue.BooleanValue
+        return custom?.value == false && model.enableThinking != true
+    }
+
     fun taskEffort(
         disableThinking: Boolean,
         enableThinking: Boolean?,

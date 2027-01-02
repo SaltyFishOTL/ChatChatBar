@@ -148,9 +148,11 @@ class ChatHistoryActionProjection private constructor(
                     ) last = index
                 } else if (message.role == MessageRole.ASSISTANT) {
                     val format = message.displayActionOptionsFormat
-                    if (format?.labels != ActionOptionLabels.LETTERS) continue
+                    if (format != null && format.labels != ActionOptionLabels.LETTERS) continue
                     for (block in RoleplayActionOptionsPolicy.blocks(message.displayContent, format)) {
-                        block.options.mapNotNullTo(menuLabelsSeen) { it.label.singleOrNull() }
+                        block.options.mapNotNullTo(menuLabelsSeen) { option ->
+                            option.label.singleOrNull()?.takeIf { ch -> ch in 'A'..'T' || ch in 'a'..'t' }
+                        }
                     }
                 }
             }
@@ -180,9 +182,10 @@ class ChatHistoryActionProjection private constructor(
                 val letter = text[index].uppercaseChar()
                 if (letter !in 'A'..'T' || labels.none { it.equals(letter, ignoreCase = true) }) continue
                 val afterConfirmation = index == confirmationLead
-                // A leading confirmation can introduce a bare menu letter, while B站 is still a name.
+                // A leading confirmation can introduce a bare menu letter, while B站 is still a name
+                // unless followed by a verb complement (e.g. "B站在原地...", "B站起身...").
                 if (letter != 'A' && index != lead && !afterConfirmation) continue
-                if (afterConfirmation && letter == 'B' && text.getOrNull(index + 1) == '站') continue
+                if (letter == 'B' && text.getOrNull(index + 1) == '站' && !isBStationChoiceVerb(text, index)) continue
                 if (index > 0) {
                     val previous = Character.codePointBefore(text, index)
                     if (previous == '_'.code || Character.isDigit(previous) ||
@@ -212,6 +215,15 @@ class ChatHistoryActionProjection private constructor(
             if (normalized.any { it.isLetter() && it !in 'a'..'z' && it !in '\u3400'..'\u9fff' }) return true
             // Bare numbers, labels, emoji and short/unknown responses do not prove independence.
             return normalized.count(Char::isLetter) < 8
+        }
+
+        private const val B_STATION_VERB_CONTINUATIONS = "在起住着到定稳立出过回进好岗队远近了"
+
+        private fun isBStationChoiceVerb(text: String, bIndex: Int): Boolean {
+            val afterStation = text.getOrNull(bIndex + 2) ?: return false
+            if (afterStation in B_STATION_VERB_CONTINUATIONS) return true
+            if (afterStation == '直' && text.getOrNull(bIndex + 3) != '播') return true
+            return false
         }
 
         private val numeric = Regex("\\p{N}")

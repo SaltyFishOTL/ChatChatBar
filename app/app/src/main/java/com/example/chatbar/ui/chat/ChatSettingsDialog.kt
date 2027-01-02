@@ -145,6 +145,7 @@ fun ChatSettingsDialog(
     val scope = rememberCoroutineScope()
     var tab by remember { mutableIntStateOf(0) }
     var modelId by rememberSettingDraft(session?.modelId)
+    var thinkingOverride by rememberSettingDraft(session?.thinkingOverride)
     var imageModelId by rememberSettingDraft(session?.imageModelId)
     var novelAiImageModel by rememberSettingDraft(session?.novelAiImageModel)
     var novelAiNaturalLanguageMode by rememberSettingDraft(session?.novelAiNaturalLanguageMode ?: false)
@@ -223,6 +224,7 @@ fun ChatSettingsDialog(
         playerAvatarResources.discard()
         session?.let {
             modelId = it.modelId
+            thinkingOverride = it.thinkingOverride
             imageModelId = it.imageModelId
             novelAiImageModel = it.novelAiImageModel
             novelAiNaturalLanguageMode = it.novelAiNaturalLanguageMode
@@ -252,6 +254,7 @@ fun ChatSettingsDialog(
     }
     val settingsDirty = session?.let {
         modelId != it.modelId ||
+            thinkingOverride != it.thinkingOverride ||
             imageModelId != it.imageModelId ||
             novelAiImageModel != it.novelAiImageModel ||
             novelAiNaturalLanguageMode != it.novelAiNaturalLanguageMode ||
@@ -306,6 +309,7 @@ fun ChatSettingsDialog(
         val avatarLease = playerAvatarResources.beginSave(playerAvatar)
         viewModel.updateSessionConfig(
                                 modelId = modelId,
+                                thinkingOverride = thinkingOverride,
                                 imageModelId = imageModelId,
                                 novelAiImageModel = novelAiImageModel,
                                 novelAiNaturalLanguageMode = novelAiNaturalLanguageMode,
@@ -387,6 +391,7 @@ fun ChatSettingsDialog(
                         "参数与设定" -> SessionSettingsContent(
                             browser, fullscreenField == null && ragEditor == null,
                             modelId, { modelId = it }, defaultModelId, models, hiddenModelNames,
+                            thinkingOverride, { thinkingOverride = it },
                             imageModelId, { imageModelId = it }, defaultImageModelId,
                             novelAiImageModel, { novelAiImageModel = it },
                             characterCard?.defaultNovelAiImageModel ?: globalAppSettings.novelAiImageModel,

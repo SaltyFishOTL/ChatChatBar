@@ -31,22 +31,53 @@ internal object GeminiChatTemplatePolicy {
             first = first.copy(content = combine(quote(conversation.take(firstUser)), first.content))
         }
         result.add(first)
+        val pendingSystems = mutableListOf<ChatApiMessage>()
+        fun flushPendingSystemsToUser() {
+            if (pendingSystems.isEmpty()) return
+            val combinedPrefix = pendingSystems.map { it.content }.reduce(::combine)
+            pendingSystems.clear()
+            val previous = result.last()
+            if (previous.role == "user") {
+                result[result.lastIndex] = previous.copy(content = combine(previous.content, combinedPrefix))
+            } else {
+                result.add(ChatApiMessage("user", combinedPrefix))
+            }
+        }
         for (index in firstUser + 1..lastUser) {
             val message = conversation[index]
+            if (message.role == "system") {
+                // Never append mid-conversation system/HEAD blocks into a preceding assistant turn:
+                // doing so causes Gemini to mimic `[{"role":"system","content":"【HEAD｜..."}]` in its own replies.
+                pendingSystems.add(message)
+                continue
+            }
+            val effectiveMessage = if (message.role == "user" && pendingSystems.isNotEmpty()) {
+                val combinedPrefix = pendingSystems.map { it.content }.reduce(::combine)
+                pendingSystems.clear()
+                message.copy(content = combine(combinedPrefix, message.content))
+            } else {
+                if (message.role == "assistant" && pendingSystems.isNotEmpty()) {
+                    // Preserve chronological order when system blocks sit between two assistant turns
+                    // (e.g. CCB contract confirmation -> START/character settings -> context approval).
+                    flushPendingSystemsToUser()
+                }
+                message
+            }
             val previous = result.last()
-            when {
-                message.role == "system" -> {
-                    result[result.lastIndex] = previous.copy(content = combine(previous.content, quote(listOf(message))))
-                }
-                message.role == previous.role -> {
-                    result[result.lastIndex] = previous.copy(content = combine(previous.content, message.content))
-                }
-                else -> result.add(message)
+            if (effectiveMessage.role == previous.role) {
+                result[result.lastIndex] = previous.copy(content = combine(previous.content, effectiveMessage.content))
+            } else {
+                result.add(effectiveMessage)
             }
         }
         if (lastUser < conversation.lastIndex) {
             val previous = result.last()
-            val tail = quote(conversation.drop(lastUser + 1))
+            val trailing = conversation.drop(lastUser + 1)
+            val tail = if (trailing.all { it.role == "system" }) {
+                trailing.map { it.content }.reduce(::combine)
+            } else {
+                quote(trailing)
+            }
             result[result.lastIndex] = previous.copy(content = combine(previous.content, tail))
         }
         return result

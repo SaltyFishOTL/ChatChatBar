@@ -68,6 +68,7 @@ object BackupSettingOptions {
         field("defaultContextWindowSize", "默认上下文长度", "回复与记忆"),
         field("episodeMaxSourceTurns", "长期记忆片段长度", "回复与记忆"),
         field("excludeAssistantStatusFromHistory", "历史省略状态栏", "回复与记忆"),
+        field("stripHistoryThinkingEnabled", "历史上下文剥离旧思考块", "回复与记忆"),
         BackupSettingOption("resources", "全部格式卡与世界书", "回复与记忆"),
         field("themeMode", "深浅色模式", "外观与显示"),
         field("themeColor", "主题颜色与历史", "外观与显示", "themeColorHistory"),
