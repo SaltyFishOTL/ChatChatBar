@@ -14,15 +14,41 @@ object PlaceholderRenderer {
     fun render(
         text: String,
         playerName: String?,
-        botName: String
+        botName: String,
+        stableSeed: Long? = null,
+        nowMillis: Long = System.currentTimeMillis()
     ): String {
         val normalized = normalize(text).replace("\$botname", botName)
-        return if (!playerName.isNullOrBlank()) {
+        val replaced = if (!playerName.isNullOrBlank()) {
             normalized.replace("\$username", playerName)
         } else {
             normalized
         }
+        return MacroExpansionPolicy.expand(
+            text = replaced,
+            nowMillis = nowMillis,
+            stableSeed = stableSeed
+        )
     }
+
+    /**
+     * Cache-safe rendering for stable prompt prefixes (System Prompt, character card,
+     * World Book, historical turns). Uses a deterministic session-scoped seed and timestamp
+     * so `{{random::...}}` / `{{roll:...}}` / `{{time}}` stay identical across turns.
+     */
+    fun renderStable(
+        text: String,
+        playerName: String?,
+        botName: String,
+        stableSeed: Long,
+        stableTimestampMillis: Long
+    ): String = render(
+        text = text,
+        playerName = playerName,
+        botName = botName,
+        stableSeed = stableSeed,
+        nowMillis = stableTimestampMillis
+    )
 
     fun renderMessage(
         message: ChatMessage,

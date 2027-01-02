@@ -93,6 +93,27 @@ class GeminiChatTemplatePolicyTest {
         assertEquals(standard["tools"], gemini["tools"])
     }
 
+    @Test
+    fun `mid-conversation system and HEAD blocks attach to next user without polluting assistant`() {
+        val convo = listOf(
+            ChatApiMessage.text("system", "core"),
+            ChatApiMessage.text("user", "turn 1 user"),
+            ChatApiMessage.text("assistant", "turn 1 reply"),
+            ChatApiMessage.text("system", "【HEAD｜当前状态｜截至 T1】\n位置：卧室"),
+            ChatApiMessage.text("system", "【上一轮】"),
+            ChatApiMessage.text("user", "turn 2 user"),
+            ChatApiMessage.text("system", "后置要求")
+        )
+        val adapted = GeminiChatTemplatePolicy.adaptMessages(convo)
+        assertEquals(listOf("system", "user", "assistant", "user"), adapted.map { it.role })
+        // Assistant turn must remain completely clean so Gemini does not imitate system/HEAD JSON.
+        assertEquals("turn 1 reply", adapted[2].content.jsonPrimitive.content)
+        assertEquals(
+            "【HEAD｜当前状态｜截至 T1】\n位置：卧室\n\n【上一轮】\n\nturn 2 user\n\n后置要求",
+            adapted[3].content.jsonPrimitive.content
+        )
+    }
+
     private fun request(config: ModelConfig, stream: Boolean, experimental: Boolean = false) =
         Json.parseToJsonElement(
             StreamingChatService().buildRequestBody(messages, config, stream, experimentalApiMode = experimental)

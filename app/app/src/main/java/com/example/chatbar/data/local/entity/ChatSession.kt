@@ -45,6 +45,8 @@ data class ChatSession(
     val title: String,
     val displayTitleOverride: String? = null,
     val modelId: String? = null,
+    /** 会话级思考模式临时覆盖：null=跟随模型，"on"=开启思考，"off"=关闭思考。 */
+    val thinkingOverride: String? = null,
     val imageModelId: String? = null,
     /** null 表示跟随角色卡与全局 NovelAI 生图模型。 */
     val novelAiImageModel: NovelAiImageModel? = null,

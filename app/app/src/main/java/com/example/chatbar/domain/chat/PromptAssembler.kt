@@ -118,7 +118,9 @@ class PromptAssembler {
         memoryHeadAndTimeline: String? = null,
         worldBookPrompt: String? = null,
         worldBookOutlets: Map<String, String> = emptyMap(),
-        narrativeMode: ChatNarrativeMode? = ChatNarrativeMode.FOCUS
+        narrativeMode: ChatNarrativeMode? = ChatNarrativeMode.FOCUS,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): PromptCachePromptLayers {
         val sections = collectSections(
             characterCard = SessionCharacterParticipationPolicy.effectiveCard(null, characterCard),
@@ -152,7 +154,14 @@ class PromptAssembler {
         val settingReferenceRaw = listOf(worldBookRaw, renderRag(settingCards))
             .filter(String::isNotBlank).joinToString("\n\n")
         val memoryRagRaw = renderRag(memoryCards, settingCards.size)
-        fun rendered(raw: String) = renderLayer(raw, playerName, characterCard.effectiveBotName, worldBookOutlets)
+        fun rendered(raw: String) = renderLayer(
+            raw = raw,
+            playerName = playerName,
+            botName = characterCard.effectiveBotName,
+            worldBookOutlets = worldBookOutlets,
+            stableSeed = stableSeed,
+            stableTimestampMillis = stableTimestampMillis
+        )
         val dynamicRaw = renderSections(sections.filter { it.layer == PromptLayer.DYNAMIC })
         val tailRaw = renderSections(sections.filter { it.layer == PromptLayer.TAIL })
 
@@ -162,13 +171,17 @@ class PromptAssembler {
                     coreRaw,
                     playerName,
                     characterCard.effectiveBotName,
-                    worldBookOutlets
+                    worldBookOutlets,
+                    stableSeed,
+                    stableTimestampMillis
                 ),
                 stableContextSystemPrompt = renderLayer(
                     stableRaw,
                     playerName,
                     characterCard.effectiveBotName,
-                    worldBookOutlets
+                    worldBookOutlets,
+                    stableSeed,
+                    stableTimestampMillis
                 ),
                 dynamicSystemPrompt = renderLayer(
                     dynamicRaw,
@@ -198,13 +211,17 @@ class PromptAssembler {
                 coreRaw,
                 playerName,
                 characterCard.effectiveBotName,
-                worldBookOutlets
+                worldBookOutlets,
+                stableSeed,
+                stableTimestampMillis
             ),
             stableContextSystemPrompt = renderLayer(
                 stableRaw,
                 playerName,
                 characterCard.effectiveBotName,
-                worldBookOutlets
+                worldBookOutlets,
+                stableSeed,
+                stableTimestampMillis
             ),
             dynamicSystemPrompt = renderLayer(
                 dynamicRaw,
@@ -233,12 +250,16 @@ class PromptAssembler {
         content: String,
         playerName: String?,
         botName: String,
-        worldBookOutlets: Map<String, String>
+        worldBookOutlets: Map<String, String>,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): String = renderLayer(
         raw = content.trim(),
         playerName = playerName,
         botName = botName,
-        worldBookOutlets = worldBookOutlets
+        worldBookOutlets = worldBookOutlets,
+        stableSeed = stableSeed,
+        stableTimestampMillis = stableTimestampMillis
     )
 
     private fun collectSections(
@@ -357,14 +378,26 @@ class PromptAssembler {
         raw: String,
         playerName: String?,
         botName: String,
-        worldBookOutlets: Map<String, String>
+        worldBookOutlets: Map<String, String>,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): String {
         val withOutlets = if (worldBookOutlets.isEmpty()) raw else {
             OUTLET_TOKEN_REGEX.replace(raw) { match ->
                 worldBookOutlets[match.groupValues[1]] ?: match.value
             }
         }
-        return PlaceholderRenderer.render(withOutlets, playerName, botName)
+        return if (stableSeed != null) {
+            PlaceholderRenderer.renderStable(
+                text = withOutlets,
+                playerName = playerName,
+                botName = botName,
+                stableSeed = stableSeed,
+                stableTimestampMillis = stableTimestampMillis ?: 0L
+            )
+        } else {
+            PlaceholderRenderer.render(withOutlets, playerName, botName)
+        }
     }
 
     private fun buildCharacterSection(card: CharacterCard): String {

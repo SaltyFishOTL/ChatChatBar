@@ -107,6 +107,37 @@ object ChatHistoryPromptPolicy {
         return renderedBody
     }
 
+    private val historyThinkingBlockRegex = Regex(
+        pattern = "<(think(?:_[^\\s>]+)?|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)(?:\\s[^>]*)?>[\\s\\S]*?</\\1>",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+    private val excessBlankLinesRegex = Regex("\\n{3,}")
+
+    /**
+     * Strips closed inline thinking blocks (`<think>`, `<think_nya~>`, `<cot>`, `<draft_notes>`, etc.)
+     * from historical assistant messages before sending them to the model, skipping fenced code blocks.
+     * Falls back to the original text if stripping would leave the message completely blank.
+     */
+    fun stripHistoryThinkingBlocks(text: String): String {
+        if (text.isBlank() || !text.contains('<')) return text
+        val fences = MarkdownCodeFences.blocks(text).map { it.range }
+        var matchedAny = false
+        val cleaned = historyThinkingBlockRegex.replace(text) { match ->
+            val insideFence = fences.any { fence ->
+                match.range.first <= fence.last && fence.first <= match.range.last
+            }
+            if (insideFence) {
+                match.value
+            } else {
+                matchedAny = true
+                ""
+            }
+        }
+        if (!matchedAny) return text
+        val normalized = excessBlankLinesRegex.replace(cleaned, "\n\n").trim()
+        return normalized.ifBlank { text }
+    }
+
     fun requirePersistableAssistantBody(body: String): String {
         check(body.isNotBlank()) { "模型未返回可用正文" }
         return body

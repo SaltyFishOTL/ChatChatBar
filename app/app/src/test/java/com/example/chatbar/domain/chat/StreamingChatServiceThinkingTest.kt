@@ -353,4 +353,167 @@ class StreamingChatServiceThinkingTest {
         assertEquals("1500", body.getValue("max_tokens").jsonPrimitive.content)
         assertFalse(body.containsKey("max_completion_tokens"))
     }
+
+    @Test
+    fun `model maxOutputTokens strips conflicting static token alias in customParams`() {
+        val model = ModelConfig(
+            id = "model",
+            displayName = "Model",
+            baseUrl = "https://example.com/v1",
+            apiKey = "key",
+            modelName = "custom-model",
+            customParams = mapOf(
+                "max_tokens" to ParamValue.NumberValue(4096.0),
+                "temperature" to ParamValue.NumberValue(0.8)
+            ),
+            maxOutputTokens = 8192,
+            outputTokenParameter = OutputTokenParameter.MAX_COMPLETION_TOKENS,
+            createdAt = 0
+        )
+
+        val body = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "hello")),
+                modelConfig = model,
+                stream = true
+            )
+        ).jsonObject
+
+        assertFalse(body.containsKey("max_tokens"))
+        assertEquals("8192", body.getValue("max_completion_tokens").jsonPrimitive.content)
+        assertEquals("0.8", body.getValue("temperature").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `explicitly disabled enable_thinking strips conflicting budget effort and thinking_level`() {
+        val model = ModelConfig(
+            id = "model",
+            displayName = "Model",
+            baseUrl = "https://example.com/v1",
+            apiKey = "key",
+            modelName = "custom-model",
+            reasoningEffort = "high",
+            customParams = mapOf(
+                "enable_thinking" to ParamValue.BooleanValue(false),
+                "thinking_budget" to ParamValue.NumberValue(2048.0),
+                "max_thinking_tokens" to ParamValue.NumberValue(2048.0),
+                "reasoning_effort" to ParamValue.StringValue("high"),
+                "thinking_level" to ParamValue.StringValue("high"),
+                "temperature" to ParamValue.NumberValue(0.9)
+            ),
+            createdAt = 0
+        )
+
+        val body = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "hello")),
+                modelConfig = model,
+                stream = true
+            )
+        ).jsonObject
+
+        assertEquals(false, body.getValue("enable_thinking").jsonPrimitive.boolean)
+        assertFalse(body.containsKey("thinking_budget"))
+        assertFalse(body.containsKey("max_thinking_tokens"))
+        assertFalse(body.containsKey("reasoning_effort"))
+        assertFalse(body.containsKey("thinking_level"))
+        assertEquals("0.9", body.getValue("temperature").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `conflicting custom output token aliases keep only selected parameter`() {
+        val model = ModelConfig(
+            id = "model",
+            displayName = "Model",
+            baseUrl = "https://example.com/v1",
+            apiKey = "key",
+            modelName = "custom-model",
+            outputTokenParameter = OutputTokenParameter.MAX_COMPLETION_TOKENS,
+            customParams = mapOf(
+                "max_tokens" to ParamValue.NumberValue(4096.0),
+                "max_completion_tokens" to ParamValue.NumberValue(8192.0)
+            ),
+            createdAt = 0
+        )
+
+        val body = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "hello")),
+                modelConfig = model,
+                stream = true
+            )
+        ).jsonObject
+
+        assertFalse(body.containsKey("max_tokens"))
+        assertEquals("8192", body.getValue("max_completion_tokens").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `disableThinking and isolated tasks strip thinking_level`() {
+        val model = ModelConfig(
+            id = "model",
+            displayName = "Model",
+            baseUrl = "https://example.com/v1",
+            apiKey = "key",
+            modelName = "custom-model",
+            customParams = mapOf(
+                "thinking_level" to ParamValue.StringValue("high"),
+                "temperature" to ParamValue.NumberValue(1.0)
+            ),
+            createdAt = 0
+        )
+
+        val disabledBody = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "ping")),
+                modelConfig = model,
+                stream = false,
+                disableThinking = true
+            )
+        ).jsonObject
+        assertFalse(disabledBody.containsKey("thinking_level"))
+
+        val isolatedBody = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "memory")),
+                modelConfig = model,
+                stream = false,
+                isolatedTaskParameters = true
+            )
+        ).jsonObject
+        assertFalse(isolatedBody.containsKey("thinking_level"))
+        assertFalse(isolatedBody.containsKey("temperature"))
+    }
+
+    @Test
+    fun `omitThinkingOverride strips configured thinking fields without emitting none or false`() {
+        val model = ModelConfig(
+            id = "relay-model",
+            displayName = "Relay",
+            baseUrl = "https://relay.example.com/v1",
+            apiKey = "key",
+            modelName = "custom-model",
+            reasoningEffort = "high",
+            customParams = mapOf(
+                "enable_thinking" to ParamValue.BooleanValue(true),
+                "thinking_budget" to ParamValue.NumberValue(1024.0),
+                "temperature" to ParamValue.NumberValue(0.8)
+            ),
+            createdAt = 0
+        )
+        val body = Json.parseToJsonElement(
+            StreamingChatService().buildRequestBody(
+                messages = listOf(ChatApiMessage.text("user", "ping")),
+                modelConfig = model,
+                stream = false,
+                disableThinking = true,
+                omitThinkingOverride = true
+            )
+        ).jsonObject
+
+        assertFalse(body.containsKey("reasoning_effort"))
+        assertFalse(body.containsKey("enable_thinking"))
+        assertFalse(body.containsKey("thinking_budget"))
+        assertEquals("0.8", body.getValue("temperature").jsonPrimitive.content)
+    }
 }

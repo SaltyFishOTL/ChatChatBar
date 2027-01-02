@@ -32,6 +32,8 @@ data class AppSettings(
     val defaultContextWindowSize: Int = 20,
     val episodeMaxSourceTurns: Int = DEFAULT_EPISODE_MAX_SOURCE_TURNS,
     val excludeAssistantStatusFromHistory: Boolean = true,
+    /** 发送给模型的历史助手消息自动剥离 `<think>`/`<think_nya~>` 等思考块（不修改本地聊天记录，且不影响前缀缓存）。 */
+    val stripHistoryThinkingEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val themeColor: ThemeColorHsv = DefaultThemeColorHsv,
     val themeColorHistory: List<ThemeColorHsv> = emptyList(),

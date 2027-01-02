@@ -2704,14 +2704,21 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                 bufferedBody ?: ordinaryPreview ?: repairedPrefix, interrupted = true, partLengths = partLengths,
                             )
                             val mixedContent = MessageFormatRepairPolicy.progressiveOverlay(originalContent, cleaned)
-                            val safeContent = mixedContent.takeIf { actionItems(it) == actionItems(originalContent) } ?: originalContent
+                            val safeContent = mixedContent.takeIf {
+                                MessageFormatRepairPolicy.preservesActionOptions(actionItems(originalContent), actionItems(it))
+                            } ?: originalContent
                             result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
                         } else {
-                            val repaired = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths)
+                            val repaired = MessageFormatRepairPolicy.stripModelThinkingBlocks(
+                                repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths)
+                            )
                             check(sawDone && repaired.isNotBlank()) { "格式修复模型返回空结果" }
                             val candidate = if (MessageFormatRepairPolicy.isUnchangedResult(repaired)) repairInput
                                 else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
-                            check(candidate == repairInput || actionItems(candidate) == originalActions) {
+                            check(
+                                candidate == repairInput ||
+                                    MessageFormatRepairPolicy.preservesActionOptions(originalActions, actionItems(candidate))
+                            ) {
                                 "修复结果改动了行动选项，已保留原文"
                             }
                             unchanged = candidate == originalContent
@@ -3117,7 +3124,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                         ragChunks = prepared.ragDebugLogs,
                         promptCacheKey = prepared.promptCacheKey,
                         onToolReplyPrefixReader = interruptedToolReplyReader::set,
-                        onReplyCompletion = { replyCompletion.set(it) }
+                        onReplyCompletion = { replyCompletion.set(it) },
+                        thinkingOverride = currentSession.thinkingOverride
                     ).collect { event ->
                         if (ChatBarApp.instance.streamingStopRequested.value) {
                             throw UserStoppedResponseGenerationException()
@@ -3405,8 +3413,19 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val activePlayerName: String
     ) {
         val activePlayerNameOrNull = activePlayerName.takeIf(String::isNotBlank)
+        val stablePromptSeed: Long = currentSession.id.hashCode().toLong() * 31L + currentSession.createdAt
+        val stablePromptTimestamp: Long = currentSession.createdAt
         val renderSessionText: (String) -> String = {
             PlaceholderRenderer.render(it, activePlayerNameOrNull, charCard.effectiveBotName)
+        }
+        val renderStableSessionText: (String) -> String = {
+            PlaceholderRenderer.renderStable(
+                text = it,
+                playerName = activePlayerNameOrNull,
+                botName = charCard.effectiveBotName,
+                stableSeed = stablePromptSeed,
+                stableTimestampMillis = stablePromptTimestamp
+            )
         }
     }
 
@@ -3797,7 +3816,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     content = formatCardContent,
                     playerName = activePlayerNameOrNull,
                     botName = charCard.effectiveBotName,
-                    worldBookOutlets = wbOutlets
+                    worldBookOutlets = wbOutlets,
+                    stableSeed = environment.stablePromptSeed,
+                    stableTimestampMillis = environment.stablePromptTimestamp
                 )
             }
         // 当前输入不属于历史；完整上一轮作为末尾热区，其余消息留在稳定缓存之后。
@@ -3874,7 +3895,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 memoryHeadAndTimeline = null,
                 worldBookPrompt = wbPrompt,
                 worldBookOutlets = wbOutlets,
-                narrativeMode = requestNarrativeMode
+                narrativeMode = requestNarrativeMode,
+                stableSeed = environment.stablePromptSeed,
+                stableTimestampMillis = environment.stablePromptTimestamp
             )
         val memoryView = if (currentSession.longTermMemoryEnabled) {
             longTermMemoryService.promptView(sessionId).also { view ->
@@ -3885,7 +3908,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         } else {
             null
         }
-        val renderedMemoryArchive = memoryView?.archive?.let(renderSessionText)
+        val renderedMemoryArchive = memoryView?.archive?.let(environment.renderStableSessionText)
         val renderedMemoryHeadAndTimeline = memoryView?.headAndTimeline?.let(renderSessionText)
         val promptLayers = assemblePromptLayers()
         val positionedRequirementsSystemPrompt = joinPromptParts(
@@ -3926,11 +3949,16 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             zone: ChatHistoryPromptZone
         ) {
             val role = msg.role.name.lowercase()
-            val sourceText = actionProjection.sourceForHistory(
+            val rawSourceText = actionProjection.sourceForHistory(
                 msg, stripStatus = appSettings.excludeAssistantStatusFromHistory &&
                     zone == ChatHistoryPromptZone.EARLIER_HISTORY,
             )
-            val renderedBody = renderSessionText(sourceText)
+            val sourceText = if (appSettings.stripHistoryThinkingEnabled && msg.role == MessageRole.ASSISTANT) {
+                ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(rawSourceText)
+            } else {
+                rawSourceText
+            }
+            val renderedBody = environment.renderStableSessionText(sourceText)
             val hasSupportedImage = msg.images.isNotEmpty() &&
                 modelConfig.isMultimodal &&
                 msg.role == MessageRole.USER
@@ -4643,6 +4671,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
     fun updateSessionConfig(
         modelId: String?,
+        thinkingOverride: String? = _session.value?.thinkingOverride,
         imageModelId: String?,
         novelAiImageModel: NovelAiImageModel?,
         novelAiNaturalLanguageMode: Boolean,
@@ -4674,6 +4703,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 }
                 val edited = (baseline ?: s).copy(
                     modelId = modelId,
+                    thinkingOverride = thinkingOverride,
                     imageModelId = imageModelId,
                     novelAiImageModel = novelAiImageModel,
                     novelAiNaturalLanguageMode = novelAiNaturalLanguageMode,

@@ -275,4 +275,25 @@ class ActionOptionsFormatTest {
                 RoleplayActionOptionsPolicy.blocks(outer, format).single().options.map { it.text })
         }
     }
+
+    @Test
+    fun defaultModeRecognizesRelaxedXmlLetterBoldAndCircledOptions() {
+        val xml = "剧情正文。\n<w2g>\nA：去图书馆查资料\nB：回旅店休息\n</w2g>"
+        assertEquals(
+            listOf("去图书馆查资料", "回旅店休息"),
+            RoleplayActionOptionsPolicy.blocks(xml).single().options.map { it.text }
+        )
+
+        val boldAndQuote = "---\n【行动建议】\n> **1.** 仔细检查门锁\n> **2.** 敲门询问\n---"
+        assertEquals(
+            listOf("仔细检查门锁", "敲门询问"),
+            RoleplayActionOptionsPolicy.blocks(boldAndQuote).single().options.map { it.text }
+        )
+
+        val circled = "<options>\n① 前往广场\n② 留在房间\n</options>"
+        assertEquals(
+            listOf("前往广场", "留在房间"),
+            RoleplayActionOptionsPolicy.blocks(circled).single().options.map { it.text }
+        )
+    }
 }

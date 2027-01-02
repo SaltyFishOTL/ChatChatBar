@@ -18,6 +18,7 @@ internal fun SessionSettingsContent(
     browser: SettingsBrowserState, active: Boolean,
     modelId: String?, onModel: (String?) -> Unit, defaultModelId: String?, models: List<ModelConfig>,
     hiddenModelNames: Map<String, String>,
+    thinkingOverride: String? = null, onThinkingOverride: (String?) -> Unit = {},
     imageModelId: String?, onImageModel: (String?) -> Unit, defaultImageModelId: String?,
     novelAiImageModel: NovelAiImageModel?, onNovelAiImageModel: (NovelAiImageModel?) -> Unit,
     inheritedNovelAiImageModel: NovelAiImageModel, novelAiFromCharacter: Boolean,
@@ -88,6 +89,28 @@ internal fun SessionSettingsContent(
         } else null,
         SettingsEntry("model", "reply", "会话对话模型", "默认对话模型 API") {
             InheritedSelect("会话对话模型", modelId, defaultModelId, modelOptions, onModel, hiddenModelNames)
+        },
+        SettingsEntry("thinking-override", "reply", "思考模式覆盖", "思考 推理 thinking reasoning") {
+            CbField(
+                "思考模式覆盖",
+                description = "仅作用于当前会话，不修改模型全局配置；适合在深度思考与快速日常回复间临时切换。"
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        null to "跟随模型",
+                        "on" to "开启思考",
+                        "off" to "关闭思考"
+                    ).forEach { (value, label) ->
+                        CbButton(
+                            text = label,
+                            onClick = { onThinkingOverride(value) },
+                            variant = if (thinkingOverride == value) ButtonVariant.Default else ButtonVariant.Outline,
+                            size = ButtonSize.Sm,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         },
         SettingsEntry("format", "reply", "格式卡") {
             InheritedSelect("格式卡", formatId, defaultFormatId, formats.map { SessionOption(it.id, it.name) }, onFormat)

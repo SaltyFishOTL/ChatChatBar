@@ -355,6 +355,158 @@ class StreamingChatServiceTerminalTest {
         }
     }
 
+    @Test
+    fun `blank sse keepalive data and non-primitive reasoning or usage do not break stream`() = runBlocking {
+        val payloads = listOf(
+            "",
+            "   ",
+            """{"choices":[{"delta":{"thinking":[{"text":"先推演"}],"thought":{"text":"再补充"}},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"content":"正常正文"},"finish_reason":"stop"}],"usage":{"prompt_tokens":"invalid","completion_tokens":12}}""",
+            "[DONE]"
+        )
+
+        SseTestServer(payloads).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "non-standard-sse-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+
+            assertEquals("先推演", events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text })
+            assertEquals("正常正文", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(12, events.filterIsInstance<StreamEvent.Usage>().single().usage.completionTokens)
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `content array thinking parts split into reasoning and message fallback works`() = runBlocking {
+        val payloads = listOf(
+            """{"choices":[{"delta":{"content":[{"type":"thinking","thinking":"内心思考1"},{"type":"text","text":"正文A"}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"摘要2"}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"content":"正文B"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"completion_tokens":20}}""",
+            "[DONE]"
+        )
+
+        SseTestServer(payloads).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "mixed-content-reasoning-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+
+            assertEquals("内心思考1摘要2", events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text })
+            assertEquals("正文A正文B", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            val usage = events.filterIsInstance<StreamEvent.Usage>().single().usage
+            assertEquals(40, usage.cachedTokens)
+            assertEquals(10, usage.cacheWriteTokens)
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `http 200 non-stream json completion falls back gracefully on stream endpoints`() = runBlocking {
+        val nonStreamJson = """{"choices":[{"message":{"reasoning_content":"先想一下","content":"非流式降级正文"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"cached_tokens":12,"completion_tokens":8}}"""
+        for (chat in listOf(true, false)) {
+            SseTestServer(emptyList(), "200 OK", nonStreamJson).use { server ->
+                val model = model(server.baseUrl)
+                val events = withTimeout(5_000) {
+                    if (chat) service().streamChat("nonstream-fallback", listOf(ChatApiMessage.text("user", "hello")), model).toList()
+                    else service().streamText(listOf(ChatApiMessage.text("user", "hello")), model).toList()
+                }
+                assertEquals("先想一下", events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text })
+                assertEquals("非流式降级正文", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+                assertEquals(12, events.filterIsInstance<StreamEvent.Usage>().single().usage.cachedTokens)
+                assertEquals(1, events.count { it is StreamEvent.Done })
+                assertFalse(events.any { it is StreamEvent.Error })
+            }
+        }
+    }
+
+    @Test
+    fun `streamChat retries transient 502 before output and succeeds`() = runBlocking {
+        val responses = listOf(
+            SseResponse("502 Bad Gateway", """{"error":{"message":"upstream gateway timeout"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"重试成功"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val events = withTimeout(8_000) {
+                service().streamChat(
+                    sessionId = "retry-502-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals(2, server.requestCount)
+            assertEquals("重试成功", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `streamChat downgrades stream_options on HTTP 400 and retries once`() = runBlocking {
+        val responses = listOf(
+            SseResponse("400 Bad Request", """{"error":{"message":"Unknown field: stream_options.include_usage"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"降级成功"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "downgrade-stream-options-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals(2, server.requestCount)
+            assertEquals("降级成功", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `streamChat downgrades session thinkingOverride on HTTP 400 and retries once`() = runBlocking {
+        val responses = listOf(
+            SseResponse("400 Bad Request", """{"error":{"message":"Invalid value 'none' for reasoning_effort"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"覆盖降级成功"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "downgrade-thinking-override-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl),
+                    thinkingOverride = "off"
+                ).toList()
+            }
+            assertEquals(2, server.requestCount)
+            assertEquals("覆盖降级成功", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `completeText rejects finish_reason error explicitly`() = runBlocking {
+        val body = """{"choices":[{"message":{"content":""},"finish_reason":"error"}]}"""
+        SseTestServer(emptyList(), "200 OK", body).use { server ->
+            val error = withTimeout(5_000) {
+                runCatching {
+                    service().completeText(listOf(ChatApiMessage.text("user", "hello")), model(server.baseUrl))
+                }.exceptionOrNull()
+            }
+            assertTrue(error is ModelRequestException)
+            assertTrue(error?.message.orEmpty().contains("finish_reason=error"))
+        }
+    }
+
     private fun service() = StreamingChatService(allowCleartextHttp = { true })
 
     private fun model(baseUrl: String) = ModelConfig(
@@ -400,6 +552,44 @@ private class SseTestServer(
                 write(headers)
                 write(body)
                 flush()
+            }
+        }
+    }
+
+    override fun close() {
+        server.close()
+        worker.join(1_000)
+    }
+}
+
+private data class SseResponse(val status: String, val body: String, val isJson: Boolean)
+
+private class MultiResponseSseServer(private val responses: List<SseResponse>) : AutoCloseable {
+    private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    val baseUrl: String = "http://127.0.0.1:${server.localPort}/v1"
+    @Volatile var requestCount: Int = 0
+        private set
+    private val worker = thread(name = "multi-sse-test-server", isDaemon = true) {
+        for (item in responses) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: break
+            socket.use { s ->
+                requestCount++
+                val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                while (true) {
+                    val line = reader.readLine()?.takeIf { it.isNotEmpty() } ?: break
+                }
+                val bytes = item.body.toByteArray(Charsets.UTF_8)
+                val headers = buildString {
+                    append("HTTP/1.1 ${item.status}\r\n")
+                    append("Content-Type: ${if (item.isJson) "application/json" else "text/event-stream"}\r\n")
+                    append("Content-Length: ${bytes.size}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+                s.getOutputStream().apply {
+                    write(headers)
+                    write(bytes)
+                    flush()
+                }
             }
         }
     }

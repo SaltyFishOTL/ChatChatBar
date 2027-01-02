@@ -6,18 +6,108 @@ import com.example.chatbar.data.local.entity.MessageFormatRepairNoticeKind
 import com.example.chatbar.domain.prompt.PromptTemplates
 
 object MessageFormatRepairPolicy {
+    private val closedThinkingBlockRegex = Regex(
+        pattern = "<(think|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)>([\\s\\S]*?)</\\1>",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+    private val unclosedLeadingThinkingRegex = Regex(
+        pattern = "^\\s*<(think|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)>([\\s\\S]*)$",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
+    /**
+     * Strips inline reasoning tags (`<think>`, `<thinking>`, `<thought>`, `<cot>`, etc.) emitted
+     * inside `content` by some thinking models so they never pollute repaired text or break
+     * unchanged-marker checks.
+     */
+    fun stripModelThinkingBlocks(output: String): String {
+        if (!output.contains('<')) return output
+        val withoutClosed = closedThinkingBlockRegex.replace(output, "")
+        val withoutUnclosed = unclosedLeadingThinkingRegex.replace(withoutClosed, "")
+        return withoutUnclosed.trimStart('\r', '\n')
+    }
+
     fun progressiveOverlay(original: String, repairedPrefix: String): String {
-        if (isPossibleUnchangedMarkerPrefix(repairedPrefix)) return original
-        if (repairedPrefix.isEmpty()) return original
-        val prefixLength = repairedPrefix.codePointCount()
+        val visiblePrefix = stripModelThinkingBlocks(repairedPrefix)
+        if (isPossibleUnchangedMarkerPrefix(visiblePrefix)) return original
+        if (visiblePrefix.isEmpty()) return original
+        val prefixLength = visiblePrefix.codePointCount()
         val originalLength = original.codePointCount()
-        if (prefixLength >= originalLength) return repairedPrefix
+        if (prefixLength >= originalLength) return visiblePrefix
         val suffixStart = original.offsetByCodePoints(0, prefixLength)
-        return repairedPrefix + original.substring(suffixStart)
+        return visiblePrefix + original.substring(suffixStart)
     }
 
     fun isUnchangedResult(modelOutput: String): Boolean =
-        modelOutput.trim() == PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
+        stripModelThinkingBlocks(modelOutput).trim() == PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
+
+    /**
+     * Checks that format repair preserves existing action options without falsely rejecting:
+     * 1. Repairs that fix a previously malformed/unparseable action-options block (`originalActions` empty).
+     * 2. Harmless Markdown/whitespace/punctuation formatting tweaks inside option text
+     *    (e.g. `1. **去图书馆**` <-> `1. 去图书馆`) or minor character-level wording polish.
+     */
+    fun preservesActionOptions(
+        originalActions: List<List<String>>,
+        candidateActions: List<List<String>>
+    ): Boolean {
+        if (originalActions.isEmpty()) return true
+        if (candidateActions.size != originalActions.size) return false
+        return originalActions.zip(candidateActions).all { (origBlock, candBlock) ->
+            origBlock.size == candBlock.size &&
+                origBlock.zip(candBlock).all { (origOpt, candOpt) ->
+                    actionOptionsEquivalent(origOpt, candOpt)
+                }
+        }
+    }
+
+    internal fun normalizeActionOptionForComparison(text: String): String = text
+        .replace("**", "")
+        .replace("__", "")
+        .replace("`", "")
+        .replace("*", "")
+        .replace('（', '(')
+        .replace('）', ')')
+        .replace('：', ':')
+        .replace('，', ',')
+        .replace('。', '.')
+        .replace('！', '!')
+        .replace('？', '?')
+        .replace('“', '"')
+        .replace('”', '"')
+        .replace('‘', '\'')
+        .replace('’', '\'')
+        .replace('\u3000', ' ')
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .trimEnd('.', '!')
+
+    private fun actionOptionsEquivalent(original: String, candidate: String): Boolean {
+        val normOrig = normalizeActionOptionForComparison(original)
+        val normCand = normalizeActionOptionForComparison(candidate)
+        if (normOrig == normCand) return true
+        if (normOrig.isEmpty() || normCand.isEmpty()) return false
+        val lcs = longestCommonSubsequenceLength(normOrig, normCand)
+        return (2.0 * lcs) / (normOrig.length + normCand.length) >= ACTION_OPTION_SIMILARITY_THRESHOLD
+    }
+
+    private fun longestCommonSubsequenceLength(a: String, b: String): Int {
+        if (a.isEmpty() || b.isEmpty()) return 0
+        var prev = IntArray(b.length + 1)
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            val ai = a[i - 1]
+            for (j in 1..b.length) {
+                curr[j] = if (ai == b[j - 1]) prev[j - 1] + 1 else maxOf(prev[j], curr[j - 1])
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
+    }
+
+    private const val ACTION_OPTION_SIMILARITY_THRESHOLD = 0.70
 
     fun completedRepairNotice(original: String, repaired: String): MessageFormatRepairNotice =
         MessageFormatRepairNotice(

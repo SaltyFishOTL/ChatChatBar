@@ -30,6 +30,58 @@ class MessageFormatRepairPolicyTest {
     }
 
     @Test
+    fun thinkingTags_areStrippedInOverlayAndUnchangedCheck() {
+        val marker = PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
+
+        assertEquals("原文", MessageFormatRepairPolicy.progressiveOverlay("原文", "<think>正在检查格式..."))
+        assertEquals("修文", MessageFormatRepairPolicy.progressiveOverlay("原文", "<think>检查完</think>\n修"))
+        assertTrue(MessageFormatRepairPolicy.isUnchangedResult("<think>格式正确</think>\n$marker"))
+        assertTrue(MessageFormatRepairPolicy.isUnchangedResult("<thought>ok</thought>$marker"))
+        assertEquals("修复正文", MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>推理</think>\n修复正文"))
+        assertEquals("", MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>只有思考没有正文</think>"))
+    }
+
+    @Test
+    fun preservesActionOptions_allowsBrokenBlockRepairAndFormattingFixes() {
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = emptyList(),
+                candidateActions = listOf(listOf("去图书馆", "回旅店"))
+            )
+        )
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("**去图书馆查资料**", "**回旅店休息。**")),
+                candidateActions = listOf(listOf("去图书馆查资料", "回旅店休息"))
+            )
+        )
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("去图书馆查资料", "回旅店休息")),
+                candidateActions = listOf(listOf("去图书馆查找资料", "回旅店休息"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("去图书馆", "回旅店")),
+                candidateActions = emptyList()
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("去图书馆", "回旅店", "找向导")),
+                candidateActions = listOf(listOf("去图书馆", "回旅店"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("去图书馆", "回旅店")),
+                candidateActions = listOf(listOf("跳海游泳", "吃火锅"))
+            )
+        )
+    }
+
+    @Test
     fun unchangedResult_requiresExactTrimmedMarker() {
         val marker = PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
 
