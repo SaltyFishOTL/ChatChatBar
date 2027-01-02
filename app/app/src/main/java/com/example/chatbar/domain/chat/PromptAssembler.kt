@@ -3,6 +3,7 @@ package com.example.chatbar.domain.chat
 import com.example.chatbar.data.local.entity.CharacterCard
 import com.example.chatbar.data.local.entity.CharacterEditMode
 import com.example.chatbar.data.local.entity.ChatNarrativeMode
+import com.example.chatbar.data.local.entity.ChatSession
 import com.example.chatbar.data.local.entity.ChunkSourceType
 import com.example.chatbar.data.local.entity.DEFAULT_REPLY_LENGTH_CHARS
 import com.example.chatbar.data.local.entity.FormatCard
@@ -44,6 +45,9 @@ internal fun resolveFormatCardForRequest(
             ?.let(cardsById::get)
 }
 
+internal fun stablePromptSeedForSession(session: ChatSession): Long =
+    session.id.hashCode().toLong() * 31L + session.createdAt
+
 private enum class PromptLayer {
     CORE,
     STABLE,
@@ -54,7 +58,8 @@ private enum class PromptLayer {
 private data class PromptSection(
     val layer: PromptLayer,
     val title: String?,
-    val content: String
+    val content: String,
+    val preRendered: Boolean = false
 )
 
 /** 将角色设定、动态资料与回复约束组装为分层 system prompt。 */
@@ -90,14 +95,18 @@ class PromptAssembler {
             memoryArchive = memoryArchive,
             memoryHeadAndTimeline = memoryHeadAndTimeline,
             worldBookPrompt = worldBookPrompt,
+            worldBookOutlets = worldBookOutlets,
             narrativeMode = narrativeMode
         ).filter { includePostHistory || it.title != PromptTemplates.SECTION_POST_HISTORY }
-        return renderLayer(
-            raw = renderSections(sections),
-            playerName = playerName,
-            botName = characterCard.effectiveBotName,
-            worldBookOutlets = worldBookOutlets
-        )
+        return sections.joinToString("\n\n") { section ->
+            val rawSection = if (section.title == null) section.content else "【${section.title}】\n${section.content}"
+            if (section.preRendered) rawSection else renderLayer(
+                raw = rawSection,
+                playerName = playerName,
+                botName = characterCard.effectiveBotName,
+                worldBookOutlets = worldBookOutlets
+            )
+        }
     }
 
     /**
@@ -135,6 +144,7 @@ class PromptAssembler {
             memoryArchive = memoryArchive,
             memoryHeadAndTimeline = memoryHeadAndTimeline,
             worldBookPrompt = worldBookPrompt,
+            worldBookOutlets = worldBookOutlets,
             narrativeMode = narrativeMode
         )
         val coreRaw = renderSections(sections.filter { it.layer == PromptLayer.CORE })
@@ -147,13 +157,6 @@ class PromptAssembler {
         val modeRaw = renderSections(sections.filter { it.title == PromptTemplates.SECTION_NARRATIVE_MODE })
         val settingCards = ragResults.filter { it.type != ChunkSourceType.CHAT_MEMORY }
         val memoryCards = ragResults.filter { it.type == ChunkSourceType.CHAT_MEMORY }
-        fun renderRag(cards: List<RetrievedKnowledgeCard>, offset: Int = 0): String =
-            buildRagCardsSection(cards, ragInjectionMode, offset).takeIf(String::isNotBlank)
-                ?.let { "【${PromptTemplates.SECTION_REFERENCE}】\n$it" }.orEmpty()
-        val worldBookRaw = renderSections(sections.filter { it.title == PromptTemplates.SECTION_WORLD_BOOK })
-        val settingReferenceRaw = listOf(worldBookRaw, renderRag(settingCards))
-            .filter(String::isNotBlank).joinToString("\n\n")
-        val memoryRagRaw = renderRag(memoryCards, settingCards.size)
         fun rendered(raw: String) = renderLayer(
             raw = raw,
             playerName = playerName,
@@ -162,7 +165,33 @@ class PromptAssembler {
             stableSeed = stableSeed,
             stableTimestampMillis = stableTimestampMillis
         )
-        val dynamicRaw = renderSections(sections.filter { it.layer == PromptLayer.DYNAMIC })
+        fun renderMemoryLiteral(raw: String) = PlaceholderRenderer.render(
+            text = raw,
+            playerName = playerName,
+            botName = characterCard.effectiveBotName
+        )
+        fun renderRag(cards: List<RetrievedKnowledgeCard>, offset: Int = 0): String =
+            renderRagCardsSection(
+                ragResults = cards,
+                ragInjectionMode = ragInjectionMode,
+                cardNumberOffset = offset,
+                renderTemplate = ::rendered,
+                renderMemoryContent = ::renderMemoryLiteral
+            ).takeIf(String::isNotBlank)?.let { "${rendered("【${PromptTemplates.SECTION_REFERENCE}】")}\n$it" }.orEmpty()
+        val worldBookRaw = renderSections(sections.filter { it.title == PromptTemplates.SECTION_WORLD_BOOK })
+        val worldBookRendered = rendered(worldBookRaw)
+        val settingReferenceRendered = listOf(worldBookRendered, renderRag(settingCards))
+            .filter(String::isNotBlank).joinToString("\n\n")
+        val memoryRagRendered = renderRag(memoryCards, settingCards.size)
+        val dynamicRendered = sections.filter { it.layer == PromptLayer.DYNAMIC }.joinToString("\n\n") { section ->
+            val rawSection = if (section.title == null) section.content else "【${section.title}】\n${section.content}"
+            if (section.preRendered) rawSection else renderLayer(
+                raw = rawSection,
+                playerName = playerName,
+                botName = characterCard.effectiveBotName,
+                worldBookOutlets = worldBookOutlets
+            )
+        }
         val tailRaw = renderSections(sections.filter { it.layer == PromptLayer.TAIL })
 
         if (OUTLET_TOKEN_REGEX.containsMatchIn(coreRaw) || OUTLET_TOKEN_REGEX.containsMatchIn(stableRaw)) {
@@ -183,12 +212,7 @@ class PromptAssembler {
                     stableSeed,
                     stableTimestampMillis
                 ),
-                dynamicSystemPrompt = renderLayer(
-                    dynamicRaw,
-                    playerName,
-                    characterCard.effectiveBotName,
-                    worldBookOutlets
-                ),
+                dynamicSystemPrompt = dynamicRendered,
                 tailSystemPrompt = renderLayer(
                     tailRaw,
                     playerName,
@@ -196,13 +220,13 @@ class PromptAssembler {
                     worldBookOutlets
                 ),
                 stablePrefixCacheable = false,
-                settingReferenceSystemPrompt = rendered(settingReferenceRaw),
+                settingReferenceSystemPrompt = settingReferenceRendered,
                 playerSystemPrompt = rendered(playerRaw),
-                memoryRagSystemPrompt = rendered(memoryRagRaw),
+                memoryRagSystemPrompt = memoryRagRendered,
                 supplementarySystemPrompt = rendered(supplementaryRaw),
                 replyConstraintsSystemPrompt = rendered(replyRaw),
                 narrativeModeSystemPrompt = rendered(modeRaw),
-                worldBookHeadingSource = rendered(worldBookRaw),
+                worldBookHeadingSource = worldBookRendered,
             )
         }
 
@@ -223,12 +247,7 @@ class PromptAssembler {
                 stableSeed,
                 stableTimestampMillis
             ),
-            dynamicSystemPrompt = renderLayer(
-                dynamicRaw,
-                playerName,
-                characterCard.effectiveBotName,
-                worldBookOutlets
-            ),
+            dynamicSystemPrompt = dynamicRendered,
             tailSystemPrompt = renderLayer(
                 tailRaw,
                 playerName,
@@ -236,13 +255,13 @@ class PromptAssembler {
                 worldBookOutlets
             ),
             stablePrefixCacheable = !OUTLET_TOKEN_REGEX.containsMatchIn(playerRaw + supplementaryRaw),
-            settingReferenceSystemPrompt = rendered(settingReferenceRaw),
+            settingReferenceSystemPrompt = settingReferenceRendered,
             playerSystemPrompt = rendered(playerRaw),
-            memoryRagSystemPrompt = rendered(memoryRagRaw),
+            memoryRagSystemPrompt = memoryRagRendered,
             supplementarySystemPrompt = rendered(supplementaryRaw),
             replyConstraintsSystemPrompt = rendered(replyRaw),
             narrativeModeSystemPrompt = rendered(modeRaw),
-            worldBookHeadingSource = rendered(worldBookRaw),
+            worldBookHeadingSource = worldBookRendered,
         )
     }
 
@@ -275,6 +294,7 @@ class PromptAssembler {
         memoryArchive: String?,
         memoryHeadAndTimeline: String?,
         worldBookPrompt: String?,
+        worldBookOutlets: Map<String, String> = emptyMap(),
         narrativeMode: ChatNarrativeMode?
     ): List<PromptSection> = buildList {
         addSection(
@@ -287,11 +307,35 @@ class PromptAssembler {
             PromptTemplates.SECTION_WORLD_BOOK,
             worldBookPrompt.orEmpty()
         )
-        addSection(
-            PromptLayer.DYNAMIC,
-            PromptTemplates.SECTION_REFERENCE,
-            buildRagCardsSection(ragResults, ragInjectionMode)
+        val renderedRagSection = renderRagCardsSection(
+            ragResults = ragResults,
+            ragInjectionMode = ragInjectionMode,
+            renderTemplate = { raw ->
+                renderLayer(
+                    raw = raw,
+                    playerName = playerName,
+                    botName = characterCard.effectiveBotName,
+                    worldBookOutlets = worldBookOutlets
+                )
+            },
+            renderMemoryContent = { raw ->
+                PlaceholderRenderer.render(
+                    text = raw,
+                    playerName = playerName,
+                    botName = characterCard.effectiveBotName
+                )
+            }
         )
+        if (renderedRagSection.isNotBlank()) {
+            add(
+                PromptSection(
+                    layer = PromptLayer.DYNAMIC,
+                    title = PromptTemplates.SECTION_REFERENCE,
+                    content = renderedRagSection,
+                    preRendered = true
+                )
+            )
+        }
         addRawSection(PromptLayer.DYNAMIC, memoryArchive.orEmpty())
         addRawSection(PromptLayer.DYNAMIC, memoryHeadAndTimeline.orEmpty())
         addSection(
@@ -433,10 +477,12 @@ class PromptAssembler {
         return sections.joinToString("\n\n")
     }
 
-    private fun buildRagCardsSection(
+    private fun renderRagCardsSection(
         ragResults: List<RetrievedKnowledgeCard>,
         ragInjectionMode: String,
-        cardNumberOffset: Int = 0
+        cardNumberOffset: Int = 0,
+        renderTemplate: (String) -> String,
+        renderMemoryContent: (String) -> String
     ): String {
         if (ragResults.isEmpty() || ragInjectionMode.equals("OFF", ignoreCase = true)) return ""
         val (memoryCards, otherCards) = ragResults.partition {
@@ -444,18 +490,23 @@ class PromptAssembler {
         }
         val orderedCards = otherCards + memoryCards
         return buildString {
-            appendLine(ragInjectionInstruction(ragInjectionMode))
+            appendLine(renderTemplate(ragInjectionInstruction(ragInjectionMode)))
             orderedCards.forEachIndexed { index, chunk ->
                 if (memoryCards.isNotEmpty() && index == otherCards.size) {
                     appendLine()
-                    appendLine(PromptTemplates.RAG_CHAT_MEMORY_USAGE_NOTE.trim())
+                    appendLine(renderTemplate(PromptTemplates.RAG_CHAT_MEMORY_USAGE_NOTE.trim()))
                 }
                 appendLine()
                 appendLine("[卡片 ${cardNumberOffset + index + 1}]")
-                appendLine("类型: ${chunk.typeLabel}")
-                appendLine("来源: ${chunk.sourceLabel}")
+                appendLine("类型: ${renderTemplate(chunk.typeLabel)}")
+                appendLine("来源: ${renderTemplate(chunk.sourceLabel)}")
                 appendLine("内容:")
-                appendLine(chunk.content)
+                val renderedContent = if (chunk.type == ChunkSourceType.CHAT_MEMORY) {
+                    renderMemoryContent(chunk.content)
+                } else {
+                    renderTemplate(chunk.content)
+                }
+                appendLine(renderedContent)
             }
         }.trimEnd()
     }

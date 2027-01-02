@@ -260,20 +260,28 @@ class StreamingChatService(
         )
         var requestBody = buildCurrentBody()
 
-        // 写入 Debug 日志开始记录（仅一次）
-        val mainLogId = com.example.chatbar.utils.DebugLogManager.startRequest(
-            sessionId = sessionId,
-            modelName = modelConfig.displayName,
-            apiUrl = url,
-            requestBodyJson = requestBody,
-            systemPrompt = systemPrompt,
-            ragChunks = ragChunks,
-            taskContext = if (storyOutlineRequest) AiTaskContext(AiTaskKind.STORY_OUTLINE).forRequest() else null,
-            secrets = listOf(modelConfig.apiKey),
-            streamingResponse = true
-        )
+        suspend fun startStreamDebugLog(bodyJson: String): String =
+            com.example.chatbar.utils.DebugLogManager.startRequest(
+                sessionId = sessionId,
+                modelName = modelConfig.displayName,
+                apiUrl = url,
+                requestBodyJson = bodyJson,
+                systemPrompt = systemPrompt,
+                ragChunks = ragChunks,
+                taskContext = if (storyOutlineRequest) AiTaskContext(AiTaskKind.STORY_OUTLINE).forRequest() else null,
+                secrets = listOf(modelConfig.apiKey),
+                streamingResponse = true
+            )
+
+        // 写入 Debug 日志开始记录（参数降级改写请求体时再另起一条，便于对比首次与重试请求体）
+        var mainLogId = startStreamDebugLog(requestBody)
+        var needsFreshDebugLog = false
 
         while (!shouldStop && retryCount <= maxRetries) {
+            if (needsFreshDebugLog) {
+                mainLogId = startStreamDebugLog(requestBody)
+                needsFreshDebugLog = false
+            }
             var retrying = false
             var retryDelayMillis = 0L
             val request = buildChatRequest(url, modelConfig.apiKey, sessionId, requestBody, stream = true)
@@ -295,8 +303,8 @@ class StreamingChatService(
                 var finishReasonCompletionJob: Job? = null
                 var inactivityJob: Job? = null
                 val lastMeaningfulEvent = AtomicLong(System.nanoTime())
-                val emittedContent = StringBuilder()
-                val emittedReasoning = StringBuilder()
+                val receivedRawContent = StringBuilder()
+                val receivedRawReasoning = StringBuilder()
 
                 fun resumeAttempt() {
                     if (resumed.compareAndSet(false, true) && continuation.isActive) {
@@ -304,10 +312,11 @@ class StreamingChatService(
                     }
                 }
 
-                fun abandonAttemptForRetry(eventSource: EventSource) {
-                    terminalDelivered.set(true)
+                fun abandonAttemptForRetry(eventSource: EventSource, prepareRetry: () -> Unit) {
+                    if (!terminalDelivered.compareAndSet(false, true)) return
                     inactivityJob?.cancel()
                     finishReasonCompletionJob?.cancel()
+                    prepareRetry()
                     eventSource.cancel()
                     resumeAttempt()
                 }
@@ -387,18 +396,28 @@ class StreamingChatService(
                         try {
                             val parsedDelta = parseDelta(data)
                             val effectiveRawContent = resolveStreamSnapshotIncrement(
-                                emittedSoFar = emittedContent.toString(),
+                                emittedSoFar = receivedRawContent.toString(),
                                 incoming = parsedDelta.content,
                                 isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
                             )
                             val effectiveReasoning = resolveStreamSnapshotIncrement(
-                                emittedSoFar = emittedReasoning.toString(),
+                                emittedSoFar = receivedRawReasoning.toString(),
                                 incoming = parsedDelta.reasoningContent,
                                 isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
                             )
+                            if (!effectiveRawContent.isNullOrEmpty()) receivedRawContent.append(effectiveRawContent)
+                            if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
+                            val effectiveToolCalls = if (
+                                parsedDelta.isFullMessageSnapshot && toolDecoder != null && toolDecoder.hasToolCalls
+                            ) {
+                                null
+                            } else {
+                                parsedDelta.toolCalls
+                            }
                             val rawDelta = parsedDelta.copy(
                                 content = effectiveRawContent,
-                                reasoningContent = effectiveReasoning
+                                reasoningContent = effectiveReasoning,
+                                toolCalls = effectiveToolCalls
                             )
                             if (!rawDelta.content.isNullOrEmpty() || !rawDelta.reasoningContent.isNullOrEmpty() ||
                                 !rawDelta.toolCalls.isNullOrEmpty() || rawDelta.finishReason != null
@@ -436,11 +455,9 @@ class StreamingChatService(
                             )
 
                             if (delta.reasoningContent != null) {
-                                emittedReasoning.append(delta.reasoningContent)
                                 trySend(StreamEvent.ReasoningDelta(delta.reasoningContent))
                             }
                             if (delta.content != null) {
-                                emittedContent.append(delta.content)
                                 trySend(StreamEvent.Delta(delta.content))
                             }
                             parsePromptCacheUsage(data)?.let { usage ->
@@ -571,16 +588,19 @@ class StreamingChatService(
                         if (retryCount < maxRetries && !receivedAnyOutput.get() &&
                             currentIncludeStreamUsage && response?.code == 400 && isStreamOptionsUnsupportedError(body)
                         ) {
-                            currentIncludeStreamUsage = false
-                            requestBody = buildCurrentBody()
-                            retrying = true
-                            retryCount++
-                            retryDelayMillis = 150L
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
-                                mainLogId,
-                                "[RETRY #$retryCount] 服务端不支持 stream_options.include_usage，自动降级后重试..."
-                            )
-                            abandonAttemptForRetry(eventSource)
+                            abandonAttemptForRetry(eventSource) {
+                                currentIncludeStreamUsage = false
+                                requestBody = buildCurrentBody()
+                                retrying = true
+                                retryCount++
+                                retryDelayMillis = 150L
+                                com.example.chatbar.utils.DebugLogManager.logError(
+                                    mainLogId,
+                                    "[RETRY #$retryCount] 服务端不支持 stream_options.include_usage，自动降级后重试",
+                                    AiTaskFailureKind.REQUEST
+                                )
+                                needsFreshDebugLog = true
+                            }
                             return
                         }
 
@@ -589,32 +609,36 @@ class StreamingChatService(
                             !omitThinkingOverride && thinkingOverride != null &&
                             response?.code == 400 && isThinkingParameterUnsupportedError(body)
                         ) {
-                            omitThinkingOverride = true
-                            requestBody = buildCurrentBody()
-                            retrying = true
-                            retryCount++
-                            retryDelayMillis = 150L
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
-                                mainLogId,
-                                "[RETRY #$retryCount] 服务端不识别思考覆盖参数，剥离后重试..."
-                            )
-                            abandonAttemptForRetry(eventSource)
+                            abandonAttemptForRetry(eventSource) {
+                                omitThinkingOverride = true
+                                requestBody = buildCurrentBody()
+                                retrying = true
+                                retryCount++
+                                retryDelayMillis = 150L
+                                com.example.chatbar.utils.DebugLogManager.logError(
+                                    mainLogId,
+                                    "[RETRY #$retryCount] 服务端不识别思考覆盖参数，剥离后重试",
+                                    AiTaskFailureKind.REQUEST
+                                )
+                                needsFreshDebugLog = true
+                            }
                             return
                         }
 
                         // 仅在尚未收到任何输出前，对安全可重试的瞬时网络/网关故障自动退避重试，避免重复输出与重复计费
                         if (retryCount < maxRetries && !receivedAnyOutput.get() && isRetryablePreOutputFailure(response, body, t)) {
-                            retrying = true
-                            retryCount++
-                            retryDelayMillis = response?.header("Retry-After")?.toRetryAfterMillis()
-                                ?.coerceIn(500L, MAX_RETRY_AFTER_MILLIS)
-                                ?: (retryCount * 1000L)
-                            val reason = response?.code?.let { "HTTP $it" } ?: (t?.javaClass?.simpleName ?: "网络瞬断")
-                            com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
-                                mainLogId,
-                                "[RETRY #$retryCount] 零输出阶段遇到瞬时异常 ($reason)，${retryDelayMillis}ms 后重试..."
-                            )
-                            abandonAttemptForRetry(eventSource)
+                            abandonAttemptForRetry(eventSource) {
+                                retrying = true
+                                retryCount++
+                                retryDelayMillis = response?.header("Retry-After")?.toRetryAfterMillis()
+                                    ?.coerceIn(500L, MAX_RETRY_AFTER_MILLIS)
+                                    ?: (retryCount * 1000L)
+                                val reason = response?.code?.let { "HTTP $it" } ?: (t?.javaClass?.simpleName ?: "网络瞬断")
+                                com.example.chatbar.utils.DebugLogManager.appendResponseChunk(
+                                    mainLogId,
+                                    "[RETRY #$retryCount] 零输出阶段遇到瞬时异常 ($reason)，${retryDelayMillis}ms 后重试..."
+                                )
+                            }
                             return
                         }
 
@@ -770,7 +794,8 @@ class StreamingChatService(
         progress?.start(logId, context, modelConfig.displayName.ifBlank { modelConfig.modelName })
         val closed = AtomicBoolean(false)
         val text = StringBuilder()
-        val emittedReasoning = StringBuilder()
+        val receivedRawContent = StringBuilder()
+        val receivedRawReasoning = StringBuilder()
         var finishReason: String? = null
         var refused = false
         var explicitRefusal = false
@@ -810,7 +835,7 @@ class StreamingChatService(
                 if (toolDecoder != null && !nonStreamFallbackApplied) {
                     try {
                         val decoded = toolDecoder.finish(
-                            validate = finishReason != "length" && (!refused || validateDraft != null)
+                            validate = finishReason != "length" && finishReason != "error" && (!refused || validateDraft != null)
                         )
                         if (previewedOrdinaryText) {
                             progress?.replaceContent(logId, text.toString())
@@ -876,18 +901,28 @@ class StreamingChatService(
                     val delta = try {
                         val parsedDelta = parseDelta(data)
                         val effectiveContent = resolveStreamSnapshotIncrement(
-                            emittedSoFar = text.toString(),
+                            emittedSoFar = receivedRawContent.toString(),
                             incoming = parsedDelta.content,
                             isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
                         )
                         val effectiveReasoning = resolveStreamSnapshotIncrement(
-                            emittedSoFar = emittedReasoning.toString(),
+                            emittedSoFar = receivedRawReasoning.toString(),
                             incoming = parsedDelta.reasoningContent,
                             isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
                         )
+                        if (!effectiveContent.isNullOrEmpty()) receivedRawContent.append(effectiveContent)
+                        if (!effectiveReasoning.isNullOrEmpty()) receivedRawReasoning.append(effectiveReasoning)
+                        val effectiveToolCalls = if (
+                            parsedDelta.isFullMessageSnapshot && toolDecoder != null && toolDecoder.hasToolCalls
+                        ) {
+                            null
+                        } else {
+                            parsedDelta.toolCalls
+                        }
                         val rawDelta = parsedDelta.copy(
                             content = effectiveContent,
-                            reasoningContent = effectiveReasoning
+                            reasoningContent = effectiveReasoning,
+                            toolCalls = effectiveToolCalls
                         )
                         if (!rawDelta.content.isNullOrBlank()) lastMeaningfulEvent = System.nanoTime()
                         if (toolDecoder == null) rawDelta else {
@@ -927,7 +962,6 @@ class StreamingChatService(
                     }
                     delta.reasoningContent?.takeIf(String::isNotBlank)?.let {
                         receivedReasoning = true
-                        emittedReasoning.append(it)
                         trySend(StreamEvent.ReasoningDelta(it))
                     }
                     delta.content?.takeIf(String::isNotEmpty)?.let {
@@ -986,7 +1020,6 @@ class StreamingChatService(
                             }
                             fallback.reasoningContent?.takeIf(String::isNotBlank)?.let {
                                 receivedReasoning = true
-                                emittedReasoning.append(it)
                                 trySend(StreamEvent.ReasoningDelta(it))
                             }
                             fallback.content?.takeIf(String::isNotEmpty)?.let {
@@ -1274,6 +1307,7 @@ class StreamingChatService(
 
             // 追加自定义参数
             for ((key, value) in modelConfig.customParams) {
+                if (omitThinkingOverride && key in THINKING_PARAMETER_KEYS) continue
                 if (taskEffort != null && !legacyThinking && key in THINKING_PARAMETER_KEYS) continue
                 if (taskEffort != null && legacyThinking && key == PARAM_REASONING_EFFORT) continue
                 if (disableThinking && key in THINKING_PARAMETER_KEYS) continue

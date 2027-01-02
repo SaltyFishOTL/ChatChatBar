@@ -107,4 +107,94 @@ class MacroAndHistoryThinkingStripTest {
         assertEquals("我今天 {{date}} 掷了 {{roll:1d100}} 给 白露", firstSend)
         assertEquals(firstSend, ragRendered)
     }
+
+    @Test
+    fun `recalled CHAT_MEMORY cards keep literal macros and comment tokens intact in final prompts`() {
+        val assembler = PromptAssembler()
+        val card = com.example.chatbar.data.local.entity.CharacterCard.create("白露")
+        val memoryCard = com.example.chatbar.domain.rag.RetrievedKnowledgeCard(
+            id = "mem-1",
+            type = com.example.chatbar.data.local.entity.ChunkSourceType.CHAT_MEMORY,
+            sourceId = "s-1",
+            sourceLabel = "第 1 轮",
+            content = "玩家原话：今天 {{date}} {{// 示例}} 交给 {{char}}"
+        )
+        val settingCard = com.example.chatbar.domain.rag.RetrievedKnowledgeCard(
+            id = "doc-1",
+            type = com.example.chatbar.data.local.entity.ChunkSourceType.DOCUMENT,
+            sourceId = "d-1",
+            sourceLabel = "城邦档案",
+            content = "设定模板 {{// 注释应移除}} 日期={{date}}"
+        )
+
+        val layers = assembler.assembleCachePromptLayers(
+            characterCard = card,
+            playerName = "林岚",
+            ragResults = listOf(settingCard, memoryCard),
+            stableSeed = 42L,
+            stableTimestampMillis = 1_700_000_000_000L
+        )
+        assertTrue(layers.memoryRagSystemPrompt.contains("今天 {{date}} {{// 示例}} 交给 白露"))
+        assertTrue(layers.dynamicSystemPrompt.contains("今天 {{date}} {{// 示例}} 交给 白露"))
+        assertFalse(layers.settingReferenceSystemPrompt.contains("注释应移除"))
+        assertFalse(layers.settingReferenceSystemPrompt.contains("{{date}}"))
+
+        val singlePrompt = assembler.assembleSystemPrompt(
+            characterCard = card,
+            playerName = "林岚",
+            ragResults = listOf(settingCard, memoryCard)
+        )
+        assertTrue(singlePrompt.contains("今天 {{date}} {{// 示例}} 交给 白露"))
+    }
+
+    @Test
+    fun `main request and format repair render identical format card rules for the same session`() {
+        val assembler = PromptAssembler()
+        val session = com.example.chatbar.data.local.entity.ChatSession.create(
+            characterCardId = "card-1",
+            title = "测试会话"
+        ).copy(id = "session-macro-sync", createdAt = 1_700_000_000_000L)
+        val formatRule = "必须使用风格：{{random::甲::乙::丙}}，参考日期 {{date}}，角色 {{char}}"
+        val seed = stablePromptSeedForSession(session)
+
+        val mainRendered = assembler.renderFormatCardForUserMessage(
+            content = formatRule,
+            playerName = "林岚",
+            botName = "白露",
+            worldBookOutlets = emptyMap(),
+            stableSeed = seed,
+            stableTimestampMillis = session.createdAt
+        )
+        val repairRendered = assembler.renderFormatCardForUserMessage(
+            content = formatRule,
+            playerName = "林岚",
+            botName = "白露",
+            worldBookOutlets = emptyMap(),
+            stableSeed = stablePromptSeedForSession(session),
+            stableTimestampMillis = session.createdAt
+        )
+        val repairRequest = MessageFormatRepairService.PreparedRequest("原回复", repairRendered, null)
+
+        assertEquals(mainRendered, repairRendered)
+        assertFalse(mainRendered.contains("{{random"))
+        assertFalse(mainRendered.contains("{{date}}"))
+        assertTrue(repairRequest.userPrompt.contains(mainRendered))
+    }
+
+    @Test
+    fun `SaveSlot preserves thinkingOverride across JSON round-trip and omits null by default`() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val slotWithOverride = com.example.chatbar.data.local.entity.SaveSlot.create("s1", "存档1")
+            .copy(thinkingOverride = "on")
+        val encoded = json.encodeToString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), slotWithOverride)
+        assertTrue(encoded.contains("\"thinkingOverride\":\"on\""))
+        val decoded = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), encoded)
+        assertEquals("on", decoded.thinkingOverride)
+
+        val defaultSlot = com.example.chatbar.data.local.entity.SaveSlot.create("s1", "存档2")
+        val defaultEncoded = json.encodeToString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), defaultSlot)
+        assertFalse(defaultEncoded.contains("thinkingOverride"))
+        val legacyDecoded = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), defaultEncoded)
+        assertEquals(null, legacyDecoded.thinkingOverride)
+    }
 }

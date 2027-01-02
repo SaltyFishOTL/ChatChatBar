@@ -554,5 +554,16 @@ class StreamingChatServiceThinkingTest {
         assertEquals("high", bodyFor(customHigh, null)["reasoning_effort"]?.jsonPrimitive?.content)
         assertEquals("high", bodyFor(customHigh, "on")["reasoning_effort"]?.jsonPrimitive?.content)
         assertEquals("none", bodyFor(customHigh, "off")["reasoning_effort"]?.jsonPrimitive?.content)
+
+        // When omitThinkingOverride is active (400 downgrade retry), customParams thinking keys are stripped even if taskEffort is null.
+        val downgradedCustomHigh = Json.parseToJsonElement(
+            service.buildRequestBody(
+                messages = messages,
+                modelConfig = customHigh,
+                stream = true,
+                omitThinkingOverride = true
+            )
+        ).jsonObject
+        assertFalse(downgradedCustomHigh.containsKey("reasoning_effort"))
     }
 }

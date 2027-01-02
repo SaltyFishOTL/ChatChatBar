@@ -2,16 +2,23 @@ package com.example.chatbar.domain.chat
 
 import com.example.chatbar.data.local.entity.ModelConfig
 import com.example.chatbar.data.local.entity.EmbeddingConfig
+import com.example.chatbar.data.local.entity.ParamValue
 import com.example.chatbar.domain.rag.EmbeddingService
 import com.example.chatbar.utils.DebugLogManager
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -626,6 +633,162 @@ class StreamingChatServiceTerminalTest {
         assertNull(AutomaticChatImagePolicy.skipReason(jsonCompletion, expectedText))
     }
 
+    @Test
+    fun `experimental ordinary text deduplicates final message recap and cumulative snapshots across streamChat and streamText`() = runBlocking {
+        val expService = StreamingChatService(
+            experimentalApiModeEnabled = { true },
+            allowCleartextHttp = { true }
+        )
+        val finalRecap = listOf(
+            """{"choices":[{"delta":{"content":"你好"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"content":"你好"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        val cumulativeExpansion = listOf(
+            """{"choices":[{"delta":{},"message":{"content":"你"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"content":"你好"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        for ((name, payloads) in listOf("final-recap" to finalRecap, "cumulative-expansion" to cumulativeExpansion)) {
+            SseTestServer(payloads).use { server ->
+                val chatEvents = withTimeout(5_000) {
+                    expService.streamChat("exp-chat-$name", listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+                }
+                assertEquals("streamChat/$name", "你好", chatEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+                assertEquals("streamChat/$name", 1, chatEvents.count { it is StreamEvent.Done })
+                assertFalse("streamChat/$name", chatEvents.any { it is StreamEvent.Error })
+            }
+            SseTestServer(payloads).use { server ->
+                val textEvents = withTimeout(5_000) {
+                    expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+                }
+                assertEquals("streamText/$name", "你好", textEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+                assertEquals("streamText/$name", 1, textEvents.count { it is StreamEvent.Done })
+                assertFalse("streamText/$name", textEvents.any { it is StreamEvent.Error })
+            }
+        }
+    }
+
+    @Test
+    fun `streamChat downgrade strips customParams thinking keys and records distinct initial vs retry debug logs`() = runBlocking {
+        val sessionId = "downgrade-custom-thinking-debug-test"
+        DebugLogManager.clearLogs(sessionId)
+        val responses = listOf(
+            SseResponse("400 Bad Request", """{"error":{"message":"Unsupported parameter: reasoning_effort"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"降级成功"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val customThinkingModel = model(server.baseUrl).copy(
+                customParams = mapOf("reasoning_effort" to ParamValue.StringValue("high"))
+            )
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = sessionId,
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = customThinkingModel,
+                    thinkingOverride = "on"
+                ).toList()
+            }
+            assertEquals(2, server.requestCount)
+            assertEquals(2, server.recordedBodies.size)
+            val firstReq = Json.parseToJsonElement(server.recordedBodies[0]).jsonObject
+            val secondReq = Json.parseToJsonElement(server.recordedBodies[1]).jsonObject
+            assertEquals("high", firstReq["reasoning_effort"]?.jsonPrimitive?.content)
+            assertFalse(secondReq.containsKey("reasoning_effort"))
+            assertEquals("降级成功", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+
+            val logs = DebugLogManager.logs.value.filter { it.sessionId == sessionId }
+            assertEquals(2, logs.size)
+            assertTrue(logs[0].requestBodyJson.contains("\"reasoning_effort\":\"high\""))
+            assertTrue(logs[0].error != null)
+            assertFalse(logs[1].requestBodyJson.contains("reasoning_effort"))
+            assertNull(logs[1].error)
+            assertTrue(logs[1].isCompleted)
+        }
+    }
+
+    @Test
+    fun `streamChat stream_options downgrade records distinct initial vs retry debug logs`() = runBlocking {
+        val sessionId = "downgrade-stream-options-debug-test"
+        DebugLogManager.clearLogs(sessionId)
+        val responses = listOf(
+            SseResponse("400 Bad Request", """{"error":{"message":"Unknown field: stream_options.include_usage"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = sessionId,
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals(2, server.recordedBodies.size)
+            assertTrue(server.recordedBodies[0].contains("stream_options"))
+            assertFalse(server.recordedBodies[1].contains("stream_options"))
+            assertEquals("OK", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+
+            val logs = DebugLogManager.logs.value.filter { it.sessionId == sessionId }
+            assertEquals(2, logs.size)
+            assertTrue(logs[0].requestBodyJson.contains("stream_options"))
+            assertTrue(logs[0].error != null)
+            assertFalse(logs[1].requestBodyJson.contains("stream_options"))
+            assertNull(logs[1].error)
+            assertTrue(logs[1].isCompleted)
+        }
+    }
+
+    @Test
+    fun `experimental streamText reports finish_reason error as ModelRequestException instead of FORMAT`() = runBlocking {
+        val expService = StreamingChatService(
+            experimentalApiModeEnabled = { true },
+            allowCleartextHttp = { true }
+        )
+        val payloads = listOf(
+            """{"choices":[{"delta":{},"finish_reason":"error"}]}""",
+            "[DONE]"
+        )
+        SseTestServer(payloads).use { server ->
+            val events = withTimeout(5_000) {
+                expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            val error = events.filterIsInstance<StreamEvent.Error>().single()
+            assertTrue(error.cause is ModelRequestException)
+            assertEquals(com.example.chatbar.domain.prompt.AiTaskFailureKind.NETWORK, error.failureKind)
+            assertTrue(error.message.contains("finish_reason=error"))
+        }
+    }
+
+    @Test
+    fun `experimental streams ignore duplicate final message tool_calls recap after delta tool_calls`() = runBlocking {
+        val expService = StreamingChatService(
+            experimentalApiModeEnabled = { true },
+            allowCleartextHttp = { true }
+        )
+        val payloads = listOf(
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"你好\"}"}}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"你好\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            "[DONE]"
+        )
+        SseTestServer(payloads).use { server ->
+            val chatEvents = withTimeout(5_000) {
+                expService.streamChat("exp-tool-recap", listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertEquals("你好", chatEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, chatEvents.count { it is StreamEvent.Done })
+            assertFalse(chatEvents.any { it is StreamEvent.Error })
+        }
+        SseTestServer(payloads).use { server ->
+            val textEvents = withTimeout(5_000) {
+                expService.streamText(listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+            }
+            assertEquals("你好", textEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, textEvents.count { it is StreamEvent.Done })
+            assertFalse(textEvents.any { it is StreamEvent.Error })
+        }
+    }
+
     private fun service() = StreamingChatService(allowCleartextHttp = { true })
 
     private fun model(baseUrl: String) = ModelConfig(
@@ -691,6 +854,7 @@ private data class SseResponse(
 private class MultiResponseSseServer(private val responses: List<SseResponse>) : AutoCloseable {
     private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
     val baseUrl: String = "http://127.0.0.1:${server.localPort}/v1"
+    val recordedBodies = CopyOnWriteArrayList<String>()
     @Volatile var requestCount: Int = 0
         private set
     private val worker = thread(name = "multi-sse-test-server", isDaemon = true) {
@@ -698,9 +862,26 @@ private class MultiResponseSseServer(private val responses: List<SseResponse>) :
             val socket = runCatching { server.accept() }.getOrNull() ?: break
             socket.use { s ->
                 requestCount++
-                val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+                val input = BufferedInputStream(s.getInputStream())
+                var contentLength = 0
                 while (true) {
-                    val line = reader.readLine()?.takeIf { it.isNotEmpty() } ?: break
+                    val line = readHttpHeaderLine(input) ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                    }
+                }
+                if (contentLength > 0) {
+                    val buf = ByteArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val n = input.read(buf, read, contentLength - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    recordedBodies += String(buf, 0, read, Charsets.UTF_8)
+                } else {
+                    recordedBodies += ""
                 }
                 if (item.chunkedPayloads.isNotEmpty()) {
                     val headers = buildString {
@@ -737,5 +918,16 @@ private class MultiResponseSseServer(private val responses: List<SseResponse>) :
     override fun close() {
         server.close()
         worker.join(1_000)
+    }
+
+    private fun readHttpHeaderLine(input: BufferedInputStream): String? {
+        val bytes = ByteArrayOutputStream()
+        var b = input.read()
+        if (b < 0) return null
+        while (b >= 0 && b != '\n'.code) {
+            if (b != '\r'.code) bytes.write(b)
+            b = input.read()
+        }
+        return bytes.toString(Charsets.UTF_8.name())
     }
 }

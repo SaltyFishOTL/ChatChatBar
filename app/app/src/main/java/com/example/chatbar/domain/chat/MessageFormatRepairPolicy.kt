@@ -15,7 +15,9 @@ object MessageFormatRepairPolicy {
 
     internal data class LeadingThinkingSplit(
         val visibleText: String,
-        val holdingUncertainPrefix: Boolean
+        val holdingUncertainPrefix: Boolean,
+        val visibleStartOffset: Int = 0,
+        val sawThinkingContent: Boolean = false
     )
 
     /**
@@ -59,11 +61,18 @@ object MessageFormatRepairPolicy {
             while (cursor < len && accumulated[cursor].isWhitespace()) cursor++
             if (cursor >= len) {
                 return if (strippedAny) {
-                    LeadingThinkingSplit("", holdingUncertainPrefix = false)
+                    LeadingThinkingSplit(
+                        visibleText = "",
+                        holdingUncertainPrefix = false,
+                        visibleStartOffset = len,
+                        sawThinkingContent = true
+                    )
                 } else {
                     LeadingThinkingSplit(
                         visibleText = if (finished) accumulated else "",
-                        holdingUncertainPrefix = !finished
+                        holdingUncertainPrefix = !finished,
+                        visibleStartOffset = if (finished) 0 else len,
+                        sawThinkingContent = false
                     )
                 }
             }
@@ -71,7 +80,9 @@ object MessageFormatRepairPolicy {
                 val visibleStart = if (strippedAny) cursor else 0
                 return LeadingThinkingSplit(
                     visibleText = accumulated.substring(visibleStart),
-                    holdingUncertainPrefix = false
+                    holdingUncertainPrefix = false,
+                    visibleStartOffset = visibleStart,
+                    sawThinkingContent = strippedAny
                 )
             }
             val closeAngle = accumulated.indexOf('>', cursor + 1)
@@ -85,11 +96,21 @@ object MessageFormatRepairPolicy {
                                 partial[tag.length].isWhitespace())
                         )
                 }
-                return if (couldBeThinkingTag && !finished) {
-                    LeadingThinkingSplit("", holdingUncertainPrefix = true)
+                return if (couldBeThinkingTag) {
+                    LeadingThinkingSplit(
+                        visibleText = "",
+                        holdingUncertainPrefix = !finished,
+                        visibleStartOffset = len,
+                        sawThinkingContent = strippedAny
+                    )
                 } else {
                     val visibleStart = if (strippedAny) cursor else 0
-                    LeadingThinkingSplit(accumulated.substring(visibleStart), holdingUncertainPrefix = false)
+                    LeadingThinkingSplit(
+                        visibleText = accumulated.substring(visibleStart),
+                        holdingUncertainPrefix = false,
+                        visibleStartOffset = visibleStart,
+                        sawThinkingContent = strippedAny
+                    )
                 }
             }
             val header = accumulated.substring(cursor + 1, closeAngle)
@@ -98,18 +119,92 @@ object MessageFormatRepairPolicy {
             val normalizedTag = tagName.lowercase()
             if (normalizedTag !in leadingThinkingTagSet || normalizedTag in protectedTags) {
                 val visibleStart = if (strippedAny) cursor else 0
-                return LeadingThinkingSplit(accumulated.substring(visibleStart), holdingUncertainPrefix = false)
+                return LeadingThinkingSplit(
+                    visibleText = accumulated.substring(visibleStart),
+                    holdingUncertainPrefix = false,
+                    visibleStartOffset = visibleStart,
+                    sawThinkingContent = strippedAny
+                )
             }
             val closeToken = "</$tagName>"
             val closeIdx = accumulated.indexOf(closeToken, startIndex = closeAngle + 1, ignoreCase = true)
             if (closeIdx < 0) {
                 // Inside an unclosed leading model thinking block.
-                return LeadingThinkingSplit("", holdingUncertainPrefix = !finished)
+                return LeadingThinkingSplit(
+                    visibleText = "",
+                    holdingUncertainPrefix = !finished,
+                    visibleStartOffset = len,
+                    sawThinkingContent = true
+                )
             }
             cursor = closeIdx + closeToken.length
             strippedAny = true
         }
-        return LeadingThinkingSplit("", holdingUncertainPrefix = false)
+        return LeadingThinkingSplit(
+            visibleText = "",
+            holdingUncertainPrefix = false,
+            visibleStartOffset = len,
+            sawThinkingContent = strippedAny
+        )
+    }
+
+    /**
+     * Adjusts experimental-mode `game_content` [partLengths] after stripping [strippedPrefixLength]
+     * leading characters (such as a leading `<think>...</think>` block) from [rawText].
+     */
+    internal fun adjustPartLengthsForStrippedPrefix(
+        rawText: String,
+        partLengths: List<Int>,
+        strippedPrefixLength: Int
+    ): List<Int> {
+        if (partLengths.size <= 1 || strippedPrefixLength <= 0) return partLengths
+        if (strippedPrefixLength >= rawText.length) return emptyList()
+        var offset = 0
+        val separators = mutableListOf<Int>()
+        for ((index, length) in partLengths.withIndex()) {
+            if (length < 0 || length > rawText.length - offset) return emptyList()
+            offset += length
+            if (index == partLengths.lastIndex) {
+                if (offset != rawText.length) return emptyList()
+            } else {
+                if (rawText.getOrNull(offset) != '\n') return emptyList()
+                separators += offset++
+            }
+        }
+        val visibleLength = rawText.length - strippedPrefixLength
+        val mappedSeparators = separators
+            .filter { it >= strippedPrefixLength }
+            .map { it - strippedPrefixLength }
+        if (mappedSeparators.isEmpty()) return emptyList()
+        return (listOf(-1) + mappedSeparators + visibleLength).zipWithNext { start, end -> end - start - 1 }
+    }
+
+    /**
+     * Strips leading thinking blocks from interrupted experimental-mode multipart tool outputs
+     * while preserving part boundaries for downstream echo removal.
+     */
+    internal fun stripLeadingThinkingFromMultipartParts(
+        parts: List<String>,
+        protectedTags: Set<String> = emptySet()
+    ): List<String> {
+        if (parts.isEmpty()) return emptyList()
+        val joined = parts.joinToString("\n")
+        val split = splitLeadingThinkingStream(joined, protectedTags, finished = false)
+        if (split.holdingUncertainPrefix || split.visibleText.isEmpty()) return emptyList()
+        if (split.visibleStartOffset <= 0) return parts
+        val adjustedLengths = adjustPartLengthsForStrippedPrefix(
+            rawText = joined,
+            partLengths = parts.map(String::length),
+            strippedPrefixLength = split.visibleStartOffset
+        )
+        if (adjustedLengths.isEmpty()) return listOf(split.visibleText)
+        val result = mutableListOf<String>()
+        var cursor = 0
+        for (length in adjustedLengths) {
+            result += split.visibleText.substring(cursor, cursor + length)
+            cursor += length + 1
+        }
+        return result
     }
 
     /**
@@ -148,16 +243,19 @@ object MessageFormatRepairPolicy {
 
     /**
      * Checks that format repair preserves existing action options without falsely rejecting:
-     * 1. Repairs that fix a previously malformed/unparseable action-options block (`originalActions` empty).
-     * 2. Purely typographical Markdown/whitespace/punctuation formatting tweaks inside option text
-     *    (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). Any wording, negation, number, or order change
-     *    is rejected.
+     * 1. Repairs that fix a previously malformed/unparseable action-options block when
+     *    [allowMenuRecovery] is true. When [originalActions] is empty and [allowMenuRecovery] is
+     *    false (the original message had no menu), newly invented action menus are rejected.
+     * 2. Purely typographical paired Markdown/whitespace/punctuation formatting tweaks inside
+     *    option text (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). Any wording, negation, number,
+     *    arithmetic operator (`2*100`), or order change is rejected.
      */
     fun preservesActionOptions(
         originalActions: List<List<String>>,
-        candidateActions: List<List<String>>
+        candidateActions: List<List<String>>,
+        allowMenuRecovery: Boolean = false
     ): Boolean {
-        if (originalActions.isEmpty()) return true
+        if (originalActions.isEmpty()) return allowMenuRecovery || candidateActions.isEmpty()
         if (candidateActions.size != originalActions.size) return false
         return originalActions.zip(candidateActions).all { (origBlock, candBlock) ->
             origBlock.size == candBlock.size &&
@@ -167,11 +265,30 @@ object MessageFormatRepairPolicy {
         }
     }
 
-    internal fun normalizeActionOptionForComparison(text: String): String = text
-        .replace("**", "")
-        .replace("__", "")
-        .replace("`", "")
-        .replace("*", "")
+    private val inlineCodeRegex = Regex("`([^`\\r\\n]+)`")
+    private val boldItalicStarRegex = Regex("\\*\\*\\*(?!\\s)((?:(?!\\*\\*\\*)[^\\r\\n])+?)(?<!\\s)\\*\\*\\*")
+    private val boldStarRegex = Regex("\\*\\*(?!\\s)((?:(?!\\*\\*)[^\\r\\n])+?)(?<!\\s)\\*\\*")
+    private val boldUnderscoreRegex = Regex("(?<![\\p{L}\\p{N}_])__(?!\\s)((?:(?!__)[^\\r\\n])+?)(?<!\\s)__(?![\\p{L}\\p{N}_])")
+    private val italicStarRegex = Regex("(?<!\\*|\\d)\\*(?!\\*|\\s)([^*\\r\\n]+?)(?<!\\*|\\s)\\*(?!\\*|\\d)")
+    private val italicUnderscoreRegex = Regex("(?<![\\p{L}\\p{N}_])_(?!_|\\s)([^_\\r\\n]+?)(?<!_|\\s)_(?![\\p{L}\\p{N}_])")
+
+    private fun stripPairedMarkdownEmphasis(text: String): String {
+        var current = text
+        repeat(4) {
+            val next = current
+                .replace(inlineCodeRegex, "$1")
+                .replace(boldItalicStarRegex, "$1")
+                .replace(boldStarRegex, "$1")
+                .replace(boldUnderscoreRegex, "$1")
+                .replace(italicStarRegex, "$1")
+                .replace(italicUnderscoreRegex, "$1")
+            if (next == current) return current
+            current = next
+        }
+        return current
+    }
+
+    internal fun normalizeActionOptionForComparison(text: String): String = stripPairedMarkdownEmphasis(text)
         .replace('（', '(')
         .replace('）', ')')
         .replace('：', ':')

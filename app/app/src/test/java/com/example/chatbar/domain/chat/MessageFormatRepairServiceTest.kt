@@ -219,6 +219,128 @@ class MessageFormatRepairServiceTest {
         }
     }
 
+    @Test
+    fun `normal terminal frame after partial thinking tag prefix fails without overwriting original`() = runBlocking {
+        val response = sseBody(
+            """{"choices":[{"delta":{"content":"<thi"},"finish_reason":"stop"}]}"""
+        )
+        withMockSseServer(listOf(response)) { baseUrl, requestBodies ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val model = ModelConfig(
+                id = "m-partial-stop",
+                displayName = "PartialStop",
+                baseUrl = baseUrl,
+                apiKey = "test-key",
+                modelName = "thinking-model",
+                createdAt = 0
+            )
+            val events = service.streamRepair("原始消息", "格式规则", null, model).toList()
+            assertEquals(1, requestBodies.size)
+            assertTrue(events.filterIsInstance<StreamEvent.Delta>().isEmpty())
+            assertFalse(events.any { it === StreamEvent.Done })
+            assertTrue(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `plain empty response with thinking disabled makes single request and keeps original error`() = runBlocking {
+        val emptyStop = sseBody(
+            """{"choices":[{"delta":{},"finish_reason":"stop"}]}"""
+        )
+        for (enableThinking in listOf(false, true)) {
+            withMockSseServer(listOf(emptyStop)) { baseUrl, requestBodies ->
+                val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+                val model = ModelConfig(
+                    id = "m-empty-$enableThinking",
+                    displayName = "Empty",
+                    baseUrl = baseUrl,
+                    apiKey = "test-key",
+                    modelName = "plain-model",
+                    enableThinking = enableThinking,
+                    maxOutputTokens = 2048,
+                    createdAt = 0
+                )
+                val events = service.streamRepair("原始消息", "格式规则", null, model).toList()
+                assertEquals("enableThinking=$enableThinking should only request once", 1, requestBodies.size)
+                val reqJson = Json.parseToJsonElement(requestBodies.single()).jsonObject
+                assertEquals("2048", reqJson["max_tokens"]?.jsonPrimitive?.content)
+                assertFalse(events.any { it === StreamEvent.Done })
+                assertTrue(events.any { it is StreamEvent.Error })
+            }
+        }
+    }
+
+    @Test
+    fun `experimental multipart repair strips leading thinking and adjusts part lengths for echo removal`() = runBlocking {
+        val prepared = MessageFormatRepairService.PreparedRequest(
+            originalContent = "原始内容",
+            renderedFormatCard = "分段输出规则",
+            renderedSegmentedBubbleFormat = null
+        )
+        val part0Raw = "<think>分析格式</think>修复后的正文。"
+        val part1Echo = prepared.systemPrompt
+        val arg0 = kotlinx.serialization.json.JsonPrimitive("""{"content":"$part0Raw"}""").toString()
+        val arg1 = kotlinx.serialization.json.JsonPrimitive(
+            """{"content":${kotlinx.serialization.json.JsonPrimitive(part1Echo)}}"""
+        ).toString()
+        val response = sseBody(
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"game_content","arguments":$arg0}}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"game_content","arguments":$arg1}}]},"finish_reason":"tool_calls"}]}"""
+        )
+        withMockSseServer(listOf(response)) { baseUrl, _ ->
+            val service = MessageFormatRepairService(
+                StreamingChatService(experimentalApiModeEnabled = { true }, allowCleartextHttp = { true })
+            )
+            val model = ModelConfig(
+                id = "m-exp-echo",
+                displayName = "ExpEcho",
+                baseUrl = baseUrl,
+                apiKey = "test-key",
+                modelName = "thinking-model",
+                createdAt = 0
+            )
+            var prefixReader: (() -> List<String>)? = null
+            val repairEcho = prepared.historyCleanup()
+            val previewCleaner = repairEcho.streamingPreview()
+            var repairedPrefix = ""
+            var repairPartLengths = emptyList<Int>()
+            var lastPreview = ""
+            var sawDone = false
+
+            service.streamRepair(prepared, model, onToolReplyPrefixReader = { prefixReader = it }).collect { event ->
+                when (event) {
+                    is StreamEvent.Delta -> {
+                        val prevLen = repairedPrefix.length
+                        repairedPrefix += event.text
+                        repairPartLengths = event.toolReplyPartLengths
+                        lastPreview = previewCleaner.appendedBody(repairedPrefix, prevLen, repairPartLengths)
+                    }
+                    StreamEvent.Done -> sawDone = true
+                    else -> Unit
+                }
+            }
+
+            assertTrue(sawDone)
+            assertEquals(listOf("修复后的正文。".length, part1Echo.length), repairPartLengths)
+            assertEquals("修复后的正文。", lastPreview)
+            assertEquals("修复后的正文。", repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths))
+
+            // Verify wrapped interrupted prefix reader also strips leading thinking and preserves part boundaries.
+            val stoppedParts = MessageFormatRepairPolicy.stripLeadingThinkingFromMultipartParts(
+                parts = listOf(part0Raw, part1Echo),
+                protectedTags = prepared.protectedThinkingTags
+            )
+            assertEquals(listOf("修复后的正文。", part1Echo), stoppedParts)
+            val stoppedCleaned = repairEcho.completedBody(
+                stoppedParts.joinToString("\n"),
+                interrupted = true,
+                partLengths = stoppedParts.map(String::length)
+            )
+            assertEquals("修复后的正文。", stoppedCleaned)
+            assertTrue(prefixReader != null)
+        }
+    }
+
     private suspend fun withMockSseServer(
         responses: List<String>,
         block: suspend (baseUrl: String, requestBodies: List<String>) -> Unit

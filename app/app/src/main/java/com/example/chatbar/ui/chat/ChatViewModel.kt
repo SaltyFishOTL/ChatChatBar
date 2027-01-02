@@ -33,6 +33,7 @@ import com.example.chatbar.domain.chat.MessageAlternativeVersionPolicy
 import com.example.chatbar.domain.chat.PlaceholderRenderer
 import com.example.chatbar.domain.chat.PromptCacheKeyFactory
 import com.example.chatbar.domain.chat.resolveFormatCardForRequest
+import com.example.chatbar.domain.chat.stablePromptSeedForSession
 import com.example.chatbar.domain.chat.SaveSlotJsonTransfer
 import com.example.chatbar.domain.chat.SaveSlotRecoveryRequired
 import com.example.chatbar.domain.chat.SaveSlotRestoreJournal
@@ -2595,13 +2596,24 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val appSettings = settingsRepository.getAppSettings()
         val currentSession = chatRepository.getSession(sessionId) ?: return null
         val renderContext = placeholderRenderContext(currentSession)
-        val formatCardId = currentSession.formatCardId ?: appSettings.defaultFormatCardId
-        val renderedFormatCard = formatCardId
-            ?.let { formatCardRepository.getById(it) }
+        val activeFormatCard = resolveFormatCardForRequest(
+            sessionFormatCardId = currentSession.formatCardId,
+            defaultFormatCardId = appSettings.defaultFormatCardId,
+            availableCards = formatCardRepository.getAll()
+        )
+        val renderedFormatCard = activeFormatCard
             ?.content
+            ?.takeIf(String::isNotBlank)
             ?.let { content ->
                 renderContext?.let { context ->
-                    PlaceholderRenderer.render(content, context.playerName, context.botName)
+                    promptAssembler.renderFormatCardForUserMessage(
+                        content = content,
+                        playerName = context.playerName,
+                        botName = context.botName,
+                        worldBookOutlets = emptyMap(),
+                        stableSeed = stablePromptSeedForSession(currentSession),
+                        stableTimestampMillis = currentSession.createdAt
+                    )
                 } ?: content
             }
             ?.takeIf(String::isNotBlank)
@@ -2613,9 +2625,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         }
         val originalActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
             .map { block -> block.options.map { it.text } }
+        val allowMenuRecovery = originalActions.isEmpty() &&
+            RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(repairInput, optionsFormat)
         val formatCard = listOfNotNull(
             renderedFormatCard,
-            PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() }
+            PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() || allowMenuRecovery }
         ).joinToString("\n\n").takeIf(String::isNotBlank)
         val segmentedFormat = if (appSettings.assistantSegmentedBubblesEnabled) {
             val card = _characterCard.value?.takeIf { it.id == currentSession.characterCardId }
@@ -2720,8 +2734,16 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                 repairedPrefix = cleaned,
                                 protectedTags = repairRequest.protectedThinkingTags
                             )
+                            val stoppedCandidateActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(
+                                RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat),
+                                optionsFormat
+                            ).map { block -> block.options.map { it.text } }
                             val safeContent = mixedContent.takeIf {
-                                MessageFormatRepairPolicy.preservesActionOptions(actionItems(originalContent), actionItems(it))
+                                MessageFormatRepairPolicy.preservesActionOptions(
+                                    originalActions = originalActions,
+                                    candidateActions = stoppedCandidateActions,
+                                    allowMenuRecovery = allowMenuRecovery
+                                )
                             } ?: originalContent
                             result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
                         } else {
@@ -2734,7 +2756,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                                 else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
                             check(
                                 candidate == repairInput ||
-                                    MessageFormatRepairPolicy.preservesActionOptions(originalActions, actionItems(candidate))
+                                    MessageFormatRepairPolicy.preservesActionOptions(
+                                        originalActions = originalActions,
+                                        candidateActions = actionItems(candidate),
+                                        allowMenuRecovery = allowMenuRecovery
+                                    )
                             ) {
                                 "修复结果改动了行动选项，已保留原文"
                             }
@@ -3430,19 +3456,10 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val activePlayerName: String
     ) {
         val activePlayerNameOrNull = activePlayerName.takeIf(String::isNotBlank)
-        val stablePromptSeed: Long = currentSession.id.hashCode().toLong() * 31L + currentSession.createdAt
+        val stablePromptSeed: Long = stablePromptSeedForSession(currentSession)
         val stablePromptTimestamp: Long = currentSession.createdAt
         val renderSessionText: (String) -> String = {
             PlaceholderRenderer.render(it, activePlayerNameOrNull, charCard.effectiveBotName)
-        }
-        val renderStableSessionText: (String) -> String = {
-            PlaceholderRenderer.renderStable(
-                text = it,
-                playerName = activePlayerNameOrNull,
-                botName = charCard.effectiveBotName,
-                stableSeed = stablePromptSeed,
-                stableTimestampMillis = stablePromptTimestamp
-            )
         }
     }
 
@@ -3927,7 +3944,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         } else {
             null
         }
-        val renderedMemoryArchive = memoryView?.archive?.let(environment.renderStableSessionText)
+        val renderedMemoryArchive = memoryView?.archive?.let(renderSessionText)
         val renderedMemoryHeadAndTimeline = memoryView?.headAndTimeline?.let(renderSessionText)
         val promptLayers = assemblePromptLayers()
         val positionedRequirementsSystemPrompt = joinPromptParts(
@@ -4796,6 +4813,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 chatBackground = curSession.chatBackground,
                 characterParticipation = curSession.characterParticipation,
                 autoPauseAbsentPeople = curSession.autoPauseAbsentPeople,
+                thinkingOverride = curSession.thinkingOverride,
                 audiobookModeEnabled = curSession.audiobookModeEnabled,
                 voiceLanguage = curSession.voiceLanguage,
                 longTermMemoryEnabled = curSession.longTermMemoryEnabled,
@@ -5024,6 +5042,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             chatBackground = background,
             characterParticipation = slot.characterParticipation,
             autoPauseAbsentPeople = slot.autoPauseAbsentPeople,
+            thinkingOverride = slot.thinkingOverride,
             audiobookModeEnabled = slot.audiobookModeEnabled,
             voiceLanguage = slot.voiceLanguage,
             longTermMemoryEnabled = slot.longTermMemoryEnabled,

@@ -114,6 +114,15 @@ class MessageFormatRepairService(
         val shouldRetryWithoutThinking: Boolean,
     )
 
+    private fun hasThinkingDisabled(modelConfig: ModelConfig): Boolean {
+        if (ThinkingRequestPolicy.isExplicitlyDisabled(modelConfig)) return true
+        if (modelConfig.enableThinking == true) return false
+        val effort = modelConfig.reasoningEffort?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+            ?: (modelConfig.customParams["reasoning_effort"] as? com.example.chatbar.data.local.entity.ParamValue.StringValue)
+                ?.value?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+        return effort in setOf("none", "off", "disabled")
+    }
+
     private suspend fun ProducerScope<StreamEvent>.collectRepairAttempt(
         request: PreparedRequest,
         modelConfig: ModelConfig,
@@ -123,8 +132,21 @@ class MessageFormatRepairService(
         val protectedTags = request.protectedThinkingTags
         val accumulated = StringBuilder()
         var emittedVisible = ""
+        var sawReasoningDelta = false
+        var lastRawPartLengths: List<Int> = emptyList()
         var pendingError: AttemptFailure? = null
         var sawDone = false
+
+        val wrappedToolPrefixReader: ((() -> List<String>) -> Unit)? = onToolReplyPrefixReader?.let { callback ->
+            { rawReader ->
+                callback {
+                    MessageFormatRepairPolicy.stripLeadingThinkingFromMultipartParts(
+                        parts = rawReader(),
+                        protectedTags = protectedTags
+                    )
+                }
+            }
+        }
 
         streamingChatService.streamText(
             taskContext = AiTaskContext(AiTaskKind.FORMAT_REPAIR, AiTaskStage.REPAIR),
@@ -142,25 +164,34 @@ class MessageFormatRepairService(
             disableThinking = disableThinking,
             readTimeoutSeconds = FORMAT_REPAIR_READ_TIMEOUT_SECONDS,
             emitOrdinaryPreview = true,
-            onToolReplyPrefixReader = onToolReplyPrefixReader,
+            onToolReplyPrefixReader = wrappedToolPrefixReader,
         ).collect { event ->
             when (event) {
                 is StreamEvent.Delta -> {
                     accumulated.append(event.text)
+                    if (event.toolReplyPartLengths.isNotEmpty()) {
+                        lastRawPartLengths = event.toolReplyPartLengths
+                    }
+                    val rawNow = accumulated.toString()
                     val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
-                        accumulated = accumulated.toString(),
+                        accumulated = rawNow,
                         protectedTags = protectedTags,
                         finished = false
                     )
                     if (!split.holdingUncertainPrefix) {
                         val visibleNow = split.visibleText
+                        val adjustedPartLengths = MessageFormatRepairPolicy.adjustPartLengthsForStrippedPrefix(
+                            rawText = rawNow,
+                            partLengths = event.toolReplyPartLengths,
+                            strippedPrefixLength = split.visibleStartOffset
+                        )
                         if (visibleNow.length > emittedVisible.length && visibleNow.startsWith(emittedVisible)) {
                             val delta = visibleNow.substring(emittedVisible.length)
                             emittedVisible = visibleNow
-                            send(event.copy(text = delta))
+                            send(event.copy(text = delta, toolReplyPartLengths = adjustedPartLengths))
                         } else if (visibleNow.isNotEmpty() && emittedVisible.isEmpty()) {
                             emittedVisible = visibleNow
-                            send(event.copy(text = visibleNow))
+                            send(event.copy(text = visibleNow, toolReplyPartLengths = adjustedPartLengths))
                         }
                     }
                 }
@@ -178,27 +209,41 @@ class MessageFormatRepairService(
                         }
                     }
                 }
-                is StreamEvent.ReasoningDelta,
+                is StreamEvent.ReasoningDelta -> {
+                    if (event.text.isNotBlank()) sawReasoningDelta = true
+                    send(event)
+                }
                 is StreamEvent.Usage -> send(event)
                 StreamEvent.Done -> {
-                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(
-                        output = accumulated.toString(),
-                        protectedTags = protectedTags
+                    val rawNow = accumulated.toString()
+                    val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+                        accumulated = rawNow,
+                        protectedTags = protectedTags,
+                        finished = true
                     )
+                    val visibleBody = split.visibleText.trimStart('\r', '\n')
+                    val observedThinking = sawReasoningDelta || split.sawThinkingContent
+                    val canRetryWithoutThinking = !disableThinking && !hasThinkingDisabled(modelConfig) && observedThinking
                     if (visibleBody.isBlank()) {
                         pendingError = AttemptFailure(
                             event = StreamEvent.Error(
-                                message = "AI 仅返回思考内容，没有任务结果",
+                                message = if (observedThinking) "AI 仅返回思考内容，没有任务结果" else "格式修复模型返回空结果",
                                 failureKind = AiTaskFailureKind.EMPTY,
                             ),
-                            shouldRetryWithoutThinking = !disableThinking,
+                            shouldRetryWithoutThinking = canRetryWithoutThinking,
                         )
                     } else {
+                        val strippedOffset = rawNow.length - visibleBody.length
+                        val adjustedPartLengths = MessageFormatRepairPolicy.adjustPartLengthsForStrippedPrefix(
+                            rawText = rawNow,
+                            partLengths = lastRawPartLengths,
+                            strippedPrefixLength = strippedOffset
+                        )
                         if (visibleBody.length > emittedVisible.length && visibleBody.startsWith(emittedVisible)) {
-                            send(StreamEvent.Delta(visibleBody.substring(emittedVisible.length)))
+                            send(StreamEvent.Delta(visibleBody.substring(emittedVisible.length), adjustedPartLengths))
                             emittedVisible = visibleBody
                         } else if (emittedVisible.isEmpty()) {
-                            send(StreamEvent.Delta(visibleBody))
+                            send(StreamEvent.Delta(visibleBody, adjustedPartLengths))
                             emittedVisible = visibleBody
                         }
                         sawDone = true
@@ -206,11 +251,17 @@ class MessageFormatRepairService(
                     }
                 }
                 is StreamEvent.Error -> {
-                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(
-                        output = accumulated.toString(),
-                        protectedTags = protectedTags
+                    val rawNow = accumulated.toString()
+                    val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+                        accumulated = rawNow,
+                        protectedTags = protectedTags,
+                        finished = true
                     )
+                    val visibleBody = split.visibleText.trimStart('\r', '\n')
+                    val observedThinking = sawReasoningDelta || split.sawThinkingContent
                     val retryableThinkingEmpty = !disableThinking &&
+                        !hasThinkingDisabled(modelConfig) &&
+                        observedThinking &&
                         visibleBody.isBlank() &&
                         (event.failureKind == AiTaskFailureKind.EMPTY ||
                             event.failureKind == AiTaskFailureKind.TRUNCATED)

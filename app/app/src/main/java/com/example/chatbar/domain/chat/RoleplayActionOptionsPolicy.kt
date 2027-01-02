@@ -19,6 +19,9 @@ object RoleplayActionOptionsPolicy {
     private val lettered = Regex("^([A-Ta-t])[.、)）][ \\t]*(.+)$")
     private val relaxedLettered = Regex("^([A-Ta-t])[.、)）:：][ \\t]*(.+)$")
     private val xmlOptionsBlock = Regex("<(options|choices|w2g)\\b[^>]*>([\\s\\S]*?)</\\1>", RegexOption.IGNORE_CASE)
+    private val xmlOptionsOpenTag = Regex("<(options|choices|w2g)\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val xmlOptionsCloseTag = Regex("</(?:options|choices|w2g)\\s*>", RegexOption.IGNORE_CASE)
+    private val bulletOption = Regex("^[-*•·][ \\t]+(.+)$")
     private val markdownLink = Regex("!?\\[[^]]*]\\s*\\(|https?://", RegexOption.IGNORE_CASE)
 
     private data class FenceMarker(val run: String, val info: String) {
@@ -85,7 +88,13 @@ object RoleplayActionOptionsPolicy {
         if (format != null && validationError(format) != null) return emptyList()
         if (content.isBlank()) return emptyList()
         val containerLines = mutableSetOf<Int>()
-        val markdownFences = MarkdownCodeFences.findBlocks(content) { containerLines += it }
+        val indentedCodeRanges = mutableListOf<IntRange>()
+        val markdownFences = MarkdownCodeFences.blocks(
+            content = content,
+            onLazyQuoteLine = null,
+            onIndentedCodeLine = { indentedCodeRanges += it },
+            onContainerLine = { containerLines += it }
+        )
         val declaresFence = format != null && fenceMarker(format.opening.trim()) != null
         val fenced = if (format == null || declaresFence) {
             markdownFences.mapNotNull { fence ->
@@ -95,7 +104,7 @@ object RoleplayActionOptionsPolicy {
         if (declaresFence) return fenced
         val codeRanges = parseRoleplayTextSegments(content).filter {
             it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
-        }.map { it.start until it.endExclusive } + markdownFences.map { it.range }
+        }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
 
         val literal = format ?: defaultFormat
         val ranges = literalRanges(content, literal, codeRanges, containerLines)
@@ -122,6 +131,9 @@ object RoleplayActionOptionsPolicy {
         }
         val xmlBlocks = if (format == null && content.contains('<')) {
             xmlOptionsBlock.findAll(content).mapNotNull { match ->
+                val startLine = content.lastIndexOf('\n', match.range.first) + 1
+                val endLine = content.lastIndexOf('\n', match.range.last) + 1
+                if (startLine in containerLines || endLine in containerLines) return@mapNotNull null
                 if (codeRanges.any { it.overlaps(match.range) }) return@mapNotNull null
                 var bodyLines = match.groupValues[2].lineSequence().map(String::trim).filter(String::isNotBlank).toList()
                 if (bodyLines.firstOrNull()?.let(::heading) == true) bodyLines = bodyLines.drop(1)
@@ -307,8 +319,125 @@ object RoleplayActionOptionsPolicy {
         val lastLine = last.substringAfterLast('\n')
         if (!isCodeIndented(lastLine) && lastLine.trim() == closing) return content
         val candidate = "$last\n$closing"
-        val tail = blocks(candidate, format).lastOrNull() ?: return content
-        return if (tail.range.last == candidate.lastIndex) candidate else content
+        val tail = blocks(candidate, format).lastOrNull()
+        if (tail != null && tail.range.last == candidate.lastIndex) return candidate
+        if (format == null && last.contains('<')) {
+            val openMatch = xmlOptionsOpenTag.findAll(last).lastOrNull()
+            if (openMatch != null) {
+                val tag = openMatch.groupValues[1]
+                val xmlClosing = "</$tag>"
+                if (last.indexOf(xmlClosing, startIndex = openMatch.range.last + 1, ignoreCase = true) < 0) {
+                    val xmlCandidate = "$last\n$xmlClosing"
+                    val xmlTail = blocks(xmlCandidate, null).lastOrNull()
+                    if (xmlTail != null && xmlTail.range.last == xmlCandidate.lastIndex) return xmlCandidate
+                }
+            }
+        }
+        return content
+    }
+
+    /**
+     * Detects whether [content] contains explicit evidence of a malformed/unparsed action-options
+     * block (such as an options heading/opener/XML tag followed by >=2 option-like lines) outside
+     * code blocks. Used by format repair to distinguish repairing a broken menu from inventing a
+     * menu on a message that originally had none.
+     */
+    fun hasMalformedActionOptionsBlock(content: String, format: ActionOptionsFormat?): Boolean {
+        if (format != null && validationError(format) != null) return false
+        if (content.isBlank()) return false
+        if (blocksBeforeRepair(content, format).isNotEmpty()) return false
+        val containerLines = mutableSetOf<Int>()
+        val indentedCodeRanges = mutableListOf<IntRange>()
+        val markdownFences = MarkdownCodeFences.blocks(
+            content = content,
+            onLazyQuoteLine = null,
+            onIndentedCodeLine = { indentedCodeRanges += it },
+            onContainerLine = { containerLines += it }
+        )
+        // Check top-level fenced blocks that declare an action-options header with broken items.
+        for (fence in markdownFences) {
+            if (!fence.topLevel) continue
+            val range = if (content[fence.range.last] == '\r') fence.range.first until fence.range.last else fence.range
+            val lines = content.substring(range).lines()
+            if (lines.size < 4) continue
+            val opening = lines.first().trim()
+            val marker = fenceMarker(opening) ?: continue
+            val body = lines.subList(1, lines.lastIndex).filter(String::isNotBlank)
+            val hasOptionsHeader = if (format != null) {
+                opening == format.opening.trim() && (
+                    format.heading.isBlank() ||
+                        matchesDeclaredHeading(body.firstOrNull().orEmpty(), format.heading, allowTypo = true)
+                    )
+            } else {
+                marker.run.startsWith('`') && (
+                    fencedHeading(marker.info) || body.firstOrNull()?.let(::fencedHeading) == true
+                    )
+            }
+            if (hasOptionsHeader && body.count(::isOptionLikeLine) >= 2) return true
+        }
+
+        val codeRanges = parseRoleplayTextSegments(content).filter {
+            it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
+        }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
+
+        val rawLines = content.split('\n')
+        var offset = 0
+        var activeMarker = false
+        var optionLinesAfterMarker = 0
+        for (rawLine in rawLines) {
+            val lineStart = offset
+            val line = rawLine.removeSuffix("\r")
+            offset += rawLine.length + 1
+            if (codeRanges.any { lineStart in it } || isCodeIndented(line)) {
+                activeMarker = false
+                optionLinesAfterMarker = 0
+                continue
+            }
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val inContainer = lineStart in containerLines
+            val startsMarker = !inContainer && if (format != null) {
+                val matchesHeading = format.heading.isNotBlank() &&
+                    matchesDeclaredHeading(trimmed, format.heading, allowTypo = true)
+                val matchesOpening = trimmed == format.opening.trim() && !rule(trimmed)
+                matchesHeading || matchesOpening
+            } else {
+                val openXml = xmlOptionsOpenTag.find(trimmed)
+                val hasUnclosedXmlOnLine = openXml != null &&
+                    trimmed.indexOf("</${openXml.groupValues[1]}>", startIndex = openXml.range.last + 1, ignoreCase = true) < 0
+                heading(trimmed) || hasUnclosedXmlOnLine
+            }
+            if (startsMarker) {
+                activeMarker = true
+                optionLinesAfterMarker = 0
+                continue
+            }
+            if (activeMarker) {
+                if (isOptionLikeLine(trimmed)) {
+                    optionLinesAfterMarker++
+                    if (optionLinesAfterMarker >= 2) return true
+                } else if (optionLinesAfterMarker > 0 && (line.startsWith("  ") || line.startsWith("\t"))) {
+                    // Indented continuation of an option item.
+                } else if (!inContainer && (rule(trimmed) || xmlOptionsCloseTag.containsMatchIn(trimmed) ||
+                        (format != null && trimmed == format.closing.trim()))
+                ) {
+                    activeMarker = false
+                    optionLinesAfterMarker = 0
+                } else {
+                    activeMarker = false
+                    optionLinesAfterMarker = 0
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isOptionLikeLine(line: String): Boolean {
+        val cleaned = normalizeOptionLinePrefix(line)
+        return relaxedNumbered.matches(cleaned) ||
+            relaxedLettered.matches(cleaned) ||
+            circled.matches(cleaned) ||
+            bulletOption.matches(cleaned)
     }
 
     private fun literalRanges(

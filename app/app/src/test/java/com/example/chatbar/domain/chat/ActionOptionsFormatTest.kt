@@ -296,4 +296,35 @@ class ActionOptionsFormatTest {
             RoleplayActionOptionsPolicy.blocks(circled).single().options.map { it.text }
         )
     }
+
+    @Test
+    fun indentedMarkdownCodeChoicesExampleIsNotParsedOrStripped() {
+        val indentedExample = """
+            格式示例：
+
+                <choices>
+                A：甲
+                B：乙
+                </choices>
+        """.trimIndent()
+        assertTrue(RoleplayActionOptionsPolicy.blocks(indentedExample).isEmpty())
+        assertEquals(indentedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(indentedExample))
+        assertFalse(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(indentedExample, null))
+
+        // Blockquoted and list-nested XML examples must also stay literal.
+        val quotedExample = "> <choices>\n> A：甲\n> B：乙\n> </choices>"
+        assertTrue(RoleplayActionOptionsPolicy.blocks(quotedExample).isEmpty())
+        assertEquals(quotedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(quotedExample))
+
+        val listNestedExample = "- 格式示例\n\n  <choices>\n  A：甲\n  B：乙\n  </choices>"
+        assertTrue(RoleplayActionOptionsPolicy.blocks(listNestedExample).isEmpty())
+        assertEquals(listNestedExample, RoleplayActionOptionsPolicy.withoutExplicitOptions(listNestedExample))
+
+        // Prose or closed XML tag followed later by unrelated bullets must not trigger malformed menu recovery.
+        val proseThenList = "下一步：\n雨停后我们先检查了屋顶，随后整理物资清单。\n- 城南旧仓库\n- 港口清单"
+        assertFalse(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(proseThenList, null))
+
+        val closedXmlThenList = "说明：<options>暂无</options>\n- 条目一\n- 条目二"
+        assertFalse(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(closedXmlThenList, null))
+    }
 }

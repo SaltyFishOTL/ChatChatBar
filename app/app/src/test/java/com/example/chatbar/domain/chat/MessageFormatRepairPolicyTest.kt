@@ -61,10 +61,17 @@ class MessageFormatRepairPolicyTest {
 
     @Test
     fun preservesActionOptions_allowsTypographyOnlyAndRejectsMeaningOrOrderChanges() {
-        assertTrue(
+        assertFalse(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = emptyList(),
                 candidateActions = listOf(listOf("去图书馆", "回旅店"))
+            )
+        )
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = emptyList(),
+                candidateActions = listOf(listOf("去图书馆", "回旅店")),
+                allowMenuRecovery = true
             )
         )
         assertTrue(
@@ -368,6 +375,94 @@ class MessageFormatRepairPolicyTest {
             assertEquals(changed.displayContent, notice.targetContent)
             assertEquals(MessageAlternativeVersionPolicy.activeVersionId(changed), notice.versionId)
         }
+    }
+
+    @Test fun actionOptionComparisonPreservesArithmeticOperatorsAndRejectsInventedMenus() {
+        // Arithmetic `*` must not be stripped globally into a different amount.
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("支付2*100金币", "离开商店")),
+                candidateActions = listOf(listOf("支付2100金币", "离开商店"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("支付2*100*3金币", "离开商店")),
+                candidateActions = listOf(listOf("支付21003金币", "离开商店"))
+            )
+        )
+        // Paired Markdown emphasis and inline code remain allowed typographical differences.
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("支付2*100金币", "查看状态栏", "去图书馆")),
+                candidateActions = listOf(listOf("**支付2*100金币**", "查看`状态栏`", "*去图书馆*"))
+            )
+        )
+
+        // When the original message had no menu (allowMenuRecovery = false), invented menus are rejected.
+        val plainOriginal = "【林青】我们走吧。\n【旁白】雨越下越大。"
+        assertFalse(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(plainOriginal, null))
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = emptyList(),
+                candidateActions = listOf(listOf("冲进雨中", "回屋避雨")),
+                allowMenuRecovery = false
+            )
+        )
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = emptyList(),
+                candidateActions = emptyList(),
+                allowMenuRecovery = false
+            )
+        )
+
+        // Genuine malformed menu allows recovery.
+        val malformed = "剧情正文。\n---\n行动选项\n1. 打开大门\n3. 原地等待\n---"
+        assertTrue(RoleplayActionOptionsPolicy.blocksBeforeRepair(malformed, null).isEmpty())
+        assertTrue(RoleplayActionOptionsPolicy.hasMalformedActionOptionsBlock(malformed, null))
+        assertTrue(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = emptyList(),
+                candidateActions = listOf(listOf("打开大门", "原地等待")),
+                allowMenuRecovery = true
+            )
+        )
+
+        // Stop path with missing closing line: completing the trailing block enforces original option preservation.
+        val unclosedOriginal = "剧情正文。\n---\n行动选项\n1. 支付2*100金币\n2. 原地等待"
+        val repairInput = RoleplayActionOptionsPolicy.completeTrailingBlock(unclosedOriginal, null)
+        val originalActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, null)
+            .map { b -> b.options.map { it.text } }
+        assertEquals(listOf(listOf("支付2*100金币", "原地等待")), originalActions)
+        val alteredStopped = "剧情正文。\n---\n行动选项\n1. 支付2100金币\n2. 原地等待"
+        val alteredStoppedActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(
+            RoleplayActionOptionsPolicy.completeTrailingBlock(alteredStopped, null), null
+        ).map { b -> b.options.map { it.text } }
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = originalActions,
+                candidateActions = alteredStoppedActions,
+                allowMenuRecovery = false
+            )
+        )
+    }
+
+    @Test fun adjustPartLengthsForStrippedPrefixKeepsValidSeparators() {
+        val raw = "<think>分析</think>修复正文\n回显提示"
+        val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(raw, finished = true)
+        assertEquals("修复正文\n回显提示", split.visibleText)
+        val adjusted = MessageFormatRepairPolicy.adjustPartLengthsForStrippedPrefix(
+            rawText = raw,
+            partLengths = listOf("<think>分析</think>修复正文".length, "回显提示".length),
+            strippedPrefixLength = split.visibleStartOffset
+        )
+        assertEquals(listOf("修复正文".length, "回显提示".length), adjusted)
+
+        val strippedParts = MessageFormatRepairPolicy.stripLeadingThinkingFromMultipartParts(
+            listOf("<think>分析</think>", "修复正文", "回显提示")
+        )
+        assertEquals(listOf("修复正文", "回显提示"), strippedParts)
     }
 
     private fun message() = ChatMessage(
