@@ -2303,7 +2303,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         excludedMessageId: String?,
         transientUserMessage: ChatMessage?,
         scanContext: com.example.chatbar.domain.worldbook.WorldBookScanContext,
-        debugLogs: MutableList<String>
+        debugLogs: MutableList<String>,
+        stableSeed: Long? = null,
+        stableTimestampMillis: Long? = null
     ): Triple<String?, Map<String, String>, Map<String, com.example.chatbar.data.local.entity.TimedEffectState>> {
         val engine = ChatBarApp.instance.worldBookEngine
         val worldBooks = mutableListOf<com.example.chatbar.data.local.entity.WorldBook>()
@@ -2374,7 +2376,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                 .playerName
                 .takeIf { it.isNotBlank() }
             val playerName = session.playerName?.takeIf { it.isNotBlank() } ?: globalPlayerName
-            engine.buildWorldBookPrompt(allEntries, card.effectiveBotName, playerName)
+            engine.buildWorldBookPrompt(
+                activated = allEntries,
+                characterName = card.effectiveBotName,
+                playerName = playerName,
+                stableSeed = stableSeed,
+                stableTimestampMillis = stableTimestampMillis
+            )
         }
 
         // Compute new timed states from activated entries
@@ -2653,7 +2661,11 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
 
         fun updateRepairPreview(cleanedPrefix: String) {
             _messageFormatRepairState.value = initialPreview.copy(
-                previewContent = MessageFormatRepairPolicy.progressiveOverlay(originalContent, cleanedPrefix)
+                previewContent = MessageFormatRepairPolicy.progressiveOverlay(
+                    original = originalContent,
+                    repairedPrefix = cleanedPrefix,
+                    protectedTags = repairRequest.protectedThinkingTags
+                )
             )
         }
 
@@ -2703,17 +2715,22 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                             val cleaned = repairEcho.completedBody(
                                 bufferedBody ?: ordinaryPreview ?: repairedPrefix, interrupted = true, partLengths = partLengths,
                             )
-                            val mixedContent = MessageFormatRepairPolicy.progressiveOverlay(originalContent, cleaned)
+                            val mixedContent = MessageFormatRepairPolicy.progressiveOverlay(
+                                original = originalContent,
+                                repairedPrefix = cleaned,
+                                protectedTags = repairRequest.protectedThinkingTags
+                            )
                             val safeContent = mixedContent.takeIf {
                                 MessageFormatRepairPolicy.preservesActionOptions(actionItems(originalContent), actionItems(it))
                             } ?: originalContent
                             result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
                         } else {
                             val repaired = MessageFormatRepairPolicy.stripModelThinkingBlocks(
-                                repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths)
+                                output = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths),
+                                protectedTags = repairRequest.protectedThinkingTags
                             )
                             check(sawDone && repaired.isNotBlank()) { "格式修复模型返回空结果" }
-                            val candidate = if (MessageFormatRepairPolicy.isUnchangedResult(repaired)) repairInput
+                            val candidate = if (MessageFormatRepairPolicy.isUnchangedResult(repaired, repairRequest.protectedThinkingTags)) repairInput
                                 else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
                             check(
                                 candidate == repairInput ||
@@ -3800,7 +3817,9 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             scanContext = com.example.chatbar.domain.worldbook.WorldBookScanContext.fromCard(
                 charCard, activePlayerSetting, activePlayerNameOrNull
             ),
-            debugLogs = ragDebugLogs
+            debugLogs = ragDebugLogs,
+            stableSeed = environment.stablePromptSeed,
+            stableTimestampMillis = environment.stablePromptTimestamp
         )
         if (!outlineOnly && wbTimed != currentSession.timedWorldInfo) {
             _session.value = chatRepository.updateSessionWorldBookClock(
@@ -3958,7 +3977,7 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
             } else {
                 rawSourceText
             }
-            val renderedBody = environment.renderStableSessionText(sourceText)
+            val renderedBody = renderSessionText(sourceText)
             val hasSupportedImage = msg.images.isNotEmpty() &&
                 modelConfig.isMultimodal &&
                 msg.role == MessageRole.USER

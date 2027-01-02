@@ -27,7 +27,7 @@ Use chatbar-model-request-runtime for provider/request failures and chatbar-long
 - Let an unset format-repair model follow the default chat model.
 - Treat an explicitly selected missing model ID as invalid configuration; do not silently replace it.
 - Offer all configured auxiliary text models, including models hidden from the normal chat selector.
-- Preserve the selected repair model thinking/effort parameters; reasoning deltas never enter the replacement text.
+- Preserve the selected repair model thinking/effort parameters; reasoning deltas never enter the replacement text. Leading inline thinking tags (`<think>`, `<cot>`, `<draft>`, etc.) emitted by the model are buffered across split SSE fragments until disambiguated and stripped before emission, while preserving body code-fence examples and any tags already present in the original message or format card. When a thinking model returns reasoning-only empty or truncated output with no visible body, `MessageFormatRepairService` silently retries once with thinking disabled and no output-token limit. Action-option preservation normalizes only Markdown/whitespace/punctuation typography and rejects wording, negation, numeric, or order changes.
 - Send only applicable format rules and the full assistant message. Do not inherit ordinary chat context.
 - Treat an exact trimmed `[[CHATBAR_FORMAT_OK]]` response as unchanged and keep any possible streamed marker prefix out of the message preview.
 - Skip automatic repair when no format rule exists. Make manual unavailability visible.

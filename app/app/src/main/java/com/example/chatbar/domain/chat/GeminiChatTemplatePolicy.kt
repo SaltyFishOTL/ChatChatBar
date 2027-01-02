@@ -32,6 +32,17 @@ internal object GeminiChatTemplatePolicy {
         }
         result.add(first)
         val pendingSystems = mutableListOf<ChatApiMessage>()
+        fun flushPendingSystemsToUser() {
+            if (pendingSystems.isEmpty()) return
+            val combinedPrefix = pendingSystems.map { it.content }.reduce(::combine)
+            pendingSystems.clear()
+            val previous = result.last()
+            if (previous.role == "user") {
+                result[result.lastIndex] = previous.copy(content = combine(previous.content, combinedPrefix))
+            } else {
+                result.add(ChatApiMessage("user", combinedPrefix))
+            }
+        }
         for (index in firstUser + 1..lastUser) {
             val message = conversation[index]
             if (message.role == "system") {
@@ -45,6 +56,11 @@ internal object GeminiChatTemplatePolicy {
                 pendingSystems.clear()
                 message.copy(content = combine(combinedPrefix, message.content))
             } else {
+                if (message.role == "assistant" && pendingSystems.isNotEmpty()) {
+                    // Preserve chronological order when system blocks sit between two assistant turns
+                    // (e.g. CCB contract confirmation -> START/character settings -> context approval).
+                    flushPendingSystemsToUser()
+                }
                 message
             }
             val previous = result.last()

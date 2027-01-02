@@ -516,4 +516,43 @@ class StreamingChatServiceThinkingTest {
         assertFalse(body.containsKey("thinking_budget"))
         assertEquals("0.8", body.getValue("temperature").jsonPrimitive.content)
     }
+
+    @Test
+    fun `session thinkingOverride handles none high and unset across field and customParams`() {
+        val service = StreamingChatService()
+        val messages = listOf(ChatApiMessage.text("user", "hello"))
+        fun bodyFor(model: ModelConfig, override: String?): kotlinx.serialization.json.JsonObject {
+            val resolved = resolveSessionThinkingOverride(model, override)
+            return Json.parseToJsonElement(
+                service.buildRequestBody(
+                    messages = messages,
+                    modelConfig = model,
+                    stream = true,
+                    enableThinkingOverride = resolved.enableThinkingOverride,
+                    reasoningEffortOverride = resolved.reasoningEffortOverride,
+                    disableThinking = resolved.disableThinking
+                )
+            ).jsonObject
+        }
+
+        val fieldNone = dynamicModel().copy(reasoningEffort = "none")
+        assertEquals("none", bodyFor(fieldNone, null)["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("medium", bodyFor(fieldNone, "on")["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("none", bodyFor(fieldNone, "off")["reasoning_effort"]?.jsonPrimitive?.content)
+
+        val customNone = dynamicModel().copy(customParams = mapOf("reasoning_effort" to ParamValue.StringValue("none")))
+        assertEquals("none", bodyFor(customNone, null)["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("medium", bodyFor(customNone, "on")["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("none", bodyFor(customNone, "off")["reasoning_effort"]?.jsonPrimitive?.content)
+
+        val fieldHigh = dynamicModel().copy(reasoningEffort = "high")
+        assertEquals("high", bodyFor(fieldHigh, null)["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("high", bodyFor(fieldHigh, "on")["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("none", bodyFor(fieldHigh, "off")["reasoning_effort"]?.jsonPrimitive?.content)
+
+        val customHigh = dynamicModel().copy(customParams = mapOf("reasoning_effort" to ParamValue.StringValue("high")))
+        assertEquals("high", bodyFor(customHigh, null)["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("high", bodyFor(customHigh, "on")["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("none", bodyFor(customHigh, "off")["reasoning_effort"]?.jsonPrimitive?.content)
+    }
 }

@@ -180,6 +180,7 @@ class StreamingChatService(
     private val experimentalApiModeEnabled: () -> Boolean = { false },
     private val allowCleartextHttp: () -> Boolean = { false }
 ) {
+    internal var chatInactivityTimeoutMillis: Long = TimeUnit.SECONDS.toMillis(READ_TIMEOUT)
 
     companion object {
         private const val CONNECT_TIMEOUT = 30L
@@ -241,23 +242,16 @@ class StreamingChatService(
         val experimentalApiMode = experimentalApiModeEnabled()
         var currentIncludeStreamUsage = true
         var omitThinkingOverride = false
-        val overrideDisableThinking = thinkingOverride == "off"
-        val overrideEnableThinking = if (thinkingOverride == "on" && ThinkingRequestPolicy.usesLegacyControls(modelConfig)) true else null
-        val overrideReasoningEffort = if (
-            thinkingOverride == "on" &&
-                !ThinkingRequestPolicy.usesLegacyControls(modelConfig) &&
-                modelConfig.reasoningEffort.isNullOrBlank() &&
-                PARAM_REASONING_EFFORT !in modelConfig.customParams
-        ) "medium" else null
+        val sessionThinking = resolveSessionThinkingOverride(modelConfig, thinkingOverride)
 
         fun buildCurrentBody(): String = buildRequestBody(
             messages = messages,
             modelConfig = modelConfig,
             stream = true,
             maxTokens = maxTokens,
-            enableThinkingOverride = overrideEnableThinking,
-            reasoningEffortOverride = overrideReasoningEffort,
-            disableThinking = overrideDisableThinking,
+            enableThinkingOverride = sessionThinking.enableThinkingOverride,
+            reasoningEffortOverride = sessionThinking.reasoningEffortOverride,
+            disableThinking = sessionThinking.disableThinking,
             omitThinkingOverride = omitThinkingOverride,
             promptCacheKey = promptCacheKey.takeIf { supportsOpenAiCacheInstrumentation },
             includeStreamUsage = currentIncludeStreamUsage,
@@ -301,11 +295,21 @@ class StreamingChatService(
                 var finishReasonCompletionJob: Job? = null
                 var inactivityJob: Job? = null
                 val lastMeaningfulEvent = AtomicLong(System.nanoTime())
+                val emittedContent = StringBuilder()
+                val emittedReasoning = StringBuilder()
 
                 fun resumeAttempt() {
                     if (resumed.compareAndSet(false, true) && continuation.isActive) {
                         continuation.resume(Unit)
                     }
+                }
+
+                fun abandonAttemptForRetry(eventSource: EventSource) {
+                    terminalDelivered.set(true)
+                    inactivityJob?.cancel()
+                    finishReasonCompletionJob?.cancel()
+                    eventSource.cancel()
+                    resumeAttempt()
                 }
 
                 fun deliverTerminal(
@@ -381,7 +385,21 @@ class StreamingChatService(
                         }
 
                         try {
-                            val rawDelta = parseDelta(data)
+                            val parsedDelta = parseDelta(data)
+                            val effectiveRawContent = resolveStreamSnapshotIncrement(
+                                emittedSoFar = emittedContent.toString(),
+                                incoming = parsedDelta.content,
+                                isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                            )
+                            val effectiveReasoning = resolveStreamSnapshotIncrement(
+                                emittedSoFar = emittedReasoning.toString(),
+                                incoming = parsedDelta.reasoningContent,
+                                isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                            )
+                            val rawDelta = parsedDelta.copy(
+                                content = effectiveRawContent,
+                                reasoningContent = effectiveReasoning
+                            )
                             if (!rawDelta.content.isNullOrEmpty() || !rawDelta.reasoningContent.isNullOrEmpty() ||
                                 !rawDelta.toolCalls.isNullOrEmpty() || rawDelta.finishReason != null
                             ) {
@@ -418,9 +436,11 @@ class StreamingChatService(
                             )
 
                             if (delta.reasoningContent != null) {
+                                emittedReasoning.append(delta.reasoningContent)
                                 trySend(StreamEvent.ReasoningDelta(delta.reasoningContent))
                             }
                             if (delta.content != null) {
+                                emittedContent.append(delta.content)
                                 trySend(StreamEvent.Delta(delta.content))
                             }
                             parsePromptCacheUsage(data)?.let { usage ->
@@ -485,14 +505,31 @@ class StreamingChatService(
 
                         // 兼容部分中转站忽略 stream=true 直接返回 HTTP 200 非流式 JSON 补全
                         if (response?.isSuccessful == true && !response.isEventStream() && body != null) {
-                            val fallback = tryParseNonStreamFallback(body, experimentalApiMode)
+                            val fallback = try {
+                                tryParseNonStreamFallback(body, experimentalApiMode && !storyOutlineRequest)
+                            } catch (error: Exception) {
+                                nonStreamFallbackApplied.set(true)
+                                replyCompletion.updateAndGet { it.copy(transportFailed = true) }
+                                deliverTerminal(
+                                    eventSource,
+                                    if (captureProviderText) {
+                                        StreamEvent.Error(error.message ?: "实验模式工具回复解析失败", cause = error)
+                                    } else {
+                                        StreamEvent.Error("实验模式工具回复解析失败", AiTaskFailureKind.FORMAT)
+                                    },
+                                    completed = false
+                                )
+                                return
+                            }
                             if (fallback != null) {
                                 nonStreamFallbackApplied.set(true)
                                 receivedAnyOutput.set(true)
                                 replyCompletion.updateAndGet { previous ->
                                     previous.copy(
                                         finishReason = fallback.finishReason ?: previous.finishReason,
-                                        refused = previous.refused || fallback.refused
+                                        refused = previous.refused || fallback.refused,
+                                        toolReplyCompleted = previous.toolReplyCompleted || fallback.toolReplyCompleted,
+                                        toolReplyPartLengths = fallback.toolReplyPartLengths.ifEmpty { previous.toolReplyPartLengths }
                                     )
                                 }
                                 DebugLogManager.appendResponseChunk(
@@ -501,11 +538,14 @@ class StreamingChatService(
                                     deltaText = fallback.content,
                                     reasoningText = fallback.reasoningContent
                                 )
+                                if (experimentalApiMode && !storyOutlineRequest && !fallback.hasToolCalls && fallback.finishReason != "error") {
+                                    DebugLogManager.appendResponseChunk(mainLogId, "[实验模式] 模型返回普通文本，未调用 game_content")
+                                }
                                 fallback.reasoningContent?.takeIf(String::isNotEmpty)?.let {
                                     trySend(StreamEvent.ReasoningDelta(it))
                                 }
                                 fallback.content?.takeIf(String::isNotEmpty)?.let {
-                                    trySend(StreamEvent.Delta(it))
+                                    trySend(StreamEvent.Delta(it, fallback.toolReplyPartLengths))
                                 }
                                 fallback.usage?.let { usage ->
                                     DebugLogManager.recordPromptCacheUsage(mainLogId, usage)
@@ -540,7 +580,7 @@ class StreamingChatService(
                                 mainLogId,
                                 "[RETRY #$retryCount] 服务端不支持 stream_options.include_usage，自动降级后重试..."
                             )
-                            resumeAttempt()
+                            abandonAttemptForRetry(eventSource)
                             return
                         }
 
@@ -558,7 +598,7 @@ class StreamingChatService(
                                 mainLogId,
                                 "[RETRY #$retryCount] 服务端不识别思考覆盖参数，剥离后重试..."
                             )
-                            resumeAttempt()
+                            abandonAttemptForRetry(eventSource)
                             return
                         }
 
@@ -574,7 +614,7 @@ class StreamingChatService(
                                 mainLogId,
                                 "[RETRY #$retryCount] 零输出阶段遇到瞬时异常 ($reason)，${retryDelayMillis}ms 后重试..."
                             )
-                            resumeAttempt()
+                            abandonAttemptForRetry(eventSource)
                             return
                         }
 
@@ -609,16 +649,18 @@ class StreamingChatService(
                     .newEventSource(request, listener)
 
                 // 心跳注释或空 data 行不应无限续命，避免中转站挂起导致对话永远卡在生成中
+                val pollIntervalMillis = minOf(500L, (chatInactivityTimeoutMillis / 4L).coerceAtLeast(25L))
                 inactivityJob = launch {
                     while (!terminalDelivered.get()) {
-                        delay(500)
+                        delay(pollIntervalMillis)
                         if (!terminalDelivered.get() &&
-                            System.nanoTime() - lastMeaningfulEvent.get() >= TimeUnit.SECONDS.toNanos(READ_TIMEOUT)
+                            System.nanoTime() - lastMeaningfulEvent.get() >= TimeUnit.MILLISECONDS.toNanos(chatInactivityTimeoutMillis)
                         ) {
+                            val timeoutSeconds = TimeUnit.MILLISECONDS.toSeconds(chatInactivityTimeoutMillis).coerceAtLeast(1L)
                             deliverTerminal(
                                 eventSource,
                                 StreamEvent.Error(
-                                    "AI 已 ${READ_TIMEOUT} 秒未返回正文或思考内容，请重试或切换模型",
+                                    "AI 已 ${timeoutSeconds} 秒未返回正文或思考内容，请重试或切换模型",
                                     AiTaskFailureKind.REQUEST
                                 ),
                                 completed = false
@@ -728,6 +770,7 @@ class StreamingChatService(
         progress?.start(logId, context, modelConfig.displayName.ifBlank { modelConfig.modelName })
         val closed = AtomicBoolean(false)
         val text = StringBuilder()
+        val emittedReasoning = StringBuilder()
         var finishReason: String? = null
         var refused = false
         var explicitRefusal = false
@@ -831,7 +874,21 @@ class StreamingChatService(
                         return
                     }
                     val delta = try {
-                        val rawDelta = parseDelta(data)
+                        val parsedDelta = parseDelta(data)
+                        val effectiveContent = resolveStreamSnapshotIncrement(
+                            emittedSoFar = text.toString(),
+                            incoming = parsedDelta.content,
+                            isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                        )
+                        val effectiveReasoning = resolveStreamSnapshotIncrement(
+                            emittedSoFar = emittedReasoning.toString(),
+                            incoming = parsedDelta.reasoningContent,
+                            isFullMessageSnapshot = parsedDelta.isFullMessageSnapshot
+                        )
+                        val rawDelta = parsedDelta.copy(
+                            content = effectiveContent,
+                            reasoningContent = effectiveReasoning
+                        )
                         if (!rawDelta.content.isNullOrBlank()) lastMeaningfulEvent = System.nanoTime()
                         if (toolDecoder == null) rawDelta else {
                             val decodedContent = toolDecoder.append(rawDelta.content, rawDelta.toolCalls)
@@ -870,6 +927,7 @@ class StreamingChatService(
                     }
                     delta.reasoningContent?.takeIf(String::isNotBlank)?.let {
                         receivedReasoning = true
+                        emittedReasoning.append(it)
                         trySend(StreamEvent.ReasoningDelta(it))
                     }
                     delta.content?.takeIf(String::isNotEmpty)?.let {
@@ -902,7 +960,15 @@ class StreamingChatService(
                         runCatching { response?.body?.string() }.getOrNull()
                     } else null
                     if (response?.isSuccessful == true && !response.isEventStream() && body != null) {
-                        val fallback = tryParseNonStreamFallback(body, experimentalApiMode)
+                        val fallback = try {
+                            tryParseNonStreamFallback(body, experimentalApiMode)
+                        } catch (error: Exception) {
+                            fail(
+                                eventSource,
+                                if (captureProviderText) error else IllegalArgumentException("实验模式工具回复解析失败")
+                            )
+                            return
+                        }
                         if (fallback != null) {
                             nonStreamFallbackApplied = true
                             finishReason = fallback.finishReason ?: finishReason
@@ -910,6 +976,9 @@ class StreamingChatService(
                             explicitRefusal = explicitRefusal || fallback.explicitRefusal
                             progress?.append(logId, fallback.reasoningContent, fallback.content)
                             DebugLogManager.appendResponseChunk(logId, body, fallback.content, fallback.reasoningContent)
+                            if (experimentalApiMode && !fallback.hasToolCalls && fallback.finishReason != "error") {
+                                DebugLogManager.appendResponseChunk(logId, "[实验模式] 模型返回普通文本，未调用 game_content")
+                            }
                             DebugLogManager.recordCompletion(logId, finishReason.forModelLog(captureProviderText), refused)
                             fallback.usage?.let {
                                 DebugLogManager.recordPromptCacheUsage(logId, it)
@@ -917,11 +986,12 @@ class StreamingChatService(
                             }
                             fallback.reasoningContent?.takeIf(String::isNotBlank)?.let {
                                 receivedReasoning = true
+                                emittedReasoning.append(it)
                                 trySend(StreamEvent.ReasoningDelta(it))
                             }
                             fallback.content?.takeIf(String::isNotEmpty)?.let {
                                 text.append(it)
-                                trySend(StreamEvent.Delta(it))
+                                trySend(StreamEvent.Delta(it, fallback.toolReplyPartLengths))
                             }
                             complete(eventSource)
                             return
@@ -1273,7 +1343,8 @@ class StreamingChatService(
         val reasoningContent: String?,
         val finishReason: String? = null,
         val explicitRefusal: Boolean = false,
-        val toolCalls: JsonArray? = null
+        val toolCalls: JsonArray? = null,
+        val isFullMessageSnapshot: Boolean = false
     ) {
         val refused: Boolean get() = explicitRefusal || finishReason == "content_filter"
     }
@@ -1283,37 +1354,48 @@ class StreamingChatService(
         val reasoningContent: String?,
         val finishReason: String?,
         val explicitRefusal: Boolean,
-        val usage: PromptCacheUsage?
+        val usage: PromptCacheUsage?,
+        val toolReplyCompleted: Boolean = false,
+        val toolReplyPartLengths: List<Int> = emptyList(),
+        val hasToolCalls: Boolean = false
     ) {
         val refused: Boolean get() = explicitRefusal || finishReason == "content_filter"
     }
 
     /** 兼容部分中转站在 stream=true 时仍返回 HTTP 200 非流式补全 JSON 的情况；若为错误体或无法解析则返回 null。 */
-    private fun tryParseNonStreamFallback(body: String, experimentalApiMode: Boolean): NonStreamFallbackResult? = runCatching {
-        val obj = json.decodeFromString<JsonObject>(body)
-        if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) return@runCatching null
-        val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@runCatching null
+    private fun tryParseNonStreamFallback(body: String, experimentalApiMode: Boolean): NonStreamFallbackResult? {
+        val obj = runCatching { json.decodeFromString<JsonObject>(body) }.getOrNull() ?: return null
+        if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) return null
+        val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
         val message = choice["message"] as? JsonObject
         val finishReason = (choice["finish_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
         val explicitRefusal = hasExplicitRefusalSignal(message)
-        val decodedToolContent = if (experimentalApiMode && message != null) {
-            ExperimentalToolReplyDecoder.decodeMessage(message)
+        val refused = explicitRefusal || finishReason == "content_filter"
+        val decodedTool = if (experimentalApiMode && message != null) {
+            ExperimentalToolReplyDecoder.decodeMessageResult(
+                message = message,
+                validate = !refused && finishReason != "length" && finishReason != "error",
+                retainCompletePrefix = !refused && finishReason == "length"
+            )
         } else null
         val (partContent, embeddedReasoning) = extractContentParts(message?.get("content"))
-        val content = decodedToolContent
+        val content = decodedTool?.text
             ?: partContent
             ?: (choice["text"] as? JsonPrimitive)?.contentOrNull
             ?: (obj["output_text"] as? JsonPrimitive)?.contentOrNull
         val reasoning = joinNonBlank(extractReasoningFromObject(message), embeddedReasoning)
-        if (content == null && reasoning == null && finishReason == null && !explicitRefusal) return@runCatching null
-        NonStreamFallbackResult(
+        if (content == null && reasoning == null && finishReason == null && !explicitRefusal && decodedTool == null) return null
+        return NonStreamFallbackResult(
             content = content,
             reasoningContent = reasoning,
             finishReason = finishReason,
             explicitRefusal = explicitRefusal,
-            usage = parsePromptCacheUsage(body)
+            usage = parsePromptCacheUsage(body),
+            toolReplyCompleted = decodedTool?.toolReplyCompleted == true,
+            toolReplyPartLengths = decodedTool?.partLengths.orEmpty(),
+            hasToolCalls = decodedTool != null
         )
-    }.getOrNull()
+    }
 
     /** 从 SSE data 行解析增量文本和思维链；解析失败或遇到服务端错误体时抛出异常，由调用方转成显式错误。 */
     private fun parseDelta(data: String): DeltaResult {
@@ -1336,8 +1418,9 @@ class StreamingChatService(
             throw IllegalArgumentException("服务端返回错误: $errorText")
         }
         val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
-        val delta = (choice?.get("delta") as? JsonObject)?.takeIf { it.isNotEmpty() }
-            ?: choice?.get("message") as? JsonObject
+        val rawDeltaObj = choice?.get("delta") as? JsonObject
+        val useMessageFallback = rawDeltaObj == null || rawDeltaObj.isEmpty()
+        val delta = if (!useMessageFallback) rawDeltaObj else choice?.get("message") as? JsonObject
         val (content, embeddedReasoning) = extractContentParts(delta?.get("content"))
         val reasoning = joinNonBlank(extractReasoningFromObject(delta), embeddedReasoning)
         val finishReason = (choice?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
@@ -1352,7 +1435,14 @@ class StreamingChatService(
                     })
                 }
             }
-        return DeltaResult(content, reasoning, finishReason, explicitRefusal, toolCalls)
+        return DeltaResult(
+            content = content,
+            reasoningContent = reasoning,
+            finishReason = finishReason,
+            explicitRefusal = explicitRefusal,
+            toolCalls = toolCalls,
+            isFullMessageSnapshot = useMessageFallback && delta != null
+        )
     }
 
     private fun hasExplicitRefusalSignal(container: JsonObject?): Boolean {
@@ -1586,6 +1676,47 @@ private fun isRetryablePreOutputFailure(response: Response?, body: String?, caus
     if (cause is javax.net.ssl.SSLException) return false
     if (cause.message?.contains("明文 HTTP 模型 API 已禁用") == true) return false
     return true
+}
+
+internal data class SessionThinkingOverride(
+    val enableThinkingOverride: Boolean? = null,
+    val reasoningEffortOverride: String? = null,
+    val disableThinking: Boolean = false
+)
+
+internal fun resolveSessionThinkingOverride(
+    modelConfig: ModelConfig,
+    thinkingOverride: String?
+): SessionThinkingOverride = when (thinkingOverride) {
+    "off" -> SessionThinkingOverride(disableThinking = true)
+    "on" -> {
+        if (ThinkingRequestPolicy.usesLegacyControls(modelConfig)) {
+            SessionThinkingOverride(enableThinkingOverride = true)
+        } else {
+            val configuredEffort = modelConfig.reasoningEffort?.trim()?.takeIf(String::isNotEmpty)
+                ?: (modelConfig.customParams[PARAM_REASONING_EFFORT] as? ParamValue.StringValue)
+                    ?.value?.trim()?.takeIf(String::isNotEmpty)
+            val isExplicitlyOff = configuredEffort?.lowercase() in setOf("none", "off", "disabled")
+            SessionThinkingOverride(
+                reasoningEffortOverride = if (configuredEffort == null || isExplicitlyOff) "medium" else null
+            )
+        }
+    }
+    else -> SessionThinkingOverride()
+}
+
+internal fun resolveStreamSnapshotIncrement(
+    emittedSoFar: String,
+    incoming: String?,
+    isFullMessageSnapshot: Boolean
+): String? {
+    if (incoming.isNullOrEmpty()) return null
+    if (!isFullMessageSnapshot || emittedSoFar.isEmpty()) return incoming
+    if (incoming == emittedSoFar) return null
+    if (incoming.startsWith(emittedSoFar)) {
+        return incoming.substring(emittedSoFar.length).takeIf(String::isNotEmpty)
+    }
+    return incoming
 }
 
 private val OUTPUT_TOKEN_PARAMETER_KEYS = setOf(

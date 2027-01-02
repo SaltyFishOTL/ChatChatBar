@@ -15,6 +15,7 @@ object PlaceholderRenderer {
         text: String,
         playerName: String?,
         botName: String,
+        expandMacros: Boolean = false,
         stableSeed: Long? = null,
         nowMillis: Long = System.currentTimeMillis()
     ): String {
@@ -24,17 +25,22 @@ object PlaceholderRenderer {
         } else {
             normalized
         }
-        return MacroExpansionPolicy.expand(
-            text = replaced,
-            nowMillis = nowMillis,
-            stableSeed = stableSeed
-        )
+        return if (expandMacros) {
+            MacroExpansionPolicy.expand(
+                text = replaced,
+                nowMillis = nowMillis,
+                stableSeed = stableSeed
+            )
+        } else {
+            replaced
+        }
     }
 
     /**
-     * Cache-safe rendering for stable prompt prefixes (System Prompt, character card,
-     * World Book, historical turns). Uses a deterministic session-scoped seed and timestamp
-     * so `{{random::...}}` / `{{roll:...}}` / `{{time}}` stay identical across turns.
+     * Cache-safe template rendering for stable prompt prefixes (System Prompt, character card,
+     * format card, World Book). Uses a deterministic session-scoped seed and timestamp so
+     * `{{random::...}}` / `{{roll:...}}` / `{{time}}` stay identical across turns without
+     * mutating persisted chat messages or RAG projections.
      */
     fun renderStable(
         text: String,
@@ -46,6 +52,7 @@ object PlaceholderRenderer {
         text = text,
         playerName = playerName,
         botName = botName,
+        expandMacros = true,
         stableSeed = stableSeed,
         nowMillis = stableTimestampMillis
     )

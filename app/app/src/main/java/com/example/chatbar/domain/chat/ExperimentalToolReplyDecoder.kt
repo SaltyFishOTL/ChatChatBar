@@ -94,7 +94,17 @@ internal class ExperimentalToolReplyDecoder {
     }
 
     companion object {
-        fun decodeMessage(message: JsonObject): String? {
+        data class DecodedMessage(
+            val text: String,
+            val toolReplyCompleted: Boolean,
+            val partLengths: List<Int> = emptyList(),
+        )
+
+        fun decodeMessageResult(
+            message: JsonObject,
+            validate: Boolean = true,
+            retainCompletePrefix: Boolean = false,
+        ): DecodedMessage? {
             val toolCalls = message["tool_calls"] as? JsonArray
                 ?: (message["function_call"] as? JsonObject)?.let { function ->
                     JsonArray(listOf(JsonObject(mapOf("function" to function))))
@@ -102,8 +112,15 @@ internal class ExperimentalToolReplyDecoder {
             if (toolCalls.isEmpty()) return null
             val decoder = ExperimentalToolReplyDecoder()
             val prefix = decoder.append(null, toolCalls).orEmpty()
-            return prefix + decoder.finish().remainingText
+            val completion = decoder.finish(validate = validate, retainCompletePrefix = retainCompletePrefix)
+            return DecodedMessage(
+                text = prefix + completion.remainingText,
+                toolReplyCompleted = completion.toolReplyCompleted,
+                partLengths = completion.partLengths,
+            )
         }
+
+        fun decodeMessage(message: JsonObject): String? = decodeMessageResult(message)?.text
 
         private fun decodeArguments(arguments: String): String {
             val value = try {

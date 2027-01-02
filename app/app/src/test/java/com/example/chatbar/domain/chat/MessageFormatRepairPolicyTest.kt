@@ -33,16 +33,34 @@ class MessageFormatRepairPolicyTest {
     fun thinkingTags_areStrippedInOverlayAndUnchangedCheck() {
         val marker = PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
 
+        assertEquals("原文", MessageFormatRepairPolicy.progressiveOverlay("原文", "<thi"))
         assertEquals("原文", MessageFormatRepairPolicy.progressiveOverlay("原文", "<think>正在检查格式..."))
         assertEquals("修文", MessageFormatRepairPolicy.progressiveOverlay("原文", "<think>检查完</think>\n修"))
         assertTrue(MessageFormatRepairPolicy.isUnchangedResult("<think>格式正确</think>\n$marker"))
         assertTrue(MessageFormatRepairPolicy.isUnchangedResult("<thought>ok</thought>$marker"))
         assertEquals("修复正文", MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>推理</think>\n修复正文"))
         assertEquals("", MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>只有思考没有正文</think>"))
+
+        // Body code-fenced <think> and format-card/original-owned <draft> tags must be preserved.
+        val fencedBody = "正文\n```xml\n<think>示例</think>\n```"
+        assertEquals(fencedBody, MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>内部推理</think>\n$fencedBody"))
+        assertEquals(fencedBody, MessageFormatRepairPolicy.progressiveOverlay("旧文", "<think>内部推理</think>\n$fencedBody"))
+
+        val draftOriginal = "<draft>原本保留的草稿</draft>\n正文"
+        val protectedTags = MessageFormatRepairPolicy.protectedThinkingTags(draftOriginal, "请保留 <draft>...</draft> 区块")
+        assertTrue("draft" in protectedTags)
+        assertEquals(
+            draftOriginal,
+            MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>模型额外思考</think>\n$draftOriginal", protectedTags)
+        )
+        assertEquals(
+            draftOriginal,
+            MessageFormatRepairPolicy.progressiveOverlay(draftOriginal, "<think>模型额外思考</think>\n$draftOriginal", protectedTags)
+        )
     }
 
     @Test
-    fun preservesActionOptions_allowsBrokenBlockRepairAndFormattingFixes() {
+    fun preservesActionOptions_allowsTypographyOnlyAndRejectsMeaningOrOrderChanges() {
         assertTrue(
             MessageFormatRepairPolicy.preservesActionOptions(
                 originalActions = emptyList(),
@@ -55,10 +73,23 @@ class MessageFormatRepairPolicyTest {
                 candidateActions = listOf(listOf("去图书馆查资料", "回旅店休息"))
             )
         )
-        assertTrue(
+        // Negation, numeric/amount changes, and swapped order must be rejected.
+        assertFalse(
             MessageFormatRepairPolicy.preservesActionOptions(
-                originalActions = listOf(listOf("去图书馆查资料", "回旅店休息")),
-                candidateActions = listOf(listOf("去图书馆查找资料", "回旅店休息"))
+                originalActions = listOf(listOf("打开大门", "回旅店")),
+                candidateActions = listOf(listOf("不打开大门", "回旅店"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("支付100金币", "回旅店")),
+                candidateActions = listOf(listOf("支付900金币", "回旅店"))
+            )
+        )
+        assertFalse(
+            MessageFormatRepairPolicy.preservesActionOptions(
+                originalActions = listOf(listOf("打开大门", "检查门锁")),
+                candidateActions = listOf(listOf("检查门锁", "打开大门"))
             )
         )
         assertFalse(

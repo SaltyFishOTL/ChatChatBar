@@ -148,9 +148,11 @@ class ChatHistoryActionProjection private constructor(
                     ) last = index
                 } else if (message.role == MessageRole.ASSISTANT) {
                     val format = message.displayActionOptionsFormat
-                    if (format?.labels != ActionOptionLabels.LETTERS) continue
+                    if (format != null && format.labels != ActionOptionLabels.LETTERS) continue
                     for (block in RoleplayActionOptionsPolicy.blocks(message.displayContent, format)) {
-                        block.options.mapNotNullTo(menuLabelsSeen) { it.label.singleOrNull() }
+                        block.options.mapNotNullTo(menuLabelsSeen) { option ->
+                            option.label.singleOrNull()?.takeIf { ch -> ch in 'A'..'T' || ch in 'a'..'t' }
+                        }
                     }
                 }
             }
@@ -182,7 +184,7 @@ class ChatHistoryActionProjection private constructor(
                 val afterConfirmation = index == confirmationLead
                 // A leading confirmation can introduce a bare menu letter, while B站 is still a name.
                 if (letter != 'A' && index != lead && !afterConfirmation) continue
-                if (afterConfirmation && letter == 'B' && text.getOrNull(index + 1) == '站') continue
+                if (letter == 'B' && text.getOrNull(index + 1) == '站') continue
                 if (index > 0) {
                     val previous = Character.codePointBefore(text, index)
                     if (previous == '_'.code || Character.isDigit(previous) ||

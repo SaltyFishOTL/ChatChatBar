@@ -20,6 +20,8 @@ class MessageFormatRepairService(
     ) {
         val formatCard = renderedFormatCard?.trim()?.takeIf(String::isNotEmpty)
         private val segmentedBubbleFormat = renderedSegmentedBubbleFormat?.trim()?.takeIf(String::isNotEmpty)
+        val protectedThinkingTags: Set<String> =
+            MessageFormatRepairPolicy.protectedThinkingTags(originalContent, formatCard)
         val systemPrompt = PromptTemplates.MESSAGE_FORMAT_REPAIR_SYSTEM_PROMPT.trim()
         val userPrompt = PromptTemplates.messageFormatRepairUserPrompt(formatCard, segmentedBubbleFormat, originalContent)
 
@@ -118,6 +120,7 @@ class MessageFormatRepairService(
         disableThinking: Boolean,
         onToolReplyPrefixReader: ((() -> List<String>) -> Unit)?,
     ): AttemptFailure? {
+        val protectedTags = request.protectedThinkingTags
         val accumulated = StringBuilder()
         var emittedVisible = ""
         var pendingError: AttemptFailure? = null
@@ -144,30 +147,44 @@ class MessageFormatRepairService(
             when (event) {
                 is StreamEvent.Delta -> {
                     accumulated.append(event.text)
-                    val visibleNow = MessageFormatRepairPolicy.stripModelThinkingBlocks(accumulated.toString())
-                    if (visibleNow.length > emittedVisible.length && visibleNow.startsWith(emittedVisible)) {
-                        val delta = visibleNow.substring(emittedVisible.length)
-                        emittedVisible = visibleNow
-                        send(event.copy(text = delta))
-                    } else if (visibleNow != emittedVisible && visibleNow.isNotEmpty() && emittedVisible.isEmpty()) {
-                        emittedVisible = visibleNow
-                        send(event.copy(text = visibleNow))
+                    val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+                        accumulated = accumulated.toString(),
+                        protectedTags = protectedTags,
+                        finished = false
+                    )
+                    if (!split.holdingUncertainPrefix) {
+                        val visibleNow = split.visibleText
+                        if (visibleNow.length > emittedVisible.length && visibleNow.startsWith(emittedVisible)) {
+                            val delta = visibleNow.substring(emittedVisible.length)
+                            emittedVisible = visibleNow
+                            send(event.copy(text = delta))
+                        } else if (visibleNow.isNotEmpty() && emittedVisible.isEmpty()) {
+                            emittedVisible = visibleNow
+                            send(event.copy(text = visibleNow))
+                        }
                     }
                 }
                 is StreamEvent.ContentPreview -> {
                     if (event.text.isEmpty()) {
                         send(event)
                     } else {
-                        val visiblePreview = MessageFormatRepairPolicy.stripModelThinkingBlocks(event.text)
-                        if (visiblePreview.isNotEmpty()) {
-                            send(event.copy(text = visiblePreview))
+                        val split = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+                            accumulated = event.text,
+                            protectedTags = protectedTags,
+                            finished = false
+                        )
+                        if (!split.holdingUncertainPrefix && split.visibleText.isNotEmpty()) {
+                            send(event.copy(text = split.visibleText))
                         }
                     }
                 }
                 is StreamEvent.ReasoningDelta,
                 is StreamEvent.Usage -> send(event)
                 StreamEvent.Done -> {
-                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(accumulated.toString())
+                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(
+                        output = accumulated.toString(),
+                        protectedTags = protectedTags
+                    )
                     if (visibleBody.isBlank()) {
                         pendingError = AttemptFailure(
                             event = StreamEvent.Error(
@@ -180,13 +197,19 @@ class MessageFormatRepairService(
                         if (visibleBody.length > emittedVisible.length && visibleBody.startsWith(emittedVisible)) {
                             send(StreamEvent.Delta(visibleBody.substring(emittedVisible.length)))
                             emittedVisible = visibleBody
+                        } else if (emittedVisible.isEmpty()) {
+                            send(StreamEvent.Delta(visibleBody))
+                            emittedVisible = visibleBody
                         }
                         sawDone = true
                         send(StreamEvent.Done)
                     }
                 }
                 is StreamEvent.Error -> {
-                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(accumulated.toString())
+                    val visibleBody = MessageFormatRepairPolicy.stripModelThinkingBlocks(
+                        output = accumulated.toString(),
+                        protectedTags = protectedTags
+                    )
                     val retryableThinkingEmpty = !disableThinking &&
                         visibleBody.isBlank() &&
                         (event.failureKind == AiTaskFailureKind.EMPTY ||

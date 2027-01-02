@@ -140,6 +140,85 @@ class MessageFormatRepairServiceTest {
         }
     }
 
+    @Test
+    fun `split leading think tag fragments match whole input and never overwrite on mid-stream stop`() = runBlocking {
+        val splitResponse = sseBody(
+            """{"choices":[{"delta":{"content":"<thi"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"content":"nk>分析</think>"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"content":"修复后的正文"},"finish_reason":"stop"}]}"""
+        )
+        val wholeResponse = sseBody(
+            """{"choices":[{"delta":{"content":"<think>分析</think>修复后的正文"},"finish_reason":"stop"}]}"""
+        )
+        val model = ModelConfig(
+            id = "m-split",
+            displayName = "SplitModel",
+            baseUrl = "http://127.0.0.1/v1",
+            apiKey = "test-key",
+            modelName = "thinking-model",
+            createdAt = 0
+        )
+        withMockSseServer(listOf(splitResponse, wholeResponse)) { baseUrl, _ ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val splitEvents = service.streamRepair("原始消息", "格式规则", null, model.copy(baseUrl = baseUrl)).toList()
+            val wholeEvents = service.streamRepair("原始消息", "格式规则", null, model.copy(baseUrl = baseUrl)).toList()
+            val splitText = splitEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text }
+            val wholeText = wholeEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text }
+            assertEquals("修复后的正文", splitText)
+            assertEquals(wholeText, splitText)
+            assertTrue(splitEvents.any { it === StreamEvent.Done })
+        }
+
+        // Stopping after only "<thi" arrived (before [DONE]) must produce no emitted delta and keep original message unchanged.
+        val partialOnly = "data: " + """{"choices":[{"delta":{"content":"<thi"},"finish_reason":null}]}""" + "\n\n"
+        withMockSseServer(listOf(partialOnly)) { baseUrl, _ ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val partialDeltas = mutableListOf<String>()
+            service.streamRepair("原始消息", "格式规则", null, model.copy(baseUrl = baseUrl)).collect { event ->
+                if (event is StreamEvent.Delta) partialDeltas += event.text
+            }
+            val emittedBeforeStop = partialDeltas.joinToString("")
+            assertEquals("", emittedBeforeStop)
+            val originalMessage = com.example.chatbar.data.local.entity.ChatMessage.create(
+                sessionId = "s",
+                role = com.example.chatbar.data.local.entity.MessageRole.ASSISTANT,
+                content = "原始消息"
+            )
+            val stoppedOverlay = MessageFormatRepairPolicy.progressiveOverlay(originalMessage.displayContent, emittedBeforeStop)
+            val savedOnStop = MessageFormatRepairPolicy.afterStoppedRepair(originalMessage, stoppedOverlay)
+            assertEquals("原始消息", savedOnStop.displayContent)
+        }
+    }
+
+    @Test
+    fun `format-card protected draft block and body code fence survive repair streaming`() = runBlocking {
+        val original = "<draft>保留草稿</draft>\n正文\n```xml\n<think>示例</think>\n```"
+        val encodedContent = kotlinx.serialization.json.JsonPrimitive("<think>额外思考</think>\n$original").toString()
+        val response = sseBody(
+            """{"choices":[{"delta":{"content":$encodedContent},"finish_reason":"stop"}]}"""
+        )
+        withMockSseServer(listOf(response)) { baseUrl, _ ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val model = ModelConfig(
+                id = "m-protected",
+                displayName = "Protected",
+                baseUrl = baseUrl,
+                apiKey = "test-key",
+                modelName = "thinking-model",
+                createdAt = 0
+            )
+            val events = service.streamRepair(
+                originalContent = original,
+                formatCard = "输出必须保留 <draft>...</draft>",
+                segmentedBubbleFormat = null,
+                modelConfig = model
+            ).toList()
+            val text = events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text }.trimStart('\r', '\n')
+            assertEquals(original, text)
+            assertTrue(events.any { it === StreamEvent.Done })
+        }
+    }
+
     private suspend fun withMockSseServer(
         responses: List<String>,
         block: suspend (baseUrl: String, requestBodies: List<String>) -> Unit

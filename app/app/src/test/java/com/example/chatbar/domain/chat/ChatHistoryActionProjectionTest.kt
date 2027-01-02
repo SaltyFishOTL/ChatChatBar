@@ -312,4 +312,16 @@ class ChatHistoryActionProjectionTest {
         assertEquals(imageUser.displayContent, p.project(imageUser, imageUser.displayContent))
     }
 
+    @Test fun `default mode letter menus collect labels for Chinese follow-ups while ignoring B站`() {
+        val letters = "旁白\n<choices>\nA：查地图\nB：保持安静\n</choices>"
+        val assistant = message("a", MessageRole.ASSISTANT, letters, 1) // actionOptionsFormat == null (default mode)
+        val followUp = message("u1", MessageRole.USER, "B保持安静并贴着墙走", 2)
+        val keepProjection = known(listOf(assistant, followUp), setOf(assistant.id, followUp.id))
+        assertEquals(letters, keepProjection.project(assistant, letters))
+
+        val siteName = message("u2", MessageRole.USER, "B站今天有很多新视频值得慢慢看看。", 2)
+        val omitProjection = known(listOf(assistant, siteName), setOf(assistant.id, siteName.id))
+        assertEquals("旁白\n", omitProjection.project(assistant, letters))
+    }
+
 }

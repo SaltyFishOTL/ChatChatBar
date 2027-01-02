@@ -507,6 +507,125 @@ class StreamingChatServiceTerminalTest {
         }
     }
 
+    @Test
+    fun `streamChat cancels abandoned retry inactivity timer before prolonged second attempt`() = runBlocking {
+        val responses = listOf(
+            SseResponse("502 Bad Gateway", """{"error":{"message":"transient"}}""", isJson = true),
+            SseResponse(
+                status = "200 OK",
+                body = "",
+                isJson = false,
+                chunkedPayloads = listOf(
+                    220L to """{"choices":[{"delta":{"content":"第一段"},"finish_reason":null}]}""",
+                    220L to """{"choices":[{"delta":{"content":"第二段"},"finish_reason":null}]}""",
+                    220L to """{"choices":[{"delta":{"content":"第三段"},"finish_reason":"stop"}]}""",
+                    50L to "[DONE]"
+                )
+            )
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val shortTimeoutService = StreamingChatService(allowCleartextHttp = { true }).apply {
+                chatInactivityTimeoutMillis = 450L
+            }
+            val events = withTimeout(8_000) {
+                shortTimeoutService.streamChat(
+                    sessionId = "retry-timer-cleanup-test",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl)
+                ).toList()
+            }
+            assertEquals(2, server.requestCount)
+            assertEquals("第一段第二段第三段", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertEquals(1, events.count { it is StreamEvent.Done })
+            assertFalse(events.any { it is StreamEvent.Error })
+        }
+    }
+
+    @Test
+    fun `sse message fallback handles pure message final recap and mixed continuation without duplicating`() = runBlocking {
+        // 1. Pure message-only frames
+        val pureMessage = listOf(
+            """{"choices":[{"delta":{},"message":{"content":"纯消息回复"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        // 2. Incremental delta followed by final-frame full message recap
+        val finalRecap = listOf(
+            """{"choices":[{"delta":{"content":"你好"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"content":"你好"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        // 3. Incremental delta followed by cumulative message extension
+        val mixedExtension = listOf(
+            """{"choices":[{"delta":{"content":"你"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{},"message":{"content":"你好"},"finish_reason":"stop"}]}""",
+            "[DONE]"
+        )
+        for ((name, payloads, expected) in listOf(
+            Triple("pure-message", pureMessage, "纯消息回复"),
+            Triple("final-recap", finalRecap, "你好"),
+            Triple("mixed-extension", mixedExtension, "你好")
+        )) {
+            SseTestServer(payloads).use { server ->
+                val events = withTimeout(5_000) {
+                    service().streamChat(name, listOf(ChatApiMessage.text("user", "hi")), model(server.baseUrl)).toList()
+                }
+                assertEquals(name, expected, events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+                assertEquals(name, 1, events.count { it is StreamEvent.Done })
+                assertFalse(name, events.any { it is StreamEvent.Error })
+            }
+        }
+    }
+
+    @Test
+    fun `experimental http 200 json tool reply matches sse completion evidence and multipart lengths`() = runBlocking {
+        val part1 = "第一段剧情描写。"
+        val part2 = "第二段对话回复。"
+        val ssePayloads = listOf(
+            """{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part1\"}"}}]},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"$part2\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            "[DONE]"
+        )
+        val jsonBody = """{"choices":[{"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part1\"}"}},{"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"$part2\"}"}}]},"finish_reason":"tool_calls"}]}"""
+
+        val expService = StreamingChatService(
+            experimentalApiModeEnabled = { true },
+            allowCleartextHttp = { true }
+        )
+        var sseCompletion: ChatReplyCompletion? = null
+        val sseEvents = SseTestServer(ssePayloads).use { server ->
+            withTimeout(5_000) {
+                expService.streamChat(
+                    sessionId = "exp-sse-multipart",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl),
+                    onReplyCompletion = { sseCompletion = it }
+                ).toList()
+            }
+        }
+        var jsonCompletion: ChatReplyCompletion? = null
+        val jsonEvents = SseTestServer(emptyList(), "200 OK", jsonBody).use { server ->
+            withTimeout(5_000) {
+                expService.streamChat(
+                    sessionId = "exp-json-multipart",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl),
+                    onReplyCompletion = { jsonCompletion = it }
+                ).toList()
+            }
+        }
+
+        val expectedText = "$part1\n$part2"
+        val expectedLengths = listOf(part1.length, part2.length)
+        assertEquals(expectedText, sseEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+        assertEquals(expectedText, jsonEvents.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+        assertEquals(expectedLengths, jsonEvents.filterIsInstance<StreamEvent.Delta>().last().toolReplyPartLengths)
+        assertEquals(sseCompletion, jsonCompletion)
+        assertEquals(true, jsonCompletion?.toolReplyCompleted)
+        assertEquals(expectedLengths, jsonCompletion?.toolReplyPartLengths)
+        assertNull(AutomaticChatImagePolicy.skipReason(sseCompletion, expectedText))
+        assertNull(AutomaticChatImagePolicy.skipReason(jsonCompletion, expectedText))
+    }
+
     private fun service() = StreamingChatService(allowCleartextHttp = { true })
 
     private fun model(baseUrl: String) = ModelConfig(
@@ -562,7 +681,12 @@ private class SseTestServer(
     }
 }
 
-private data class SseResponse(val status: String, val body: String, val isJson: Boolean)
+private data class SseResponse(
+    val status: String,
+    val body: String,
+    val isJson: Boolean,
+    val chunkedPayloads: List<Pair<Long, String>> = emptyList()
+)
 
 private class MultiResponseSseServer(private val responses: List<SseResponse>) : AutoCloseable {
     private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
@@ -578,17 +702,33 @@ private class MultiResponseSseServer(private val responses: List<SseResponse>) :
                 while (true) {
                     val line = reader.readLine()?.takeIf { it.isNotEmpty() } ?: break
                 }
-                val bytes = item.body.toByteArray(Charsets.UTF_8)
-                val headers = buildString {
-                    append("HTTP/1.1 ${item.status}\r\n")
-                    append("Content-Type: ${if (item.isJson) "application/json" else "text/event-stream"}\r\n")
-                    append("Content-Length: ${bytes.size}\r\n")
-                    append("Connection: close\r\n\r\n")
-                }.toByteArray(Charsets.US_ASCII)
-                s.getOutputStream().apply {
-                    write(headers)
-                    write(bytes)
-                    flush()
+                if (item.chunkedPayloads.isNotEmpty()) {
+                    val headers = buildString {
+                        append("HTTP/1.1 ${item.status}\r\n")
+                        append("Content-Type: text/event-stream\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }.toByteArray(Charsets.US_ASCII)
+                    val out = s.getOutputStream()
+                    out.write(headers)
+                    out.flush()
+                    for ((waitMs, payload) in item.chunkedPayloads) {
+                        if (waitMs > 0L) Thread.sleep(waitMs)
+                        out.write("data: $payload\n\n".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                } else {
+                    val bytes = item.body.toByteArray(Charsets.UTF_8)
+                    val headers = buildString {
+                        append("HTTP/1.1 ${item.status}\r\n")
+                        append("Content-Type: ${if (item.isJson) "application/json" else "text/event-stream"}\r\n")
+                        append("Content-Length: ${bytes.size}\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }.toByteArray(Charsets.US_ASCII)
+                    s.getOutputStream().apply {
+                        write(headers)
+                        write(bytes)
+                        flush()
+                    }
                 }
             }
         }

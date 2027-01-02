@@ -6,29 +6,131 @@ import com.example.chatbar.data.local.entity.MessageFormatRepairNoticeKind
 import com.example.chatbar.domain.prompt.PromptTemplates
 
 object MessageFormatRepairPolicy {
-    private val closedThinkingBlockRegex = Regex(
-        pattern = "<(think|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)>([\\s\\S]*?)</\\1>",
-        options = setOf(RegexOption.IGNORE_CASE)
+    private val leadingThinkingTagNames = listOf(
+        "think", "thinking", "thought", "cot", "reasoning",
+        "thought_process", "draft_notes", "draft", "思考", "推演"
     )
-    private val unclosedLeadingThinkingRegex = Regex(
-        pattern = "^\\s*<(think|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)>([\\s\\S]*)$",
-        options = setOf(RegexOption.IGNORE_CASE)
+    private val leadingThinkingTagSet = leadingThinkingTagNames.toSet()
+    private val tagOpenRegex = Regex("<([a-zA-Z_\\u4e00-\\u9fff]+)(?=[\\s>])")
+
+    internal data class LeadingThinkingSplit(
+        val visibleText: String,
+        val holdingUncertainPrefix: Boolean
     )
 
     /**
-     * Strips inline reasoning tags (`<think>`, `<thinking>`, `<thought>`, `<cot>`, etc.) emitted
-     * inside `content` by some thinking models so they never pollute repaired text or break
-     * unchanged-marker checks.
+     * Collects thinking-like tag names already present in [originalContent] or [formatCard]
+     * so legitimate authored/format-required blocks (such as `<draft>...</draft>` or `<think>`
+     * examples) are never stripped during repair.
      */
-    fun stripModelThinkingBlocks(output: String): String {
-        if (!output.contains('<')) return output
-        val withoutClosed = closedThinkingBlockRegex.replace(output, "")
-        val withoutUnclosed = unclosedLeadingThinkingRegex.replace(withoutClosed, "")
-        return withoutUnclosed.trimStart('\r', '\n')
+    fun protectedThinkingTags(originalContent: String, formatCard: String? = null): Set<String> {
+        val result = mutableSetOf<String>()
+        val trimmedOriginal = originalContent.trimStart()
+        if (trimmedOriginal.startsWith("<")) {
+            tagOpenRegex.find(trimmedOriginal)?.takeIf { it.range.first == 0 }?.let { match ->
+                val tag = match.groupValues[1].lowercase()
+                if (tag in leadingThinkingTagSet) result += tag
+            }
+        }
+        if (!formatCard.isNullOrBlank() && formatCard.contains('<')) {
+            for (match in tagOpenRegex.findAll(formatCard)) {
+                val tag = match.groupValues[1].lowercase()
+                if (tag in leadingThinkingTagSet) result += tag
+            }
+        }
+        return result
     }
 
-    fun progressiveOverlay(original: String, repairedPrefix: String): String {
-        val visiblePrefix = stripModelThinkingBlocks(repairedPrefix)
+    /**
+     * Splits leading inline thinking blocks emitted at the start of a repair response while
+     * leaving body content and code-fenced examples untouched. When [finished] is false, an
+     * ambiguous tag prefix such as `<thi` is buffered instead of emitted prematurely.
+     */
+    internal fun splitLeadingThinkingStream(
+        accumulated: String,
+        protectedTags: Set<String> = emptySet(),
+        finished: Boolean = false
+    ): LeadingThinkingSplit {
+        if (accumulated.isEmpty()) return LeadingThinkingSplit("", holdingUncertainPrefix = false)
+        val len = accumulated.length
+        var cursor = 0
+        var strippedAny = false
+        while (cursor < len) {
+            while (cursor < len && accumulated[cursor].isWhitespace()) cursor++
+            if (cursor >= len) {
+                return if (strippedAny) {
+                    LeadingThinkingSplit("", holdingUncertainPrefix = false)
+                } else {
+                    LeadingThinkingSplit(
+                        visibleText = if (finished) accumulated else "",
+                        holdingUncertainPrefix = !finished
+                    )
+                }
+            }
+            if (accumulated[cursor] != '<') {
+                val visibleStart = if (strippedAny) cursor else 0
+                return LeadingThinkingSplit(
+                    visibleText = accumulated.substring(visibleStart),
+                    holdingUncertainPrefix = false
+                )
+            }
+            val closeAngle = accumulated.indexOf('>', cursor + 1)
+            if (closeAngle < 0) {
+                val partial = accumulated.substring(cursor + 1)
+                val couldBeThinkingTag = partial.isEmpty() || leadingThinkingTagNames.any { tag ->
+                    tag !in protectedTags && (
+                        tag.startsWith(partial, ignoreCase = true) ||
+                            (partial.length > tag.length &&
+                                partial.startsWith(tag, ignoreCase = true) &&
+                                partial[tag.length].isWhitespace())
+                        )
+                }
+                return if (couldBeThinkingTag && !finished) {
+                    LeadingThinkingSplit("", holdingUncertainPrefix = true)
+                } else {
+                    val visibleStart = if (strippedAny) cursor else 0
+                    LeadingThinkingSplit(accumulated.substring(visibleStart), holdingUncertainPrefix = false)
+                }
+            }
+            val header = accumulated.substring(cursor + 1, closeAngle)
+            val nameEnd = header.indexOfFirst { it.isWhitespace() }.let { if (it < 0) header.length else it }
+            val tagName = header.substring(0, nameEnd)
+            val normalizedTag = tagName.lowercase()
+            if (normalizedTag !in leadingThinkingTagSet || normalizedTag in protectedTags) {
+                val visibleStart = if (strippedAny) cursor else 0
+                return LeadingThinkingSplit(accumulated.substring(visibleStart), holdingUncertainPrefix = false)
+            }
+            val closeToken = "</$tagName>"
+            val closeIdx = accumulated.indexOf(closeToken, startIndex = closeAngle + 1, ignoreCase = true)
+            if (closeIdx < 0) {
+                // Inside an unclosed leading model thinking block.
+                return LeadingThinkingSplit("", holdingUncertainPrefix = !finished)
+            }
+            cursor = closeIdx + closeToken.length
+            strippedAny = true
+        }
+        return LeadingThinkingSplit("", holdingUncertainPrefix = false)
+    }
+
+    /**
+     * Strips leading inline reasoning tags (`<think>`, `<thinking>`, `<thought>`, `<cot>`, etc.)
+     * emitted at the start of `content` by thinking models while preserving body text, code fences,
+     * and any tags already present in [protectedTags].
+     */
+    fun stripModelThinkingBlocks(output: String, protectedTags: Set<String> = emptySet()): String {
+        if (!output.contains('<')) return output
+        return splitLeadingThinkingStream(output, protectedTags, finished = true).visibleText
+            .trimStart('\r', '\n')
+    }
+
+    fun progressiveOverlay(
+        original: String,
+        repairedPrefix: String,
+        protectedTags: Set<String> = emptySet()
+    ): String {
+        val split = splitLeadingThinkingStream(repairedPrefix, protectedTags, finished = false)
+        if (split.holdingUncertainPrefix) return original
+        val visiblePrefix = split.visibleText
         if (isPossibleUnchangedMarkerPrefix(visiblePrefix)) return original
         if (visiblePrefix.isEmpty()) return original
         val prefixLength = visiblePrefix.codePointCount()
@@ -38,14 +140,18 @@ object MessageFormatRepairPolicy {
         return visiblePrefix + original.substring(suffixStart)
     }
 
-    fun isUnchangedResult(modelOutput: String): Boolean =
-        stripModelThinkingBlocks(modelOutput).trim() == PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
+    fun isUnchangedResult(
+        modelOutput: String,
+        protectedTags: Set<String> = emptySet()
+    ): Boolean =
+        stripModelThinkingBlocks(modelOutput, protectedTags).trim() == PromptTemplates.MESSAGE_FORMAT_REPAIR_UNCHANGED_MARKER
 
     /**
      * Checks that format repair preserves existing action options without falsely rejecting:
      * 1. Repairs that fix a previously malformed/unparseable action-options block (`originalActions` empty).
-     * 2. Harmless Markdown/whitespace/punctuation formatting tweaks inside option text
-     *    (e.g. `1. **去图书馆**` <-> `1. 去图书馆`) or minor character-level wording polish.
+     * 2. Purely typographical Markdown/whitespace/punctuation formatting tweaks inside option text
+     *    (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). Any wording, negation, number, or order change
+     *    is rejected.
      */
     fun preservesActionOptions(
         originalActions: List<List<String>>,
@@ -85,29 +191,8 @@ object MessageFormatRepairPolicy {
     private fun actionOptionsEquivalent(original: String, candidate: String): Boolean {
         val normOrig = normalizeActionOptionForComparison(original)
         val normCand = normalizeActionOptionForComparison(candidate)
-        if (normOrig == normCand) return true
-        if (normOrig.isEmpty() || normCand.isEmpty()) return false
-        val lcs = longestCommonSubsequenceLength(normOrig, normCand)
-        return (2.0 * lcs) / (normOrig.length + normCand.length) >= ACTION_OPTION_SIMILARITY_THRESHOLD
+        return normOrig == normCand
     }
-
-    private fun longestCommonSubsequenceLength(a: String, b: String): Int {
-        if (a.isEmpty() || b.isEmpty()) return 0
-        var prev = IntArray(b.length + 1)
-        var curr = IntArray(b.length + 1)
-        for (i in 1..a.length) {
-            val ai = a[i - 1]
-            for (j in 1..b.length) {
-                curr[j] = if (ai == b[j - 1]) prev[j - 1] + 1 else maxOf(prev[j], curr[j - 1])
-            }
-            val tmp = prev
-            prev = curr
-            curr = tmp
-        }
-        return prev[b.length]
-    }
-
-    private const val ACTION_OPTION_SIMILARITY_THRESHOLD = 0.70
 
     fun completedRepairNotice(original: String, repaired: String): MessageFormatRepairNotice =
         MessageFormatRepairNotice(
