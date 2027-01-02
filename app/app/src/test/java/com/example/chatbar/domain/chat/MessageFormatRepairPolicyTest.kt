@@ -676,6 +676,58 @@ class MessageFormatRepairPolicyTest {
             listOf("<think>检查</think>", nextPartWithLeadingNewline)
         )
         assertEquals(listOf(nextPartWithLeadingNewline), strippedParts)
+
+        // 5. Same-line consecutive thinking blocks are both stripped (not mistaken for 4-space indented code),
+        //    while a genuinely 4-space indented code line containing <think> remains untouched.
+        val sameLineOnlyThinking = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+            accumulated = "<think>分析</think><cot>核对</cot>",
+            finished = true
+        )
+        assertEquals("", sameLineOnlyThinking.visibleText)
+        assertTrue(sameLineOnlyThinking.sawThinkingContent)
+
+        val splitSecondPartial = MessageFormatRepairPolicy.splitLeadingThinkingStream(
+            accumulated = "<think>分析</think><c",
+            finished = false
+        )
+        assertTrue(splitSecondPartial.holdingUncertainPrefix)
+        assertEquals("", splitSecondPartial.visibleText)
+        assertEquals(
+            "最终正文",
+            MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>分析</think><cot>核对</cot>最终正文")
+        )
+        assertEquals(
+            "    <think>缩进代码</think>",
+            MessageFormatRepairPolicy.stripModelThinkingBlocks("<think>分析</think>\n\n    <think>缩进代码</think>")
+        )
+    }
+
+    @Test fun stoppedRepairUsesStrictBlocksForStrictlyValidCustomMenuHeading() {
+        val customFormat = com.example.chatbar.data.local.entity.ActionOptionsFormat(
+            opening = "---",
+            heading = "下一步",
+            closing = "---"
+        )
+        val original = "正文。\n---\n下一步\n1. 查地图\n2. 问守卫\n---"
+        val msg = message().copy(content = original, actionOptionsFormat = customFormat)
+        val validBlocks = RoleplayActionOptionsPolicy.blocks(original, customFormat)
+        assertEquals(1, validBlocks.size)
+        val originalActions = validBlocks.map { b -> b.options.map { it.text } }
+        val originalLabels = validBlocks.map { b -> b.options.map { it.label } }
+
+        // Model introduced a 1-char typo in the heading and user pressed Stop before the options were rewritten.
+        val typoHeadingPrefix = "正文。\n---\n下壹步"
+        val stopped = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+            message = msg,
+            originalContent = original,
+            optionsFormat = customFormat,
+            cleaned = typoHeadingPrefix,
+            protectedTags = emptySet(),
+            originalActions = originalActions,
+            originalValidLabels = originalLabels
+        )
+        assertEquals(original, stopped.displayContent)
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(stopped, "2")?.text)
     }
 
     private fun message() = ChatMessage(

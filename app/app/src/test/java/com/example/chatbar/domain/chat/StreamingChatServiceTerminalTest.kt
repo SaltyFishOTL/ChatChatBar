@@ -972,7 +972,12 @@ class StreamingChatServiceTerminalTest {
             allowCleartextHttp = { true }
         )
 
-        for (placeholderDelta in listOf("""{"content":null}""", """{"role":"assistant"}""", """{"role":"assistant","content":null,"tool_calls":[]}""")) {
+        for (placeholderDelta in listOf(
+            """{"content":null}""",
+            """{"role":"assistant"}""",
+            """{"role":"assistant","content":null,"tool_calls":[]}""",
+            """{"tool_calls":[{"index":0,"function":{"arguments":""}}]}"""
+        )) {
             val payloads = listOf(
                 """{"choices":[{"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part0\"}"}}]},"finish_reason":null}]}""",
                 """{"choices":[{"delta":$placeholderDelta,"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part0\"}"}},{"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"$part1\"}"}}]},"finish_reason":"tool_calls"}]}""",

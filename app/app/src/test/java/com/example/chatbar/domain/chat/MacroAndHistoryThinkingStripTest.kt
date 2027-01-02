@@ -221,19 +221,19 @@ class MacroAndHistoryThinkingStripTest {
         val legacyDecoded = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), defaultEncoded)
         assertEquals(null, legacyDecoded.thinkingOverride)
 
-        // End-to-end restore into an active session: v8 slot restores "off", legacy slot without field resets to null.
+        // Setting-mapping check for schema v7 SaveSlot + legacy JSON without thinkingOverride.
         val activeSession = com.example.chatbar.data.local.entity.ChatSession.create("card-1", "会话")
             .copy(id = "s1", thinkingOverride = "on")
-        val v8SlotJson = json.encodeToString(
+        val slotJsonWithOverride = json.encodeToString(
             com.example.chatbar.data.local.entity.SaveSlot.serializer(),
-            com.example.chatbar.data.local.entity.SaveSlot.create("s1", "v8存档").copy(thinkingOverride = "off")
+            com.example.chatbar.data.local.entity.SaveSlot.create("s1", "设置映射存档").copy(thinkingOverride = "off")
         )
-        val restoredFromV8 = com.example.chatbar.ui.chat.applySaveSlotSessionSettings(
+        val restoredWithOverride = com.example.chatbar.ui.chat.applySaveSlotSessionSettings(
             session = activeSession,
-            slot = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), v8SlotJson),
+            slot = json.decodeFromString(com.example.chatbar.data.local.entity.SaveSlot.serializer(), slotJsonWithOverride),
             background = null
         )
-        assertEquals("off", restoredFromV8.thinkingOverride)
+        assertEquals("off", restoredWithOverride.thinkingOverride)
 
         val restoredFromLegacy = com.example.chatbar.ui.chat.applySaveSlotSessionSettings(
             session = activeSession,
@@ -241,6 +241,21 @@ class MacroAndHistoryThinkingStripTest {
             background = null
         )
         assertEquals(null, restoredFromLegacy.thinkingOverride)
+    }
+
+    @Test
+    fun `multiline inline code span wrapping choices example is excluded while real menu in same message is parsed`() {
+        val inlineExample = "`<choices>\nA：示例甲\nB：示例乙\n</choices>`"
+        val realMenu = "<choices>\nA：查地图\nB：问守卫\n</choices>"
+        val content = "格式示例：$inlineExample\n\n城门紧闭。\n$realMenu"
+
+        val blocks = RoleplayActionOptionsPolicy.blocks(content, null)
+        assertEquals(1, blocks.size)
+        assertEquals(listOf("查地图", "问守卫"), blocks.single().options.map { it.text })
+
+        val stripped = RoleplayActionOptionsPolicy.withoutExplicitOptions(content, null)
+        assertTrue("Inline code example must stay intact", stripped.contains(inlineExample))
+        assertFalse("Real action menu should be stripped", stripped.contains("查地图"))
     }
 
     @Test

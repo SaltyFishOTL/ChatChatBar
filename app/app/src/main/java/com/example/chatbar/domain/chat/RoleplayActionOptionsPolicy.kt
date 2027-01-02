@@ -102,9 +102,10 @@ object RoleplayActionOptionsPolicy {
             }
         } else emptyList()
         if (declaresFence) return fenced
-        val codeRanges = parseRoleplayTextSegments(content).filter {
+        val blockCodeRanges = parseRoleplayTextSegments(content).filter {
             it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
         }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
+        val codeRanges = blockCodeRanges + ChatHistoryPromptPolicy.findInlineCodeSpans(content, blockCodeRanges)
 
         val literal = format ?: defaultFormat
         val ranges = literalRanges(content, literal, codeRanges, containerLines)
@@ -397,9 +398,10 @@ object RoleplayActionOptionsPolicy {
             if (items.size >= 2) recovered += fence.range.first to items
         }
 
-        val codeRanges = parseRoleplayTextSegments(content).filter {
+        val blockCodeRanges = parseRoleplayTextSegments(content).filter {
             it.kind == RoleplaySegmentKind.STATUS && it.rawText.trimStart().startsWith("```")
         }.map { it.start until it.endExclusive } + markdownFences.map { it.range } + indentedCodeRanges
+        val codeRanges = blockCodeRanges + ChatHistoryPromptPolicy.findInlineCodeSpans(content, blockCodeRanges)
 
         val rawLines = content.split('\n')
         var offset = 0

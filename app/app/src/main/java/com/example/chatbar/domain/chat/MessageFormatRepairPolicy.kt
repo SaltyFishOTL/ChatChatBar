@@ -94,7 +94,9 @@ object MessageFormatRepairPolicy {
             // Do not mistake a 4-space / tab indented Markdown code line for a leading thinking tag.
             val probeLineStart = accumulated.lastIndexOf('\n', probe - 1) + 1
             val probeIndent = accumulated.substring(probeLineStart, probe)
-            val isIndentedCodeLine = probeIndent.length >= 4 || '\t' in probeIndent
+            val isIndentedCodeLine = probeIndent.isNotEmpty() &&
+                probeIndent.all { it == ' ' || it == '\t' } &&
+                (probeIndent.length >= 4 || '\t' in probeIndent)
             if (isIndentedCodeLine || accumulated[probe] != '<') {
                 val visibleStart = if (strippedAny) bodyCandidateStart else 0
                 return LeadingThinkingSplit(
@@ -384,13 +386,17 @@ object MessageFormatRepairPolicy {
                 protectedTags = protectedTags
             )
         }
-        val originalHasValidMenu = RoleplayActionOptionsPolicy.blocksBeforeRepair(originalContent, optionsFormat).isNotEmpty()
-        val stoppedValidBlocks = if (originalHasValidMenu) {
-            // Validate the exact text that will be persisted so an unclosed/damaged menu cannot slip through.
-            RoleplayActionOptionsPolicy.blocksBeforeRepair(mixedContent, optionsFormat)
-        } else {
-            val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
-            RoleplayActionOptionsPolicy.blocksBeforeRepair(stoppedCompleted, optionsFormat)
+        val originalHasStrictValidMenu = RoleplayActionOptionsPolicy.blocks(originalContent, optionsFormat).isNotEmpty()
+        val originalHasValidMenu = originalHasStrictValidMenu ||
+            RoleplayActionOptionsPolicy.blocksBeforeRepair(originalContent, optionsFormat).isNotEmpty()
+        val stoppedValidBlocks = when {
+            // Keep the exact strict parser for menus that were already strictly valid before repair.
+            originalHasStrictValidMenu -> RoleplayActionOptionsPolicy.blocks(mixedContent, optionsFormat)
+            originalHasValidMenu -> RoleplayActionOptionsPolicy.blocksBeforeRepair(mixedContent, optionsFormat)
+            else -> {
+                val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
+                RoleplayActionOptionsPolicy.blocksBeforeRepair(stoppedCompleted, optionsFormat)
+            }
         }
         val stoppedCandidateActions = stoppedValidBlocks
             .map { block -> block.options.map { it.text } }

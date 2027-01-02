@@ -478,6 +478,51 @@ class MessageFormatRepairServiceTest {
         )
     }
 
+    @Test
+    fun `same-line consecutive thinking blocks trigger empty retry and chunked blocks emit only body`() = runBlocking {
+        val consecutiveOnly = sseBody(
+            """{"choices":[{"delta":{"content":"<think>分析</think><cot>核对</cot>"},"finish_reason":"stop"}]}"""
+        )
+        val retrySuccess = sseBody(
+            """{"choices":[{"delta":{"content":"禁用思考后正文"},"finish_reason":"stop"}]}"""
+        )
+        withMockSseServer(listOf(consecutiveOnly, retrySuccess)) { baseUrl, bodies ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val model = ModelConfig(
+                id = "m-consec",
+                displayName = "Consec",
+                baseUrl = baseUrl,
+                apiKey = "test-key",
+                modelName = "thinking-model",
+                createdAt = 0
+            )
+            val events = service.streamRepair("原正文", "格式规则", null, model).toList()
+            assertEquals(2, bodies.size)
+            assertEquals("禁用思考后正文", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertTrue(events.any { it === StreamEvent.Done })
+        }
+
+        val chunkedConsecutive = sseBody(
+            """{"choices":[{"delta":{"content":"<think>分析</think><c"},"finish_reason":null}]}""",
+            """{"choices":[{"delta":{"content":"ot>核对</cot>干净正文"},"finish_reason":"stop"}]}"""
+        )
+        withMockSseServer(listOf(chunkedConsecutive)) { baseUrl, bodies ->
+            val service = MessageFormatRepairService(StreamingChatService(allowCleartextHttp = { true }))
+            val model = ModelConfig(
+                id = "m-consec-chunk",
+                displayName = "ConsecChunk",
+                baseUrl = baseUrl,
+                apiKey = "test-key",
+                modelName = "thinking-model",
+                createdAt = 0
+            )
+            val events = service.streamRepair("原正文", "格式规则", null, model).toList()
+            assertEquals(1, bodies.size)
+            assertEquals("干净正文", events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text })
+            assertTrue(events.any { it === StreamEvent.Done })
+        }
+    }
+
     private suspend fun withMockSseServer(
         responses: List<String>,
         block: suspend (baseUrl: String, requestBodies: List<String>) -> Unit

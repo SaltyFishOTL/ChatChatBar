@@ -260,7 +260,7 @@ object ChatHistoryPromptPolicy {
         target.setLength(idx + 1)
     }
 
-    private fun findInlineCodeSpans(text: String, blockCodeRanges: List<IntRange>): List<IntRange> {
+    internal fun findInlineCodeSpans(text: String, blockCodeRanges: List<IntRange>): List<IntRange> {
         if (!text.contains('`')) return emptyList()
         val spans = mutableListOf<IntRange>()
         var i = 0

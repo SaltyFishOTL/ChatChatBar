@@ -1518,16 +1518,31 @@ class StreamingChatService(
         )
     }
 
+    private fun hasToolCallPayload(item: JsonElement): Boolean {
+        val obj = item as? JsonObject ?: return true
+        val fn = obj["function"] as? JsonObject ?: return false
+        val name = (fn["name"] as? JsonPrimitive)?.contentOrNull
+        val args = (fn["arguments"] as? JsonPrimitive)?.contentOrNull
+        return !name.isNullOrEmpty() || !args.isNullOrEmpty()
+    }
+
     private fun extractToolCallsArray(container: JsonObject?): JsonArray? =
-        (container?.get("tool_calls") as? JsonArray)?.takeIf { it.isNotEmpty() }
-            ?: (container?.get("function_call") as? JsonObject)?.takeIf { it.isNotEmpty() }?.let { function ->
-                buildJsonArray {
-                    add(buildJsonObject {
-                        put("index", 0)
-                        put("function", function)
-                    })
+        (container?.get("tool_calls") as? JsonArray)
+            ?.takeIf { arr -> arr.isNotEmpty() && arr.any(::hasToolCallPayload) }
+            ?: (container?.get("function_call") as? JsonObject)
+                ?.takeIf { fn ->
+                    val name = (fn["name"] as? JsonPrimitive)?.contentOrNull
+                    val args = (fn["arguments"] as? JsonPrimitive)?.contentOrNull
+                    !name.isNullOrEmpty() || !args.isNullOrEmpty()
                 }
-            }
+                ?.let { function ->
+                    buildJsonArray {
+                        add(buildJsonObject {
+                            put("index", 0)
+                            put("function", function)
+                        })
+                    }
+                }
 
     private fun hasExplicitRefusalSignal(container: JsonObject?): Boolean {
         val refusal = container?.get("refusal")?.let(::extractRefusalText)
