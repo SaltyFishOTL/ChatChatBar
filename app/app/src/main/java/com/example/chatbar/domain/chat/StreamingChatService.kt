@@ -603,7 +603,8 @@ class StreamingChatService(
                         // 0 输出阶段遇 HTTP 400 且发送了会话级思考覆盖时，自动剥离覆盖字段重试一次
                         if (retryCount < maxRetries && !receivedAnyOutput.get() &&
                             !omitThinkingOverride && thinkingOverride != null &&
-                            response?.code == 400 && isThinkingParameterUnsupportedError(body)
+                            response?.code == 400 &&
+                            isThinkingParameterUnsupportedError(body, extractSentThinkingParameterKeys(requestBody))
                         ) {
                             abandonAttemptForRetry(eventSource) {
                                 omitThinkingOverride = true
@@ -990,8 +991,22 @@ class StreamingChatService(
                         runCatching { response?.body?.string() }.getOrNull()
                     } else null
                     if (response?.isSuccessful == true && !response.isEventStream() && body != null) {
+                        val allowFilteredDraftCandidate = acceptFilteredDraft != null &&
+                            context?.kind == AiTaskKind.CHARACTER_FILL &&
+                            (context.stage == AiTaskStage.GENERATE || context.stage == AiTaskStage.REPAIR)
                         val fallback = try {
-                            tryParseNonStreamFallback(body, experimentalApiMode)
+                            tryParseNonStreamFallback(
+                                body = body,
+                                experimentalApiMode = experimentalApiMode,
+                                validateFilteredDraft = allowFilteredDraftCandidate
+                            )
+                        } catch (error: AiTaskRefusalException) {
+                            finishReason = error.finishReason ?: finishReason
+                            refused = true
+                            DebugLogManager.appendResponseChunk(logId, body)
+                            DebugLogManager.recordCompletion(logId, finishReason.forModelLog(captureProviderText), true)
+                            fail(eventSource, error)
+                            return
                         } catch (error: Exception) {
                             fail(
                                 eventSource,
@@ -1393,7 +1408,11 @@ class StreamingChatService(
     }
 
     /** 兼容部分中转站在 stream=true 时仍返回 HTTP 200 非流式补全 JSON 的情况；若为错误体或无法解析则返回 null。 */
-    private fun tryParseNonStreamFallback(body: String, experimentalApiMode: Boolean): NonStreamFallbackResult? {
+    private fun tryParseNonStreamFallback(
+        body: String,
+        experimentalApiMode: Boolean,
+        validateFilteredDraft: Boolean = false
+    ): NonStreamFallbackResult? {
         val obj = runCatching { json.decodeFromString<JsonObject>(body) }.getOrNull() ?: return null
         if (obj["error"] != null && obj["error"] !is kotlinx.serialization.json.JsonNull) return null
         val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
@@ -1401,12 +1420,21 @@ class StreamingChatService(
         val finishReason = (choice["finish_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
         val explicitRefusal = hasExplicitRefusalSignal(message)
         val refused = explicitRefusal || finishReason == "content_filter"
+        val shouldValidateFilteredDraft =
+            validateFilteredDraft && finishReason == "content_filter" && !explicitRefusal
         val decodedTool = if (experimentalApiMode && message != null) {
-            ExperimentalToolReplyDecoder.decodeMessageResult(
-                message = message,
-                validate = !refused && finishReason != "length" && finishReason != "error",
-                retainCompletePrefix = !refused && finishReason == "length"
-            )
+            try {
+                ExperimentalToolReplyDecoder.decodeMessageResult(
+                    message = message,
+                    validate = (!refused || shouldValidateFilteredDraft) && finishReason != "length" && finishReason != "error",
+                    retainCompletePrefix = !refused && finishReason == "length"
+                )
+            } catch (error: Exception) {
+                if (shouldValidateFilteredDraft) {
+                    throw AiTaskRefusalException(AiTaskFailureKind.CONTENT_FILTER, finishReason)
+                }
+                throw error
+            }
         } else null
         val (partContent, embeddedReasoning) = extractContentParts(message?.get("content"))
         val content = decodedTool?.text
@@ -1449,15 +1477,29 @@ class StreamingChatService(
         }
         val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val rawDeltaObj = choice?.get("delta") as? JsonObject
-        val useMessageFallback = rawDeltaObj == null || rawDeltaObj.isEmpty()
-        val delta = if (!useMessageFallback) rawDeltaObj else choice?.get("message") as? JsonObject
+        val rawMessageObj = choice?.get("message") as? JsonObject
+        val deltaHasPayload = rawDeltaObj != null && hasMeaningfulDeltaPayload(rawDeltaObj)
+        val useMessageFallback = !deltaHasPayload && rawMessageObj != null
+        val delta = if (useMessageFallback) rawMessageObj else rawDeltaObj
         val (content, embeddedReasoning) = extractContentParts(delta?.get("content"))
         val reasoning = joinNonBlank(extractReasoningFromObject(delta), embeddedReasoning)
         val finishReason = (choice?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
             ?.takeIf(String::isNotBlank)
         val explicitRefusal = hasExplicitRefusalSignal(delta)
-        val toolCalls = delta?.get("tool_calls") as? JsonArray
-            ?: (delta?.get("function_call") as? JsonObject)?.let { function ->
+        val toolCalls = extractToolCallsArray(delta)
+        return DeltaResult(
+            content = content,
+            reasoningContent = reasoning,
+            finishReason = finishReason,
+            explicitRefusal = explicitRefusal,
+            toolCalls = toolCalls,
+            isFullMessageSnapshot = useMessageFallback
+        )
+    }
+
+    private fun extractToolCallsArray(container: JsonObject?): JsonArray? =
+        (container?.get("tool_calls") as? JsonArray)?.takeIf { it.isNotEmpty() }
+            ?: (container?.get("function_call") as? JsonObject)?.takeIf { it.isNotEmpty() }?.let { function ->
                 buildJsonArray {
                     add(buildJsonObject {
                         put("index", 0)
@@ -1465,14 +1507,14 @@ class StreamingChatService(
                     })
                 }
             }
-        return DeltaResult(
-            content = content,
-            reasoningContent = reasoning,
-            finishReason = finishReason,
-            explicitRefusal = explicitRefusal,
-            toolCalls = toolCalls,
-            isFullMessageSnapshot = useMessageFallback && delta != null
-        )
+
+    private fun hasMeaningfulDeltaPayload(container: JsonObject): Boolean {
+        val (partContent, embeddedReasoning) = extractContentParts(container["content"])
+        if (!partContent.isNullOrEmpty() || !embeddedReasoning.isNullOrEmpty()) return true
+        if (!extractReasoningFromObject(container).isNullOrEmpty()) return true
+        if (hasExplicitRefusalSignal(container)) return true
+        if (extractToolCallsArray(container) != null) return true
+        return false
     }
 
     private fun hasExplicitRefusalSignal(container: JsonObject?): Boolean {
@@ -1730,14 +1772,24 @@ private fun isStreamOptionsUnsupportedError(body: String?): Boolean {
     return lower.contains("stream_options") || lower.contains("include_usage")
 }
 
-private fun isThinkingParameterUnsupportedError(body: String?): Boolean {
+internal fun extractSentThinkingParameterKeys(requestBodyJson: String): Set<String> {
+    val obj = runCatching { Json.parseToJsonElement(requestBodyJson) as? JsonObject }.getOrNull()
+        ?: return emptySet()
+    return obj.keys.filterTo(LinkedHashSet()) { it in THINKING_PARAMETER_KEYS }
+}
+
+internal fun isThinkingParameterUnsupportedError(
+    body: String?,
+    sentThinkingKeys: Set<String>
+): Boolean {
+    if (sentThinkingKeys.isEmpty()) return false
     val lower = body?.lowercase() ?: return false
-    return lower.contains("reasoning_effort") ||
-        lower.contains("enable_thinking") ||
-        lower.contains("thinking") ||
-        lower.contains("unknown") ||
-        lower.contains("unrecognized") ||
-        lower.contains("unsupported")
+    return sentThinkingKeys.any { key ->
+        val lowerKey = key.lowercase()
+        val spaced = lowerKey.replace('_', ' ')
+        Regex("(?<![a-z0-9_])${Regex.escape(lowerKey)}(?![a-z0-9_])").containsMatchIn(lower) ||
+            (spaced != lowerKey && Regex("(?<![a-z0-9_])${Regex.escape(spaced)}(?![a-z0-9_])").containsMatchIn(lower))
+    }
 }
 
 private fun isRetryablePreOutputFailure(response: Response?, body: String?, cause: Throwable?): Boolean {

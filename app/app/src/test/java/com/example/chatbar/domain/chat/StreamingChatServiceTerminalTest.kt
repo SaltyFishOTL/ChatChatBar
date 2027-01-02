@@ -961,6 +961,90 @@ class StreamingChatServiceTerminalTest {
         }
     }
 
+    @Test
+    fun `experimental final snapshot with null or role placeholder delta merges later tool parts in both streams`() = runBlocking {
+        val part0 = "第一段场景描写。"
+        val part1 = "第二段角色对白。"
+        val expectedText = "$part0\n$part1"
+        val expectedLengths = listOf(part0.length, part1.length)
+        val expService = StreamingChatService(
+            experimentalApiModeEnabled = { true },
+            allowCleartextHttp = { true }
+        )
+
+        for (placeholderDelta in listOf("""{"content":null}""", """{"role":"assistant"}""", """{"role":"assistant","content":null,"tool_calls":[]}""")) {
+            val payloads = listOf(
+                """{"choices":[{"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part0\"}"}}]},"finish_reason":null}]}""",
+                """{"choices":[{"delta":$placeholderDelta,"message":{"role":"assistant","tool_calls":[{"index":0,"function":{"name":"game_content","arguments":"{\"content\":\"$part0\"}"}},{"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"$part1\"}"}}]},"finish_reason":"tool_calls"}]}""",
+                "[DONE]"
+            )
+
+            // streamChat path
+            var chatCompletion: ChatReplyCompletion? = null
+            SseTestServer(payloads).use { server ->
+                val events = withTimeout(5_000) {
+                    expService.streamChat(
+                        sessionId = "exp-placeholder-chat",
+                        messages = listOf(ChatApiMessage.text("user", "hi")),
+                        modelConfig = model(server.baseUrl),
+                        onReplyCompletion = { chatCompletion = it }
+                    ).toList()
+                }
+                val deltas = events.filterIsInstance<StreamEvent.Delta>()
+                assertEquals("streamChat delta text for $placeholderDelta", expectedText, deltas.joinToString("") { it.text })
+                assertEquals("streamChat partLengths for $placeholderDelta", expectedLengths, deltas.last().toolReplyPartLengths)
+                assertEquals("streamChat completion lengths for $placeholderDelta", expectedLengths, chatCompletion?.toolReplyPartLengths)
+                assertEquals("streamChat toolReplyCompleted for $placeholderDelta", true, chatCompletion?.toolReplyCompleted)
+                assertEquals(1, events.count { it is StreamEvent.Done })
+                assertFalse(events.any { it is StreamEvent.Error })
+            }
+
+            // streamText path
+            SseTestServer(payloads).use { server ->
+                val events = withTimeout(5_000) {
+                    expService.streamText(
+                        messages = listOf(ChatApiMessage.text("user", "hi")),
+                        modelConfig = model(server.baseUrl)
+                    ).toList()
+                }
+                val deltas = events.filterIsInstance<StreamEvent.Delta>()
+                assertEquals("streamText delta text for $placeholderDelta", expectedText, deltas.joinToString("") { it.text })
+                assertEquals("streamText partLengths for $placeholderDelta", expectedLengths, deltas.last().toolReplyPartLengths)
+                assertEquals(1, events.count { it is StreamEvent.Done })
+                assertFalse(events.any { it is StreamEvent.Error })
+            }
+        }
+    }
+
+    @Test
+    fun `streamChat does not retry unrelated HTTP 400 under thinkingOverride and keeps original error`() = runBlocking {
+        val responses = listOf(
+            SseResponse("400 Bad Request", """{"error":{"message":"Unsupported parameter: temperature"}}""", isJson = true),
+            SseResponse("200 OK", """data: {"choices":[{"delta":{"content":"不应触达"},"finish_reason":"stop"}]}""" + "\n\ndata: [DONE]\n\n", isJson = false)
+        )
+        MultiResponseSseServer(responses).use { server ->
+            val events = withTimeout(5_000) {
+                service().streamChat(
+                    sessionId = "unrelated-400-no-retry",
+                    messages = listOf(ChatApiMessage.text("user", "hello")),
+                    modelConfig = model(server.baseUrl),
+                    thinkingOverride = "off"
+                ).toList()
+            }
+            assertEquals(1, server.requestCount)
+            val err = events.filterIsInstance<StreamEvent.Error>().single()
+            assertTrue("Original 400 message should be preserved, got: ${err.message}", err.message.contains("Unsupported parameter: temperature"))
+            assertFalse(events.any { it is StreamEvent.Done })
+        }
+
+        // Unit check: only errors explicitly referencing a sent thinking key qualify.
+        assertFalse(isThinkingParameterUnsupportedError("""{"error":"Unsupported parameter: temperature"}""", setOf("reasoning_effort")))
+        assertFalse(isThinkingParameterUnsupportedError("""{"error":"Unknown parameter: enable_thinking"}""", setOf("reasoning_effort")))
+        assertTrue(isThinkingParameterUnsupportedError("""{"error":"Unsupported parameter: reasoning_effort"}""", setOf("reasoning_effort")))
+        assertTrue(isThinkingParameterUnsupportedError("""{"error":"enable_thinking is not supported"}""", setOf("enable_thinking")))
+        assertFalse(isThinkingParameterUnsupportedError("""{"error":"Unsupported parameter: reasoning_effort"}""", emptySet()))
+    }
+
     private fun service() = StreamingChatService(allowCleartextHttp = { true })
 
     private fun model(baseUrl: String) = ModelConfig(

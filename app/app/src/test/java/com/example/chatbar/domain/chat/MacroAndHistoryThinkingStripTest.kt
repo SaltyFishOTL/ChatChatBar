@@ -54,6 +54,22 @@ class MacroAndHistoryThinkingStripTest {
     }
 
     @Test
+    fun `stripHistoryThinkingBlocks protects format-card declared tags while stripping extra thinking blocks`() {
+        val formatCard = "每轮回复请先在 <draft>保留草稿</draft> 中输出要点，再接剧情正文。"
+        val protectedTags = ChatHistoryPromptPolicy.protectedThinkingTags(formatCard)
+        assertEquals(setOf("draft"), protectedTags)
+
+        val assistantHistory = "<think>模型额外思考</think>\n<draft>保留草稿</draft>\n林青推门而入。"
+        val stripped = ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(
+            text = assistantHistory,
+            protectedTags = protectedTags
+        )
+        assertFalse(stripped.contains("模型额外思考"))
+        assertTrue(stripped.contains("<draft>保留草稿</draft>"))
+        assertEquals("<draft>保留草稿</draft>\n林青推门而入。", stripped)
+    }
+
+    @Test
     fun `constant WorldBook macros keep stable prompt and cache key across different minutes`() {
         val engine = com.example.chatbar.domain.worldbook.WorldBookEngine()
         val entry = com.example.chatbar.data.local.entity.WorldBookEntry(

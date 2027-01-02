@@ -107,20 +107,45 @@ object ChatHistoryPromptPolicy {
         return renderedBody
     }
 
+    private val historyThinkingOpenTagRegex = Regex(
+        pattern = "<(think(?:_[^\\s>]+)?|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)(?=[\\s>])",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
     private val historyThinkingBlockRegex = Regex(
         pattern = "<(think(?:_[^\\s>]+)?|thinking|thought|cot|reasoning|thought_process|draft_notes|draft|思考|推演)(?:\\s[^>]*)?>[\\s\\S]*?</\\1>",
         options = setOf(RegexOption.IGNORE_CASE)
     )
 
     /**
+     * Collects thinking-like tag names explicitly declared by the active format card (e.g. `<draft>`)
+     * so historical assistant replies keep required format sections while still stripping extra
+     * model thinking blocks.
+     */
+    fun protectedThinkingTags(formatCardContent: String?): Set<String> {
+        if (formatCardContent.isNullOrBlank() || !formatCardContent.contains('<')) return emptySet()
+        return historyThinkingOpenTagRegex.findAll(formatCardContent)
+            .map { it.groupValues[1].lowercase() }
+            .toSet()
+    }
+
+    /**
      * Strips closed inline thinking blocks (`<think>`, `<think_nya~>`, `<cot>`, `<draft_notes>`, etc.)
      * from historical assistant messages before sending them to the model, skipping fenced code
-     * blocks, 4-space indented Markdown code blocks, and inline backtick code spans. Blank-line
-     * normalization is restricted strictly to deletion seams so untouched code blocks and prose
-     * keep their original whitespace verbatim.
+     * blocks, 4-space indented Markdown code blocks, inline backtick code spans, and any tags
+     * explicitly protected via [protectedTags]. Blank-line normalization is restricted strictly to
+     * deletion seams so untouched code blocks and prose keep their original whitespace verbatim.
      */
-    fun stripHistoryThinkingBlocks(text: String): String {
+    fun stripHistoryThinkingBlocks(
+        text: String,
+        protectedTags: Set<String> = emptySet()
+    ): String {
         if (text.isBlank() || !text.contains('<')) return text
+        val normalizedProtected = if (protectedTags.isEmpty()) {
+            emptySet()
+        } else {
+            protectedTags.mapTo(HashSet(protectedTags.size)) { it.lowercase() }
+        }
         val indentedCodeRanges = mutableListOf<IntRange>()
         val fences = MarkdownCodeFences.blocks(
             content = text,
@@ -132,6 +157,7 @@ object ChatHistoryPromptPolicy {
         val protectedRanges = blockCodeRanges + inlineCodeRanges
 
         val removals = historyThinkingBlockRegex.findAll(text)
+            .filter { match -> match.groupValues[1].lowercase() !in normalizedProtected }
             .map { it.range }
             .filter { matchRange ->
                 protectedRanges.none { code -> matchRange.first <= code.last && code.first <= matchRange.last }

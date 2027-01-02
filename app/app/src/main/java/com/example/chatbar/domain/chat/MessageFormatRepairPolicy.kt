@@ -1,8 +1,10 @@
 package com.example.chatbar.domain.chat
 
+import com.example.chatbar.data.local.entity.ActionOptionsFormat
 import com.example.chatbar.data.local.entity.ChatMessage
 import com.example.chatbar.data.local.entity.MessageFormatRepairNotice
 import com.example.chatbar.data.local.entity.MessageFormatRepairNoticeKind
+import com.example.chatbar.domain.prompt.AiTaskRefusalPolicy
 import com.example.chatbar.domain.prompt.PromptTemplates
 
 object MessageFormatRepairPolicy {
@@ -246,21 +248,138 @@ object MessageFormatRepairPolicy {
      * purely typographical paired Markdown/whitespace/punctuation formatting tweaks inside option
      * text (e.g. `1. **去图书馆**` <-> `1. 去图书馆`). When [originalActions] is empty (no menu
      * or no reliably identifiable options), any newly introduced menu is rejected so repairs never
-     * invent or replace options. Any wording, negation, number, arithmetic operator (`2*100`),
+     * invent or replace options. When [originalLabels] is non-null (the original message already
+     * contained a valid menu), each block's option labels must also match case-insensitively so
+     * repairs cannot rewrite numbered labels (`1./2.`) into letters (`A)/B)`) and break existing
+     * user choice references. Any wording, negation, number, arithmetic operator (`2*100`),
      * count, or order change is rejected.
      */
     fun preservesActionOptions(
         originalActions: List<List<String>>,
-        candidateActions: List<List<String>>
+        candidateActions: List<List<String>>,
+        originalLabels: List<List<String>>? = null,
+        candidateLabels: List<List<String>>? = null,
     ): Boolean {
         if (originalActions.isEmpty()) return candidateActions.isEmpty()
         if (candidateActions.size != originalActions.size) return false
-        return originalActions.zip(candidateActions).all { (origBlock, candBlock) ->
+        val textsMatch = originalActions.zip(candidateActions).all { (origBlock, candBlock) ->
             origBlock.size == candBlock.size &&
                 origBlock.zip(candBlock).all { (origOpt, candOpt) ->
                     actionOptionsEquivalent(origOpt, candOpt)
                 }
         }
+        if (!textsMatch) return false
+        if (originalLabels != null) {
+            if (candidateLabels == null || candidateLabels.size != originalLabels.size) return false
+            val labelsMatch = originalLabels.zip(candidateLabels).all { (origBlock, candBlock) ->
+                origBlock.size == candBlock.size &&
+                    origBlock.zip(candBlock).all { (origLabel, candLabel) ->
+                        origLabel.equals(candLabel, ignoreCase = true)
+                    }
+            }
+            if (!labelsMatch) return false
+        }
+        return true
+    }
+
+    internal fun resolveStoppedRepairMessage(
+        message: ChatMessage,
+        originalContent: String,
+        optionsFormat: ActionOptionsFormat?,
+        cleaned: String,
+        protectedTags: Set<String>,
+        originalActions: List<List<String>>,
+        originalValidLabels: List<List<String>>?,
+    ): ChatMessage {
+        val cleanedVisible = stripModelThinkingBlocks(
+            output = cleaned,
+            protectedTags = protectedTags
+        )
+        val isStandaloneRefusal = AiTaskRefusalPolicy.failure(
+            content = cleanedVisible,
+            finishReason = null,
+            refused = false
+        ) != null
+        val mixedContent = if (isStandaloneRefusal) originalContent else {
+            progressiveOverlay(
+                original = originalContent,
+                repairedPrefix = cleaned,
+                protectedTags = protectedTags
+            )
+        }
+        val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
+        val stoppedValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(stoppedCompleted, optionsFormat)
+        val stoppedCandidateActions = stoppedValidBlocks
+            .map { block -> block.options.map { it.text } }
+            .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(stoppedCompleted, optionsFormat) }
+        val stoppedCandidateLabels = stoppedValidBlocks
+            .takeIf { it.isNotEmpty() }
+            ?.map { block -> block.options.map { it.label } }
+        val safeContent = mixedContent.takeIf {
+            preservesActionOptions(
+                originalActions = originalActions,
+                candidateActions = stoppedCandidateActions,
+                originalLabels = originalValidLabels,
+                candidateLabels = stoppedCandidateLabels
+            )
+        } ?: originalContent
+        return afterStoppedRepair(message, safeContent)
+    }
+
+    internal fun resolveCompletedRepairMessage(
+        message: ChatMessage,
+        originalContent: String,
+        repairInput: String,
+        optionsFormat: ActionOptionsFormat?,
+        cleanedOutput: String,
+        protectedTags: Set<String>,
+        originalActions: List<List<String>>,
+        originalValidLabels: List<List<String>>?,
+        sawDone: Boolean,
+    ): Pair<ChatMessage, Boolean> {
+        val repaired = stripModelThinkingBlocks(
+            output = cleanedOutput,
+            protectedTags = protectedTags
+        )
+        check(sawDone && repaired.isNotBlank()) { "格式修复模型返回空结果" }
+        val isUnchanged = isUnchangedResult(repaired, protectedTags)
+        if (!isUnchanged) {
+            val refusalFailure = AiTaskRefusalPolicy.failure(
+                content = repaired,
+                finishReason = null,
+                refused = false
+            )
+            check(refusalFailure == null) { refusalFailure?.message ?: "模型拒绝了格式修复请求" }
+        }
+        val candidate = if (isUnchanged) repairInput
+            else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
+        val candidateBlocks = RoleplayActionOptionsPolicy.blocks(candidate, optionsFormat)
+        val candidateActions = candidateBlocks.map { block -> block.options.map { it.text } }
+        val candidateLabels = candidateBlocks
+            .takeIf { it.isNotEmpty() }
+            ?.map { block -> block.options.map { it.label } }
+        check(
+            candidate == repairInput ||
+                preservesActionOptions(
+                    originalActions = originalActions,
+                    candidateActions = candidateActions,
+                    originalLabels = originalValidLabels,
+                    candidateLabels = candidateLabels
+                )
+        ) {
+            "修复结果改动了行动选项，已保留原文"
+        }
+        val unchanged = candidate == originalContent
+        val updated = if (unchanged) {
+            afterUnchangedRepair(message)
+        } else {
+            replaceCurrentDisplayContent(
+                message = message,
+                replacement = candidate,
+                notice = completedRepairNotice(originalContent, candidate)
+            )
+        }
+        return updated to unchanged
     }
 
     private val inlineCodeRegex = Regex("`([^`\\r\\n]+)`")

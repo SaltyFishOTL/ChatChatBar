@@ -2620,12 +2620,13 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         val originalContent = message.displayContent
         val optionsFormat = message.displayActionOptionsFormat
         val repairInput = RoleplayActionOptionsPolicy.completeTrailingBlock(originalContent, optionsFormat)
-        fun actionItems(text: String) = RoleplayActionOptionsPolicy.blocks(text, optionsFormat).map { block ->
-            block.options.map { option -> option.text }
-        }
-        val originalActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
+        val originalValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(repairInput, optionsFormat)
+        val originalActions = originalValidBlocks
             .map { block -> block.options.map { it.text } }
             .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(repairInput, optionsFormat) }
+        val originalValidLabels = originalValidBlocks
+            .takeIf { it.isNotEmpty() }
+            ?.map { block -> block.options.map { it.label } }
         val formatCard = listOfNotNull(
             renderedFormatCard,
             PromptTemplates.actionOptionsRepairRequirement(optionsFormat).takeIf { originalActions.isNotEmpty() }
@@ -2728,62 +2729,29 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                             val cleaned = repairEcho.completedBody(
                                 bufferedBody ?: ordinaryPreview ?: repairedPrefix, interrupted = true, partLengths = partLengths,
                             )
-                            val cleanedVisible = MessageFormatRepairPolicy.stripModelThinkingBlocks(
-                                output = cleaned,
-                                protectedTags = repairRequest.protectedThinkingTags
+                            result = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+                                message = message,
+                                originalContent = originalContent,
+                                optionsFormat = optionsFormat,
+                                cleaned = cleaned,
+                                protectedTags = repairRequest.protectedThinkingTags,
+                                originalActions = originalActions,
+                                originalValidLabels = originalValidLabels,
                             )
-                            val isStandaloneRefusal = com.example.chatbar.domain.prompt.AiTaskRefusalPolicy.failure(
-                                content = cleanedVisible,
-                                finishReason = null,
-                                refused = false
-                            ) != null
-                            val mixedContent = if (isStandaloneRefusal) originalContent else {
-                                MessageFormatRepairPolicy.progressiveOverlay(
-                                    original = originalContent,
-                                    repairedPrefix = cleaned,
-                                    protectedTags = repairRequest.protectedThinkingTags
-                                )
-                            }
-                            val stoppedCompleted = RoleplayActionOptionsPolicy.completeTrailingBlock(mixedContent, optionsFormat)
-                            val stoppedCandidateActions = RoleplayActionOptionsPolicy.blocksBeforeRepair(
-                                stoppedCompleted,
-                                optionsFormat
-                            ).map { block -> block.options.map { it.text } }
-                                .ifEmpty { RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(stoppedCompleted, optionsFormat) }
-                            val safeContent = mixedContent.takeIf {
-                                MessageFormatRepairPolicy.preservesActionOptions(
-                                    originalActions = originalActions,
-                                    candidateActions = stoppedCandidateActions
-                                )
-                            } ?: originalContent
-                            result = MessageFormatRepairPolicy.afterStoppedRepair(message, safeContent)
                         } else {
-                            val repaired = MessageFormatRepairPolicy.stripModelThinkingBlocks(
-                                output = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths),
-                                protectedTags = repairRequest.protectedThinkingTags
+                            val (completedMessage, isUnchanged) = MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+                                message = message,
+                                originalContent = originalContent,
+                                repairInput = repairInput,
+                                optionsFormat = optionsFormat,
+                                cleanedOutput = repairEcho.completedBody(repairedPrefix, partLengths = repairPartLengths),
+                                protectedTags = repairRequest.protectedThinkingTags,
+                                originalActions = originalActions,
+                                originalValidLabels = originalValidLabels,
+                                sawDone = sawDone,
                             )
-                            check(sawDone && repaired.isNotBlank()) { "格式修复模型返回空结果" }
-                            val candidate = if (MessageFormatRepairPolicy.isUnchangedResult(repaired, repairRequest.protectedThinkingTags)) repairInput
-                                else RoleplayActionOptionsPolicy.completeTrailingBlock(repaired, optionsFormat)
-                            check(
-                                candidate == repairInput ||
-                                    MessageFormatRepairPolicy.preservesActionOptions(
-                                        originalActions = originalActions,
-                                        candidateActions = actionItems(candidate)
-                                    )
-                            ) {
-                                "修复结果改动了行动选项，已保留原文"
-                            }
-                            unchanged = candidate == originalContent
-                            result = if (unchanged) {
-                                MessageFormatRepairPolicy.afterUnchangedRepair(message)
-                            } else {
-                                MessageFormatRepairPolicy.replaceCurrentDisplayContent(
-                                    message = message,
-                                    replacement = candidate,
-                                    notice = MessageFormatRepairPolicy.completedRepairNotice(originalContent, candidate)
-                                )
-                            }
+                            unchanged = isUnchanged
+                            result = completedMessage
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -3990,6 +3958,8 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
         narrativeEcho.recordDispatchedSupplementarySettings(promptLayers.supplementarySystemPrompt)
         narrativeEcho.recordDispatchedPlayerSettings(promptLayers.playerSystemPrompt)
 
+        val historyProtectedThinkingTags = ChatHistoryPromptPolicy.protectedThinkingTags(renderedFormatCardContent)
+
         suspend fun addContextMessage(
             msg: ChatMessage,
             zone: ChatHistoryPromptZone
@@ -4000,7 +3970,10 @@ class ChatViewModel(private val sessionId: String) : ViewModel() {
                     zone == ChatHistoryPromptZone.EARLIER_HISTORY,
             )
             val sourceText = if (appSettings.stripHistoryThinkingEnabled && msg.role == MessageRole.ASSISTANT) {
-                ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(rawSourceText)
+                ChatHistoryPromptPolicy.stripHistoryThinkingBlocks(
+                    text = rawSourceText,
+                    protectedTags = historyProtectedThinkingTags
+                )
             } else {
                 rawSourceText
             }

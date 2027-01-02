@@ -111,4 +111,58 @@ class CharacterAutoFillFilterTest {
         assertEquals("Hello", fill(text, finish = "stop").greeting)
         assertEquals(text, checkpoint.rawFinalText)
     }
+
+    @Test fun experimentalNonStreamContentFilterValidatesAllToolPartsBeforeAcceptingDraft() = runBlocking {
+        suspend fun fillNonStreamJson(jsonBody: String): CharacterAutoFillDraft {
+            val context = object : ContextWrapper(null) {
+                override fun getFilesDir(): File = temp.root
+            }
+            val storage = JsonFileStorage(context)
+            val resolver = EffectiveModelResolver(
+                ModelRepository(storage), SettingsRepository(storage), PresetModelCatalogService(context, storage.json)
+            )
+            val service = CharacterAutoFillService(resolver, StreamingChatService({ true }, { true }))
+            return TaskResponseServer(jsonBody, "application/json").use { server ->
+                val model = ModelConfig(
+                    id = "fixture", displayName = "fixture", modelName = "fixture",
+                    baseUrl = server.baseUrl, apiKey = "fixture-key", createdAt = 0
+                )
+                withContext(progress) {
+                    withTimeout(5_000) {
+                        service.generateStreaming(
+                            "fixture", card, model,
+                            onCheckpoint = { checkpoint = it },
+                            onRawText = { preview = it }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Part 0 is a valid draft JSON, but part 1 adds trailing non-JSON text -> full text is not a single valid draft.
+        val multiPartExtraText = """{"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"index":0,"function":{"name":"game_content","arguments":${JsonPrimitive("""{"content":${JsonPrimitive(valid)}}""")}}},
+            {"index":1,"function":{"name":"game_content","arguments":${JsonPrimitive("""{"content":"额外说明文字"}""")}}}
+        ]},"finish_reason":"content_filter"}]}"""
+        val extraErr = runCatching { fillNonStreamJson(multiPartExtraText) }.exceptionOrNull()
+        assertEquals(AiTaskFailureKind.CONTENT_FILTER, (extraErr as? AiTaskRefusalException)?.kind)
+        assertTrue(checkpoint.rawFinalText.isEmpty())
+
+        // Part 0 is a valid draft JSON, but part 1 has truncated/invalid tool arguments -> cannot confirm completeness.
+        val truncatedSecondPart = """{"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"index":0,"function":{"name":"game_content","arguments":${JsonPrimitive("""{"content":${JsonPrimitive(valid)}}""")}}},
+            {"index":1,"function":{"name":"game_content","arguments":"{\"content\":\"半截未闭合"}}
+        ]},"finish_reason":"content_filter"}]}"""
+        val truncatedErr = runCatching { fillNonStreamJson(truncatedSecondPart) }.exceptionOrNull()
+        assertEquals(AiTaskFailureKind.CONTENT_FILTER, (truncatedErr as? AiTaskRefusalException)?.kind)
+        assertTrue(checkpoint.rawFinalText.isEmpty())
+
+        // Single complete valid tool draft under content_filter still becomes a manual candidate.
+        val singleValidTool = """{"choices":[{"message":{"role":"assistant","tool_calls":[
+            {"index":0,"function":{"name":"game_content","arguments":${JsonPrimitive("""{"content":${JsonPrimitive(valid)}}""")}}}
+        ]},"finish_reason":"content_filter"}]}"""
+        val accepted = fillNonStreamJson(singleValidTool)
+        assertEquals("Hello", accepted.greeting)
+        assertEquals("Ada", accepted.characters.single().name)
+    }
 }

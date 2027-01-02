@@ -8,6 +8,7 @@ import com.example.chatbar.domain.prompt.PromptTemplates
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -472,6 +473,135 @@ class MessageFormatRepairPolicyTest {
             listOf("<think>分析</think>", "修复正文", "回显提示")
         )
         assertEquals(listOf("修复正文", "回显提示"), strippedParts)
+    }
+
+    @Test fun completedRepairRejectsStandaloneRefusalAfterEchoCleanupAndPreservesUndoRedo() {
+        val originalText = "【林青】我们按计划出发。"
+        val priorOriginal = "林青：我们按计划出发。"
+        val priorRepaired = MessageFormatRepairPolicy.replaceCurrentDisplayContent(
+            message = message().copy(content = priorOriginal),
+            replacement = originalText,
+            notice = MessageFormatRepairPolicy.completedRepairNotice(priorOriginal, originalText)
+        )
+        // Undo once so redo history is active, or keep applied notice so undo history is active.
+        val undonePrior = MessageFormatRepairPolicy.restoreOriginal(priorRepaired)!!
+        val prepared = MessageFormatRepairService.PreparedRequest(
+            originalContent = originalText,
+            renderedFormatCard = "请使用【角色】对话格式",
+            renderedSegmentedBubbleFormat = null
+        )
+        val echo = prepared.historyCleanup()
+        val part0 = "<think>检查</think>抱歉，我无法完成这个请求。"
+        val part1 = prepared.systemPrompt
+        val combined = "$part0\n$part1"
+        val cleaned = echo.completedBody(combined, partLengths = listOf(part0.length, part1.length))
+
+        for (target in listOf(priorRepaired, undonePrior)) {
+            val contentBefore = target.displayContent
+            val error = runCatching {
+                MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+                    message = target,
+                    originalContent = contentBefore,
+                    repairInput = contentBefore,
+                    optionsFormat = null,
+                    cleanedOutput = cleaned,
+                    protectedTags = prepared.protectedThinkingTags,
+                    originalActions = emptyList(),
+                    originalValidLabels = null,
+                    sawDone = true
+                )
+            }.exceptionOrNull()
+            assertNotNull("Standalone refusal after echo cleanup must be rejected", error)
+
+            val failed = MessageFormatRepairPolicy.updateCurrentNotice(
+                target,
+                MessageFormatRepairPolicy.failedAttemptNotice(target, error!!.message ?: "格式修复失败")
+            )
+            assertEquals(contentBefore, failed.displayContent)
+            assertEquals(priorOriginal, failed.formatRepairNotice?.originalContent)
+            assertEquals(originalText, failed.formatRepairNotice?.targetContent)
+            if (target == priorRepaired) {
+                assertNotNull("Undo recovery must remain intact", MessageFormatRepairPolicy.restoreOriginal(failed))
+            } else {
+                assertNotNull("Redo recovery must remain intact", MessageFormatRepairPolicy.redoRepair(failed))
+            }
+        }
+    }
+
+    @Test fun repairPreservesValidActionOptionLabelsWhileAllowingBrokenNumberingRepair() {
+        val numberedOriginal = "剧情正文。\n---\n行动选项\n1. 查地图\n2. 问守卫\n---"
+        val originalMsg = message().copy(content = numberedOriginal)
+        val originalValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(numberedOriginal, null)
+        val originalActions = originalValidBlocks.map { b -> b.options.map { it.text } }
+        val originalLabels = originalValidBlocks.map { b -> b.options.map { it.label } }
+
+        val rewrittenToLetters = "【旁白】剧情正文。\n---\n行动选项\nA) 查地图\nB) 问守卫\n---"
+        // Completion path must reject relabeling 1./2. -> A)/B) so user choice "2" still resolves.
+        val completeErr = runCatching {
+            MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+                message = originalMsg,
+                originalContent = numberedOriginal,
+                repairInput = numberedOriginal,
+                optionsFormat = null,
+                cleanedOutput = rewrittenToLetters,
+                protectedTags = emptySet(),
+                originalActions = originalActions,
+                originalValidLabels = originalLabels,
+                sawDone = true
+            )
+        }.exceptionOrNull()
+        assertNotNull(completeErr)
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(originalMsg, "2")?.text)
+
+        // Stop path must also revert when progressive overlay rewrote valid numeric labels to letters.
+        val stopped = MessageFormatRepairPolicy.resolveStoppedRepairMessage(
+            message = originalMsg,
+            originalContent = numberedOriginal,
+            optionsFormat = null,
+            cleaned = rewrittenToLetters,
+            protectedTags = emptySet(),
+            originalActions = originalActions,
+            originalValidLabels = originalLabels
+        )
+        assertEquals(numberedOriginal, stopped.displayContent)
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(stopped, "2")?.text)
+
+        // Same numeric labels with punctuation tweak remain allowed.
+        val sameLabelsPunctuation = "【旁白】剧情正文。\n---\n行动选项\n1) 查地图\n2) 问守卫\n---"
+        val (keptNumbered, unchanged) = MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+            message = originalMsg,
+            originalContent = numberedOriginal,
+            repairInput = numberedOriginal,
+            optionsFormat = null,
+            cleanedOutput = sameLabelsPunctuation,
+            protectedTags = emptySet(),
+            originalActions = originalActions,
+            originalValidLabels = originalLabels,
+            sawDone = true
+        )
+        assertFalse(unchanged)
+        assertEquals(sameLabelsPunctuation, keptNumbered.displayContent)
+        assertEquals("问守卫", RoleplayActionOptionsPolicy.confirmedChoice(keptNumbered, "2")?.text)
+
+        // Broken skipped-number menu (originalValidLabels == null) may still be repaired structurally.
+        val brokenOriginal = "剧情正文。\n---\n行动选项\n1. 查地图\n3. 问守卫\n---"
+        val brokenMsg = message().copy(content = brokenOriginal)
+        val brokenValidBlocks = RoleplayActionOptionsPolicy.blocksBeforeRepair(brokenOriginal, null)
+        assertTrue(brokenValidBlocks.isEmpty())
+        val brokenRecovered = RoleplayActionOptionsPolicy.recoverableActionOptionBlocks(brokenOriginal, null)
+        val (repairedBroken, brokenUnchanged) = MessageFormatRepairPolicy.resolveCompletedRepairMessage(
+            message = brokenMsg,
+            originalContent = brokenOriginal,
+            repairInput = brokenOriginal,
+            optionsFormat = null,
+            cleanedOutput = rewrittenToLetters,
+            protectedTags = emptySet(),
+            originalActions = brokenRecovered,
+            originalValidLabels = null,
+            sawDone = true
+        )
+        assertFalse(brokenUnchanged)
+        assertEquals(rewrittenToLetters, repairedBroken.displayContent)
     }
 
     private fun message() = ChatMessage(
